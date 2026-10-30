@@ -242,6 +242,7 @@ esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
 
         esp_gmf_db_handle_t aud_db = NULL;
         bool db_owned_locally = false;
+        bool ports_handed_to_config = false;
         ret = ESP_PLAYER_ERR_OK;
         do {
             decoder_inport = NEW_ESP_GMF_PORT_IN_BLOCK(decoder_audio_in_acquire, decoder_audio_in_release, NULL, stream, 0, ESP_GMF_MAX_DELAY);
@@ -286,6 +287,7 @@ esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
                 }
             }
             esp_gmf_task_handle_t task_hd = NULL;
+            ports_handed_to_config = true;
             ret = player_config_decoder_pipeline(stream, true, &stream->audio_side->decoder, decoder_inport, decoder_outport,
                                                  _audio_decoder_pipe_event_handler, &cfg, &task_hd);
             if (ret != ESP_PLAYER_ERR_OK) {
@@ -298,6 +300,14 @@ esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
         xSemaphoreGive(stream->lock_resource);
 
         if (ret != ESP_PLAYER_ERR_OK) {
+            if (!ports_handed_to_config) {
+                if (decoder_inport) {
+                    esp_gmf_port_deinit(decoder_inport);
+                }
+                if (decoder_outport) {
+                    esp_gmf_port_deinit(decoder_outport);
+                }
+            }
             if (db_owned_locally && aud_db) {
                 esp_gmf_db_deinit(aud_db);
             }
@@ -329,7 +339,7 @@ esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
 
 esp_player_err_t player_pl_create_audio_render(esp_player_stream_t *stream)
 {
-    if (stream->_is_stop) {
+    if (stream->is_stop) {
         return ESP_PLAYER_ERR_OK;
     }
     if (stream->audio_side == NULL) {

@@ -20,7 +20,7 @@
 - **Network buffering**: startup pre-buffering and runtime re-buffering based on queue watermarks
 - **Event notification**: synchronous callback or asynchronous event queue, covering playback state, buffering, errors, track info, and more
 - **Custom decoders**: register your custom GMF audio/video decoder elements via factory callbacks alongside built-in decoders
-- **Per-instance tuning** (advanced): override GMF task and buffer settings per handle (`player_defaults_cfg.h` built-ins; see `esp_player_advance.h`)
+- **Per-instance tuning** (advanced): override GMF task and buffer settings per handle (see `esp_player_advance.h`)
 
 ## Architecture
 
@@ -181,7 +181,7 @@ Under `menuconfig` → **ESP Player**:
 - **Enable Audio / Video Playback Path**: compile-time pipeline selection
 - **Input IO sources**: `file://`, `http(s)://`, and/or HLS (`.m3u8`); disabled schemes return `ESP_PLAYER_ERR_INVALID_ARG` from `esp_player_set_url()`.
 
-Built-in task, buffer, and network-buffering defaults live in `player_defaults_cfg.h`. Override per player instance with `esp_player_set_task_config()` / `esp_player_set_buffer_config()` after `esp_player_init()` and before `esp_player_run()` when needed (e.g. multi-stream mixer).
+Built-in task, buffer, and network-buffering defaults can be overridden per player instance with `esp_player_set_task_config()` / `esp_player_set_buffer_config()` (see `esp_player_advance.h`) after `esp_player_init()` and before `esp_player_run()` when needed (e.g. multi-stream mixer).
 
 ### Initialization
 
@@ -315,12 +315,11 @@ Notes:
 
 Trim features in menuconfig to match your source formats and board:
 
-| Area | Menuconfig | Suggestion (local audio-only) |
-|------|------------|-------------------------------|
+| Area | Menuconfig / API | Suggestion (local audio-only) |
+|------|------------------|-------------------------------|
 | Player | `Enable Audio Playback Path` / `Enable Video Playback Path` | Audio on, video off |
-| Player | `Network Playback Tuning` | Off for local files only |
-| Player | `Player Pipeline GMF Tasks` | Lower if stack usage allows (default 5120) |
-| Player | Multi-instance | Use `esp_player_set_task_config()` / `esp_player_set_buffer_config()` (`esp_player_advance.h`) when streams differ; defaults are in `player_defaults_cfg.h` |
+| Player | `Input IO sources` (`file://`, `http(s)://`, `HLS`) | Enable `file://` only for local playback |
+| Player | `esp_player_set_task_config()` / `esp_player_set_buffer_config()` (`esp_player_advance.h`) | Lower task stack or disable network buffering per instance if needed |
 | Extractor | `Espressif Extractor Configuration`, container extractors | Enable only what you play |
 | Audio codec | `Audio Codec Configuration`, decoders | Enable only needed decoders; disable encoders |
 | Codec device | `Audio Codec Device Configuration` | Enable only your board codec |

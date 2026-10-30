@@ -318,6 +318,16 @@ VIDEO_RENDER_INIT_FAIL:
     return ret;
 }
 
+esp_gmf_err_t player_video_render_set_config(esp_gmf_element_handle_t handle, const player_video_render_config_t *config)
+{
+    ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG;);
+    ESP_GMF_NULL_CHECK(TAG, config, return ESP_GMF_ERR_INVALID_ARG;);
+    player_video_render_config_t *cfg = (player_video_render_config_t *)OBJ_GET_CFG(handle);
+    ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_INVALID_STATE;);
+    *cfg = *config;
+    return ESP_GMF_ERR_OK;
+}
+
 esp_gmf_err_t player_video_render_flush_enable(esp_gmf_element_handle_t handle, bool enable)
 {
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG;);

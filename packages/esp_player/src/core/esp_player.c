@@ -25,8 +25,8 @@ static void player_cmd_task(void *arg)
             handle_state_cmd(stream, &cmd);
             if (cmd.cmd_type == ESP_PLAYER_CMD_QUIT) {
                 ESP_LOGD(ESP_PLAYER_TAG, "Command task exiting, deleting itself");
-                player_set_events(stream, _CTRL_PLAYER_QUIT);
                 stream->cmd_task = NULL;
+                player_set_events(stream, _CTRL_PLAYER_QUIT);
                 esp_gmf_oal_thread_delete(NULL);
             }
         }
@@ -140,7 +140,11 @@ esp_player_err_t esp_player_deinit(esp_player_handle_t handle)
             .cmd_type = ESP_PLAYER_CMD_QUIT,
             .data = NULL,
             .data_len = 0};
-        player_send_cmd(stream, &cmd);
+        esp_player_err_t ret = player_send_cmd(stream, &cmd);
+        if (ret != ESP_PLAYER_ERR_OK) {
+            ESP_LOGE(ESP_PLAYER_TAG, "Failed to send QUIT command during deinit");
+            return ret;
+        }
         player_wait_events(stream, _CTRL_PLAYER_QUIT, portMAX_DELAY);
     }
 
@@ -203,15 +207,11 @@ esp_player_err_t esp_player_deinit(esp_player_handle_t handle)
 
 esp_player_err_t esp_player_set_av_mask(esp_player_handle_t handle, uint8_t mask)
 {
-    if (handle == NULL) {
-        ESP_LOGE(ESP_PLAYER_TAG, "Invalid argument, handle: %p", handle);
+    if (handle == NULL || mask == 0) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Invalid argument, handle: %p, mask: 0x%x", handle, (unsigned)mask);
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
-    if (!is_state_allowed_for_operation(stream)) {
-        ESP_LOGE(ESP_PLAYER_TAG, "Failed to set av_mask. state: %d", stream->main_state);
-        return ESP_PLAYER_ERR_NOT_SUPPORT;
-    }
     const uint8_t build_mask = player_build_time_av_mask();
     if ((mask & ~build_mask) != 0) {
         ESP_LOGE(ESP_PLAYER_TAG, "av_mask 0x%x requests path(s) not built in (build_mask 0x%x)", mask, build_mask);
@@ -221,16 +221,33 @@ esp_player_err_t esp_player_set_av_mask(esp_player_handle_t handle, uint8_t mask
         ESP_LOGE(ESP_PLAYER_TAG, "ESP_PLAYER_MASK_AV requires both audio and video at build time");
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
+    if (stream->lock == NULL || stream->lock_resource == NULL) {
+        ESP_LOGE(ESP_PLAYER_TAG, "lock or lock_resource is NULL");
+        return ESP_PLAYER_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(stream->lock, portMAX_DELAY);
+    xSemaphoreTake(stream->lock_resource, portMAX_DELAY);
+    if (!is_state_allowed_for_operation(stream)) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Failed to set av_mask. state: %d", stream->main_state);
+        xSemaphoreGive(stream->lock_resource);
+        xSemaphoreGive(stream->lock);
+        return ESP_PLAYER_ERR_NOT_SUPPORT;
+    }
     if (stream->av_mask == mask) {
+        xSemaphoreGive(stream->lock_resource);
+        xSemaphoreGive(stream->lock);
         return ESP_PLAYER_ERR_OK;
     }
 
-    _player_clean_pipeline(stream);
     esp_player_err_t ret = player_side_reconcile(stream, mask);
     if (ret != ESP_PLAYER_ERR_OK) {
+        xSemaphoreGive(stream->lock_resource);
+        xSemaphoreGive(stream->lock);
         return ret;
     }
     stream->av_mask = mask;
+    xSemaphoreGive(stream->lock_resource);
+    xSemaphoreGive(stream->lock);
     ESP_LOGI(ESP_PLAYER_TAG, "Set av_mask: %d", mask);
     return ESP_PLAYER_ERR_OK;
 }
@@ -242,11 +259,15 @@ esp_player_err_t esp_player_set_url(esp_player_handle_t handle, const char *url)
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to set url. url: %s, state: %d", url ? url : "(null)", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
-    return _player_update_url(stream, url);
+    esp_player_err_t ret = _player_update_url(stream, url);
+    PLAYER_STREAM_UNLOCK(stream);
+    return ret;
 }
 
 esp_player_err_t esp_player_set_sync_mode(esp_player_handle_t handle, esp_player_sync_mode_t sync_mode)
@@ -260,15 +281,19 @@ esp_player_err_t esp_player_set_sync_mode(esp_player_handle_t handle, esp_player
         return ret;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to set sync mode. mode: %d, state: %d", (int)sync_mode, stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
     if (stream->sync_handle == NULL) {
         ESP_LOGE(ESP_PLAYER_TAG, "Sync handle not ready");
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_FAIL;
     }
     ret = player_sync_set_mode(stream->sync_handle, sync_mode);
+    PLAYER_STREAM_UNLOCK(stream);
     if (ret == ESP_PLAYER_ERR_OK) {
         ESP_LOGI(ESP_PLAYER_TAG, "Set sync_mode: %d", (int)sync_mode);
     }
@@ -289,8 +314,12 @@ esp_player_err_t esp_player_set_data_src(esp_player_handle_t handle, const esp_p
         ESP_LOGE(ESP_PLAYER_TAG, "Invalid argument, url is NULL");
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
+    esp_player_err_t ret = player_validate_sync_mode(src->sync_mode);
+    if (ret != ESP_PLAYER_ERR_OK) {
+        return ret;
+    }
 
-    esp_player_err_t ret = esp_player_set_av_mask(handle, src->av_mask);
+    ret = esp_player_set_av_mask(handle, src->av_mask);
     if (ret != ESP_PLAYER_ERR_OK) {
         return ret;
     }
@@ -312,12 +341,15 @@ esp_player_err_t esp_player_set_event_cb(esp_player_handle_t handle, esp_player_
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to set event cb. state: %d", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
     stream->event_cb = cb;
     stream->event_ctx = ctx;
+    PLAYER_STREAM_UNLOCK(stream);
     return ESP_PLAYER_ERR_OK;
 }
 
@@ -328,11 +360,14 @@ esp_player_err_t esp_player_set_event_queue(esp_player_handle_t handle, void *qu
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to set event queue. state: %d", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
     stream->event_queue = (QueueHandle_t)queue;
+    PLAYER_STREAM_UNLOCK(stream);
     return ESP_PLAYER_ERR_OK;
 }
 
@@ -344,16 +379,12 @@ esp_player_err_t esp_player_run(esp_player_handle_t handle)
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
 
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGW(ESP_PLAYER_TAG, "Cannot run in state: %s", get_state_name(stream->main_state));
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
-
-    if (stream->lock == NULL) {
-        ESP_LOGE(ESP_PLAYER_TAG, "Lock is NULL, player may be deinitialized");
-        return ESP_PLAYER_ERR_INVALID_ARG;
-    }
-    xSemaphoreTake(stream->lock, portMAX_DELAY);
     player_clear_events(stream, _CTRL_PLAYER_RUN);
 
     esp_player_cmd_msg_t cmd = {
@@ -363,11 +394,11 @@ esp_player_err_t esp_player_run(esp_player_handle_t handle)
 
     esp_player_err_t ret = player_send_cmd(stream, &cmd);
     if (ret != ESP_PLAYER_ERR_OK) {
-        xSemaphoreGive(stream->lock);
+        PLAYER_STREAM_UNLOCK(stream);
         return ret;
     }
 
-    xSemaphoreGive(stream->lock);
+    PLAYER_STREAM_UNLOCK(stream);
     player_wait_events(stream, _CTRL_PLAYER_RUN, portMAX_DELAY);
     return ESP_PLAYER_ERR_OK;
 }
@@ -380,23 +411,32 @@ esp_player_err_t esp_player_run_to_end(esp_player_handle_t handle)
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
 
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGW(ESP_PLAYER_TAG, "Cannot run_to_end in state: %s", get_state_name(stream->main_state));
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
     player_clear_events(stream, _CTRL_RUN_TO_END);
+    stream->run_failed = false;
     esp_player_cmd_msg_t cmd = {
         .cmd_type = ESP_PLAYER_CMD_PREPARE,
         .data = NULL,
         .data_len = 0};
     esp_player_err_t ret = player_send_cmd(stream, &cmd);
     if (ret != ESP_PLAYER_ERR_OK) {
+        PLAYER_STREAM_UNLOCK(stream);
         return ret;
     }
+    PLAYER_STREAM_UNLOCK(stream);
 
     ret = player_wait_events(stream, _CTRL_RUN_TO_END, portMAX_DELAY);
     if (ret != ESP_PLAYER_ERR_OK) {
         return ret;
+    }
+    if (stream->run_failed) {
+        ESP_LOGE(ESP_PLAYER_TAG, "esp_player_run_to_end ended by playback error");
+        return ESP_PLAYER_ERR_FAIL;
     }
     ESP_LOGD(ESP_PLAYER_TAG, "esp_player_run_to_end completed");
     return ESP_PLAYER_ERR_OK;
@@ -410,28 +450,25 @@ esp_player_err_t esp_player_pause(esp_player_handle_t handle)
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
 
+    PLAYER_STREAM_LOCK(stream);
     if (stream->main_state != ESP_PLAYER_STATE_PLAYING) {
         ESP_LOGW(ESP_PLAYER_TAG, "Cannot pause in state: %s", get_state_name(stream->main_state));
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
-    if (stream->lock == NULL) {
-        ESP_LOGE(ESP_PLAYER_TAG, "Lock is NULL, player may be deinitialized");
-        return ESP_PLAYER_ERR_INVALID_ARG;
-    }
-    xSemaphoreTake(stream->lock, portMAX_DELAY);
-    player_clear_events(stream, _CTRL_PLAYER_PAUSED | _CTRL_RUN_TO_END);
+    player_clear_events(stream, _CTRL_PLAYER_PAUSED);
     esp_player_cmd_msg_t cmd = {
         .cmd_type = ESP_PLAYER_CMD_PAUSE,
         .data = NULL,
         .data_len = 0};
     esp_player_err_t ret = player_send_cmd(stream, &cmd);
     if (ret != ESP_PLAYER_ERR_OK) {
-        xSemaphoreGive(stream->lock);
+        PLAYER_STREAM_UNLOCK(stream);
         return ret;
     }
 
-    xSemaphoreGive(stream->lock);
-    player_wait_events(stream, _CTRL_PLAYER_PAUSED | _CTRL_RUN_TO_END, portMAX_DELAY);
+    PLAYER_STREAM_UNLOCK(stream);
+    player_wait_events(stream, _CTRL_PLAYER_PAUSED, portMAX_DELAY);
     return ESP_PLAYER_ERR_OK;
 }
 
@@ -443,15 +480,12 @@ esp_player_err_t esp_player_resume(esp_player_handle_t handle)
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
 
+    PLAYER_STREAM_LOCK(stream);
     if (stream->main_state != ESP_PLAYER_STATE_PAUSED) {
         ESP_LOGW(ESP_PLAYER_TAG, "Cannot resume in state: %s", get_state_name(stream->main_state));
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
-    if (stream->lock == NULL) {
-        ESP_LOGE(ESP_PLAYER_TAG, "Lock is NULL, player may be deinitialized");
-        return ESP_PLAYER_ERR_INVALID_ARG;
-    }
-    xSemaphoreTake(stream->lock, portMAX_DELAY);
     player_clear_events(stream, _CTRL_PLAYER_RESUMED);
     esp_player_cmd_msg_t cmd = {
         .cmd_type = ESP_PLAYER_CMD_RESUME,
@@ -459,11 +493,11 @@ esp_player_err_t esp_player_resume(esp_player_handle_t handle)
         .data_len = 0};
     esp_player_err_t ret = player_send_cmd(stream, &cmd);
     if (ret != ESP_PLAYER_ERR_OK) {
-        xSemaphoreGive(stream->lock);
+        PLAYER_STREAM_UNLOCK(stream);
         return ret;
     }
 
-    xSemaphoreGive(stream->lock);
+    PLAYER_STREAM_UNLOCK(stream);
     player_wait_events(stream, _CTRL_PLAYER_RESUMED, portMAX_DELAY);
     return ESP_PLAYER_ERR_OK;
 }
@@ -476,15 +510,12 @@ esp_player_err_t esp_player_stop(esp_player_handle_t handle)
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
 
+    PLAYER_STREAM_LOCK(stream);
     if (stream->main_state == ESP_PLAYER_STATE_IDLE || stream->main_state == ESP_PLAYER_STATE_STOPPED) {
         ESP_LOGW(ESP_PLAYER_TAG, "No need to stop in state: %s", get_state_name(stream->main_state));
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_OK;
     }
-    if (stream->lock == NULL) {
-        ESP_LOGE(ESP_PLAYER_TAG, "Lock is NULL, player may be deinitialized");
-        return ESP_PLAYER_ERR_INVALID_ARG;
-    }
-    xSemaphoreTake(stream->lock, portMAX_DELAY);
     player_clear_events(stream, _CTRL_PLAYER_STOPPED | _CTRL_RUN_TO_END);
     esp_player_cmd_msg_t cmd = {
         .cmd_type = ESP_PLAYER_CMD_STOP,
@@ -492,11 +523,11 @@ esp_player_err_t esp_player_stop(esp_player_handle_t handle)
         .data_len = 0};
     esp_player_err_t ret = player_send_cmd(stream, &cmd);
     if (ret != ESP_PLAYER_ERR_OK) {
-        xSemaphoreGive(stream->lock);
+        PLAYER_STREAM_UNLOCK(stream);
         return ret;
     }
 
-    xSemaphoreGive(stream->lock);
+    PLAYER_STREAM_UNLOCK(stream);
     player_wait_events(stream, _CTRL_PLAYER_STOPPED | _CTRL_RUN_TO_END, portMAX_DELAY);
     return ESP_PLAYER_ERR_OK;
 }
@@ -509,27 +540,32 @@ esp_player_err_t esp_player_seek(esp_player_handle_t handle, uint64_t time_ms)
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
 
+    PLAYER_STREAM_LOCK(stream);
     if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_BLOCK || stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_FILL) {
         ESP_LOGE(ESP_PLAYER_TAG, "Cannot seek in dec_frame_mode: %d", stream->dec_frame_mode);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_FAIL;
     }
 
     if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_UNKNOWN) {
         ESP_LOGE(ESP_PLAYER_TAG, "Cannot seek before a source is set");
-        return ESP_PLAYER_ERR_INVALID_STATE;
-    }
-    if (stream->main_state == ESP_PLAYER_STATE_PREPARING) {
-        ESP_LOGE(ESP_PLAYER_TAG, "Cannot seek in state: %s", get_state_name(stream->main_state));
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
     if (stream->is_seeking) {
         ESP_LOGW(ESP_PLAYER_TAG, "Seek rejected: previous seek in flight (state=%s, is_seeking=1)", get_state_name(stream->main_state));
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
 
-    if (stream->main_state != ESP_PLAYER_STATE_PLAYING && stream->main_state != ESP_PLAYER_STATE_PAUSED) {
+    if (stream->main_state != ESP_PLAYER_STATE_PREPARING
+        && stream->main_state != ESP_PLAYER_STATE_PLAYING
+        && stream->main_state != ESP_PLAYER_STATE_PAUSED) {
         stream->start_pos_ms = time_ms;
-        player_sync_set_render_pts(stream->sync_handle, time_ms);
+        stream->seek_bookmark_gen++;
+        player_sync_reset(stream->sync_handle);
+        player_sync_set_seek_target(stream->sync_handle, time_ms);
+        PLAYER_STREAM_UNLOCK(stream);
         esp_player_event_msg_t event_msg = {
             .event_type = ESP_PLAYER_EVENT_SEEK_DONE,
             .data = NULL,
@@ -539,29 +575,30 @@ esp_player_err_t esp_player_seek(esp_player_handle_t handle, uint64_t time_ms)
         player_send_event(stream, &event_msg);
         return ESP_PLAYER_ERR_OK;
     }
-    if (stream->lock == NULL) {
-        ESP_LOGE(ESP_PLAYER_TAG, "Lock is NULL, player may be deinitialized");
-        return ESP_PLAYER_ERR_INVALID_ARG;
-    }
     uint64_t *seek_time = (uint64_t *)malloc(sizeof(uint64_t));
     if (seek_time == NULL) {
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NO_MEM;
     }
     *seek_time = time_ms;
-    xSemaphoreTake(stream->lock, portMAX_DELAY);
     player_clear_events(stream, _CTRL_PLAYER_SEEKING);
     esp_player_cmd_msg_t cmd = {
         .cmd_type = ESP_PLAYER_CMD_SEEK,
         .data = seek_time,
-        .data_len = sizeof(time_ms)};
+        .data_len = sizeof(time_ms),
+        .seek_gen = stream->seek_bookmark_gen + 1};
+    /* Every accepted seek owns the newest bookmark generation, queued or synchronous.
+     * Publish it before the command becomes visible to the command task. */
+    stream->seek_bookmark_gen = cmd.seek_gen;
     esp_player_err_t ret = player_send_cmd(stream, &cmd);
     if (ret != ESP_PLAYER_ERR_OK) {
+        stream->seek_bookmark_gen = cmd.seek_gen - 1;
         free(seek_time);
-        xSemaphoreGive(stream->lock);
+        PLAYER_STREAM_UNLOCK(stream);
         return ret;
     }
 
-    xSemaphoreGive(stream->lock);
+    PLAYER_STREAM_UNLOCK(stream);
     player_wait_events(stream, _CTRL_PLAYER_SEEKING, portMAX_DELAY);
     return ESP_PLAYER_ERR_OK;
 }
@@ -574,9 +611,9 @@ esp_player_err_t esp_player_set_speed(esp_player_handle_t handle, float speed)
     }
     esp_player_err_t ret = ESP_PLAYER_ERR_OK;
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
-    xSemaphoreTake(stream->lock, portMAX_DELAY);
+    PLAYER_STREAM_LOCK(stream);
     player_set_speed_impl(stream, speed, &ret);
-    xSemaphoreGive(stream->lock);
+    PLAYER_STREAM_UNLOCK(stream);
     return ret;
 }
 
@@ -648,6 +685,10 @@ esp_player_err_t esp_player_get_play_time(esp_player_handle_t handle, uint64_t *
         *current_time = video_pts;
     } else {
         *current_time = (audio_pts < video_pts) ? audio_pts : video_pts;
+    }
+    /* Render clocks stay 0 until a frame is accepted. The seek/start position fills that gap. */
+    if (*current_time == 0) {
+        *current_time = player_sync_get_seek_target(stream->sync_handle);
     }
     return ESP_PLAYER_ERR_OK;
 }

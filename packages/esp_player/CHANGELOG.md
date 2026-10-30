@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- Supported calling `esp_player_seek()` while in `PREPARING` state
+
+### Bug Fixes
+
+- Fixed `esp_player_stop()` blocking until read timeout when stopping an opening or stalled network stream, and reset input IO position on close so the same URL can be replayed from the beginning
+- Fixed player state resetting to `IDLE` instead of staying in `ERROR` on playback failure, and made `esp_player_run_to_end()` return `ESP_PLAYER_ERR_FAIL` on terminal error
+- Fixed state races when `stop`, `seek`, or pipeline errors occur during `PREPARING`, and prevented premature `FINISHED` before all expected pipelines start
+- Fixed A/V sync play-time jumps after seek/resume and cleared render flush state when a seek times out
+
 ## v1.1.1
 
 ### Bug Fixes

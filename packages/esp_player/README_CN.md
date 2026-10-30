@@ -20,7 +20,7 @@
 - **网络缓冲**：基于队列水位的启动预缓冲与运行期重缓冲
 - **事件通知**：支持同步回调与异步事件队列两种模式，覆盖播放状态、缓冲、错误、轨道信息等事件
 - **自定义解码器**：通过工厂回调注册自定义 GMF 音视频解码元素，与内置解码器共存
-- **按实例调参**（高级）：多 player 时可对每路 handle 单独覆盖 GMF task 与 buffer（内置默认见 `player_defaults_cfg.h`，API 见 `esp_player_advance.h`）
+- **按实例调参**（高级）：多 player 时可对每路 handle 单独覆盖 GMF task 与 buffer（API 见 `esp_player_advance.h`）
 
 ## 架构
 
@@ -181,7 +181,7 @@ dependencies:
 - **Enable Audio / Video Playback Path**：编译期音/视频通路
 - **Input IO sources**：按需开启 `file://`、`http(s)://`、HLS（`.m3u8`）；未开启的 scheme 在 `esp_player_set_url()` 返回 `ESP_PLAYER_ERR_INVALID_ARG`。
 
-task、buffer 及网络缓冲开关的内置默认值见 `player_defaults_cfg.h`。多实例或各路资源不同时，在 `esp_player_init()` 之后、`esp_player_run()` 之前对 handle 调用 `esp_player_set_task_config()` / `esp_player_set_buffer_config()` 覆盖即可。
+多实例或各路资源配置不同时，可在 `esp_player_init()` 之后、`esp_player_run()` 之前对 handle 调用 `esp_player_set_task_config()` / `esp_player_set_buffer_config()`（见 `esp_player_advance.h`）覆盖默认的 task、buffer 及网络缓冲参数。
 
 ### 初始化
 
@@ -315,12 +315,11 @@ esp_player_deinit(player);
 
 在 menuconfig 中按实际格式和硬件裁剪功能：
 
-| 区域 | Menuconfig | 建议（本地纯音频） |
-|------|------------|-------------------|
+| 区域 | Menuconfig / API | 建议（本地纯音频） |
+|------|------------------|-------------------|
 | Player | `Enable Audio Playback Path` / `Enable Video Playback Path` | 开音频、关视频 |
-| Player | `Network Playback Tuning` | 仅本地文件时可关 |
-| Player | `Player Pipeline GMF Tasks` | 栈余量允许时可下调（默认 5120） |
-| Player | 多实例 | 各路差异大时用 `esp_player_set_task_config()` / `esp_player_set_buffer_config()`（`esp_player_advance.h`）；默认值见 `player_defaults_cfg.h` |
+| Player | `Input IO sources`（`file://`、`http(s)://`、`HLS`） | 仅本地播放时只开 `file://` |
+| Player | `esp_player_set_task_config()` / `esp_player_set_buffer_config()`（`esp_player_advance.h`） | 栈余量允许或多实例差异大时按实例调整 |
 | Extractor | `Espressif Extractor Configuration`，各容器 extractor | 只开实际使用的格式 |
 | Audio codec | `Audio Codec Configuration`，decoders | 只开所需 decoder，encoder 全关 |
 | Codec device | `Audio Codec Device Configuration` | 只开板载 codec |

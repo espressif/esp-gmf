@@ -18,6 +18,7 @@
 #include "esp_player.h"
 #include "esp_player_advance.h"
 #include "esp_player_types.h"
+#include "player_test_fixture.h"
 #include "render_common.h"
 #include "test_data.h"
 
@@ -646,4 +647,73 @@ TEST_CASE("[interface]:test_player_multiple_operations", "[player][interface]")
     }
 
     DESTROY_TEST_PLAYER(player);
+}
+
+TEST_CASE("[interface]:test_player_state_api_matrix", "[player][interface]")
+{
+    char m4a[TEST_PATH_MAX_LEN] = {0};
+    if (!pt_get_first_file(TEST_FILE_AUDIO_PATH, ".m4a", m4a, sizeof(m4a))) {
+        TEST_IGNORE_MESSAGE("No .m4a file found, skip");
+    }
+
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, pt_fixture_create_audio(0, 44100, 16, 2));
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+    esp_player_state_t st = ESP_PLAYER_STATE_ERROR;
+
+    /* 1. IDLE state guard checks (before and after URL set) */
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_state(c->player, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_IDLE, st);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_pause(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_resume(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_seek(c->player, 0));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_stop(c->player));
+
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, m4a));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_seek(c->player, 500));
+    TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_SEEK_DONE, PT_TIMEOUT_SEEK_MS));
+
+    /* 2. PLAYING state guard checks (mutating config rejected, controls accepted) */
+    TEST_ASSERT_TRUE(pt_run_and_wait_played(c));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_state(c->player, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PLAYING, st);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_run(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_run_to_end(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_resume(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_NOT_SUPPORT, esp_player_set_url(c->player, m4a));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_NOT_SUPPORT, esp_player_set_av_mask(c->player, ESP_PLAYER_MASK_AUDIO));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_NOT_SUPPORT, esp_player_set_sync_mode(c->player, ESP_PLAYER_SYNC_MODE_AUDIO));
+
+    /* 3. PAUSED state guard checks */
+    pt_clear_bits(c, PT_EVT_PAUSED);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_pause(c->player));
+    TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_PAUSED, PT_TIMEOUT_PLAY_MS));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_state(c->player, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PAUSED, st);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_pause(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_run(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_NOT_SUPPORT, esp_player_set_url(c->player, m4a));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_NOT_SUPPORT, esp_player_set_av_mask(c->player, ESP_PLAYER_MASK_AUDIO));
+
+    /* 4. STOPPED state guard checks */
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_state(c->player, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_STOPPED, st);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_stop(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_pause(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_resume(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_sync_mode(c->player, ESP_PLAYER_SYNC_MODE_AUDIO));
+
+    /* 5. PREPARING state guard checks using frame mode before first frame submission */
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, TEST_FILL_URL_AAC));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_state(c->player, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PREPARING, st);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_run(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_pause(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_resume(c->player));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_NOT_SUPPORT, esp_player_set_url(c->player, m4a));
+
+    /* Stop during PREPARING settles cleanly in STOPPED */
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    pt_fixture_cleanup_slot(0);
 }

@@ -18,6 +18,74 @@
 #include "esp_audio_render.h"
 #endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO */
 
+static void player_cfg_fill_gmf_task(const esp_gmf_task_config_t *thread,
+                                     uint16_t default_stack, int8_t default_core, uint8_t default_prio,
+                                     const char *name, esp_gmf_task_cfg_t *out)
+{
+    esp_gmf_task_cfg_t cfg = DEFAULT_ESP_GMF_TASK_CONFIG();
+    cfg.name = name;
+    if (thread != NULL) {
+        cfg.thread = *thread;
+    } else {
+        cfg.thread.stack = default_stack;
+        cfg.thread.core = default_core;
+        cfg.thread.prio = default_prio;
+    }
+    *out = cfg;
+}
+
+static esp_player_err_t player_reconcile_audio_side(esp_player_stream_t *stream, bool want_audio)
+{
+#if CONFIG_ESP_PLAYER_ENABLE_AUDIO
+    player_audio_side_t *new_audio = NULL;
+    if (want_audio && stream->audio_side == NULL) {
+        new_audio = (player_audio_side_t *)calloc(1, sizeof(player_audio_side_t));
+        if (new_audio == NULL) {
+            ESP_LOGE(ESP_PLAYER_TAG, "Failed to allocate audio side");
+            return ESP_PLAYER_ERR_NO_MEM;
+        }
+        new_audio->track_info.track_type = ESP_PLAYER_TRACK_TYPE_AUDIO;
+    }
+    player_destroy_audio_path(stream);
+    if (new_audio != NULL) {
+        stream->audio_side = new_audio;
+    } else if (!want_audio && stream->audio_side != NULL) {
+        free(stream->audio_side);
+        stream->audio_side = NULL;
+    }
+#else
+    (void)stream;
+    (void)want_audio;
+#endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO */
+    return ESP_PLAYER_ERR_OK;
+}
+
+static esp_player_err_t player_reconcile_video_side(esp_player_stream_t *stream, bool want_video)
+{
+#if CONFIG_ESP_PLAYER_ENABLE_VIDEO
+    player_video_side_t *new_video = NULL;
+    if (want_video && stream->video_side == NULL) {
+        new_video = (player_video_side_t *)calloc(1, sizeof(player_video_side_t));
+        if (new_video == NULL) {
+            ESP_LOGE(ESP_PLAYER_TAG, "Failed to allocate video side");
+            return ESP_PLAYER_ERR_NO_MEM;
+        }
+        new_video->track_info.track_type = ESP_PLAYER_TRACK_TYPE_VIDEO;
+    }
+    player_destroy_video_path(stream);
+    if (new_video != NULL) {
+        stream->video_side = new_video;
+    } else if (!want_video && stream->video_side != NULL) {
+        free(stream->video_side);
+        stream->video_side = NULL;
+    }
+#else
+    (void)stream;
+    (void)want_video;
+#endif  /* CONFIG_ESP_PLAYER_ENABLE_VIDEO */
+    return ESP_PLAYER_ERR_OK;
+}
+
 esp_player_err_t player_validate_sync_mode(esp_player_sync_mode_t sync_mode)
 {
     if (sync_mode >= ESP_PLAYER_SYNC_MODE_MAX) {
@@ -45,40 +113,34 @@ esp_player_err_t player_validate_init_config(const esp_player_config_t *config)
         ESP_LOGE(ESP_PLAYER_TAG, "Invalid argument, video_render_hd is NULL (video path required)");
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
+#else
+    (void)config;
+    ESP_LOGE(ESP_PLAYER_TAG, "Neither audio nor video path is enabled in Kconfig");
+    return ESP_PLAYER_ERR_NOT_SUPPORT;
 #endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO && CONFIG_ESP_PLAYER_ENABLE_VIDEO */
     return ESP_PLAYER_ERR_OK;
 }
 
 esp_player_err_t player_side_reconcile(esp_player_stream_t *stream, uint8_t new_mask)
 {
-#if CONFIG_ESP_PLAYER_ENABLE_AUDIO
-    const bool want_audio = ((new_mask & ESP_PLAYER_MASK_AUDIO) != 0);
-    if (want_audio && stream->audio_side == NULL) {
-        stream->audio_side = (player_audio_side_t *)calloc(1, sizeof(player_audio_side_t));
-        if (stream->audio_side == NULL) {
-            ESP_LOGE(ESP_PLAYER_TAG, "Failed to allocate audio side");
-            return ESP_PLAYER_ERR_NO_MEM;
-        }
-        stream->audio_side->track_info.track_type = ESP_PLAYER_TRACK_TYPE_AUDIO;
-    } else if (!want_audio && stream->audio_side != NULL) {
-        free(stream->audio_side);
-        stream->audio_side = NULL;
+    /**
+     * Tear down extractor path first while existing audio_side/video_side and stream->extractor
+     * are still valid, so any queued extractor frames can be released back to the extractor.
+     */
+    player_destroy_extractor_path(stream);
+
+    bool had_audio = (stream->audio_side != NULL);
+    esp_player_err_t ret = player_reconcile_audio_side(stream, (new_mask & ESP_PLAYER_MASK_AUDIO) != 0);
+    if (ret != ESP_PLAYER_ERR_OK) {
+        return ret;
     }
-#endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO */
-#if CONFIG_ESP_PLAYER_ENABLE_VIDEO
-    const bool want_video = ((new_mask & ESP_PLAYER_MASK_VIDEO) != 0);
-    if (want_video && stream->video_side == NULL) {
-        stream->video_side = (player_video_side_t *)calloc(1, sizeof(player_video_side_t));
-        if (stream->video_side == NULL) {
-            ESP_LOGE(ESP_PLAYER_TAG, "Failed to allocate video side");
-            return ESP_PLAYER_ERR_NO_MEM;
+    ret = player_reconcile_video_side(stream, (new_mask & ESP_PLAYER_MASK_VIDEO) != 0);
+    if (ret != ESP_PLAYER_ERR_OK) {
+        if (!had_audio) {
+            (void)player_reconcile_audio_side(stream, false);
         }
-        stream->video_side->track_info.track_type = ESP_PLAYER_TRACK_TYPE_VIDEO;
-    } else if (!want_video && stream->video_side != NULL) {
-        free(stream->video_side);
-        stream->video_side = NULL;
+        return ret;
     }
-#endif  /* CONFIG_ESP_PLAYER_ENABLE_VIDEO */
     return ESP_PLAYER_ERR_OK;
 }
 
@@ -316,22 +378,6 @@ esp_player_err_t player_set_buffer_config_impl(esp_player_stream_t *stream, cons
     }
     *stream->buffer_cfg = *config;
     return ESP_PLAYER_ERR_OK;
-}
-
-static void player_cfg_fill_gmf_task(const esp_gmf_task_config_t *thread,
-                                     uint16_t default_stack, int8_t default_core, uint8_t default_prio,
-                                     const char *name, esp_gmf_task_cfg_t *out)
-{
-    esp_gmf_task_cfg_t cfg = DEFAULT_ESP_GMF_TASK_CONFIG();
-    cfg.name = name;
-    if (thread != NULL) {
-        cfg.thread = *thread;
-    } else {
-        cfg.thread.stack = default_stack;
-        cfg.thread.core = default_core;
-        cfg.thread.prio = default_prio;
-    }
-    *out = cfg;
 }
 
 void player_cfg_fill_extractor_task(const esp_player_stream_t *stream, esp_gmf_task_cfg_t *out)

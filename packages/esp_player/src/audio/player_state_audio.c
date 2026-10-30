@@ -19,31 +19,41 @@ static const char *TAG = "ESP_PLAYER_STATE";
 
 static void st_stop_path(esp_player_stream_t *stream)
 {
-    stream->runned_status &= ~TASK_STATUS_AUDIO_DECODER_RUNNING;
-    stream->runned_status &= ~TASK_STATUS_AUDIO_RENDER_RUNNING;
-    stream->expected_tasks &= ~TASK_STATUS_AUDIO_DECODER_RUNNING;
-    stream->expected_tasks &= ~TASK_STATUS_AUDIO_RENDER_RUNNING;
+    /**
+     * Stop flow (back-to-front for immediate output stop and unblock of upstream writers):
+     * 1. Disable extractor track selection (non-blocking flag) so no new frames enter frame_queue.
+     * 2. Stop render first: immediately silences output and aborts data_bus so decoder is not blocked on write.
+     * 3. Stop decoder and drain frame_queue.
+     */
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
+    int8_t aud_idx = player_audio_track_idx(stream);
+    if (aud_idx >= 0) {
+        player_extractor_enable_stream(player_extractor_el(stream), ESP_EXTRACTOR_STREAM_TYPE_AUDIO, (uint16_t)aud_idx, false);
+    }
+    if (stream->sync_handle != NULL && stream->video_side && stream->video_side->track_info.video_info.fps > 0) {
+        player_sync_set_video_fps(stream->sync_handle, stream->video_side->track_info.video_info.fps);
+        player_sync_enable_video_fps_sync(stream->sync_handle, true);
+    }
+    /* Unblock audio render if it is parked in sync_handle_audio_pause() during PAUSED seek timeout. */
+    player_set_events(stream, _CTRL_PLAYER_SYNC_AUDIO_RESUMED);
     esp_gmf_db_handle_t aud_db = player_audio_db(stream);
-    do {
-        ret = ESP_GMF_ERR_OK;
-        if (stream->task_status & TASK_STATUS_AUDIO_RENDER_RUNNING) {
-            ret |= player_stop_render(stream, stream->task_status, TASK_STATUS_AUDIO_RENDER_RUNNING, aud_db, stream->audio_side->render);
-        }
-        if (stream->task_status & TASK_STATUS_AUDIO_DECODER_RUNNING) {
-            ret |= player_stop_decoder(stream, stream->audio_side->frame_queue,
-                                       &stream->audio_side->read_node,
-                                       stream->task_status, TASK_STATUS_AUDIO_DECODER_RUNNING,
-                                       stream->audio_side->decoder, aud_db);
-        } else if (stream->audio_side) {
-            player_drop_single_queue(stream, stream->audio_side->frame_queue,
-                                     &stream->audio_side->read_node);
-        }
-        bool video_running = (stream->task_status & (TASK_STATUS_VIDEO_DECODER_RUNNING | TASK_STATUS_VIDEO_RENDER_RUNNING)) != 0;
-        if (!video_running && (stream->task_status & TASK_STATUS_EXTRACTOR_RUNNING)) {
-            ret |= player_stop_extractor(stream);
-        }
-    } while (0);
+    if (stream->audio_side && stream->audio_side->render && player_pipe_is_active(stream, PLAYER_PIPE_AUDIO_RENDER)) {
+        ret |= player_stop_render(stream, PLAYER_PIPE_AUDIO_RENDER, aud_db, stream->audio_side->render);
+    }
+    if (stream->audio_side && stream->audio_side->decoder && player_pipe_is_active(stream, PLAYER_PIPE_AUDIO_DEC)) {
+        ret |= player_stop_decoder(stream, stream->audio_side->frame_queue,
+                                   &stream->audio_side->read_node,
+                                   PLAYER_PIPE_AUDIO_DEC,
+                                   stream->audio_side->decoder, aud_db);
+    } else if (stream->audio_side) {
+        player_drop_single_queue(stream, stream->audio_side->frame_queue,
+                                 &stream->audio_side->read_node);
+    }
+    player_pipe_set_state(stream, PLAYER_PIPE_AUDIO_DEC, PLAYER_PIPE_STATE_NONE);
+    player_pipe_bump_gen(stream, PLAYER_PIPE_AUDIO_DEC);
+    player_pipe_set_state(stream, PLAYER_PIPE_AUDIO_RENDER, PLAYER_PIPE_STATE_NONE);
+    player_pipe_bump_gen(stream, PLAYER_PIPE_AUDIO_RENDER);
+    (void)ret;
 }
 
 static void st_init_params_format(esp_player_stream_t *stream)
@@ -88,7 +98,7 @@ static void st_seek_pause_decoder(esp_player_stream_t *stream, esp_gmf_db_handle
         *state = ESP_GMF_EVENT_STATE_INITIALIZED;
         esp_gmf_task_get_state(aud_dec_tsk, state);
         player_pause_decoder_task(stream, aud_dec_tsk, aud_db, aud_q, read_node,
-                                  state, TASK_STATUS_AUDIO_DECODER_RUNNING, ret);
+                                  state, PLAYER_PIPE_AUDIO_DEC, ret);
     }
 }
 
@@ -96,16 +106,16 @@ static void st_seek_stop_decoder_if_running(esp_player_stream_t *stream, esp_gmf
                                             player_frame_node_t **read_node,
                                             esp_gmf_db_handle_t aud_db, esp_gmf_err_t *ret)
 {
-    if ((stream->task_status & TASK_STATUS_AUDIO_DECODER_RUNNING) && stream->audio_side) {
-        *ret |= player_stop_decoder(stream, aud_q, read_node, stream->task_status,
-                                    TASK_STATUS_AUDIO_DECODER_RUNNING,
+    if (player_pipe_is_active(stream, PLAYER_PIPE_AUDIO_DEC) && stream->audio_side) {
+        *ret |= player_stop_decoder(stream, aud_q, read_node,
+                                    PLAYER_PIPE_AUDIO_DEC,
                                     stream->audio_side->decoder, aud_db);
     }
 }
 
 static bool st_finished_try_seek(esp_player_stream_t *stream)
 {
-    if (stream->expected_tasks & TASK_STATUS_AUDIO_DECODER_RUNNING) {
+    if (player_pipe_is_expected(stream, PLAYER_PIPE_AUDIO_DEC)) {
         esp_gmf_pipeline_seek(stream->audio_side->decoder, 0);
         return true;
     }
@@ -115,9 +125,18 @@ static bool st_finished_try_seek(esp_player_stream_t *stream)
 static void st_start_decoder_mask(esp_player_stream_t *stream)
 {
     ESP_LOGD(TAG, "Starting audio decoder");
+    player_pipe_bump_gen(stream, PLAYER_PIPE_AUDIO_DEC);
+    player_pipe_bump_gen(stream, PLAYER_PIPE_AUDIO_RENDER);
+    player_pipe_set_state(stream, PLAYER_PIPE_AUDIO_RENDER, PLAYER_PIPE_STATE_PENDING);
+    player_pipe_set_state(stream, PLAYER_PIPE_AUDIO_DEC, PLAYER_PIPE_STATE_STARTING);
     if (player_create_decoder_pipeline(stream, true) == ESP_PLAYER_ERR_OK) {
-        stream->expected_tasks |= TASK_STATUS_AUDIO_DECODER_RUNNING | TASK_STATUS_AUDIO_RENDER_RUNNING;
         ESP_LOGI(TAG, "Audio decoder started, waiting for ready event");
+    } else {
+        if (stream->error_source == ESP_PLAYER_ERROR_SOURCE_NONE) {
+            player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER, "start audio decoder failed");
+        }
+        player_pipe_set_state(stream, PLAYER_PIPE_AUDIO_DEC, PLAYER_PIPE_STATE_NONE);
+        player_pipe_set_state(stream, PLAYER_PIPE_AUDIO_RENDER, PLAYER_PIPE_STATE_NONE);
     }
 }
 
@@ -134,18 +153,30 @@ static void st_seek_flush_render(esp_player_stream_t *stream, esp_gmf_element_ha
     }
 }
 
-static void st_seek_resume_or_create_decoder(esp_player_stream_t *stream)
+static esp_player_err_t st_seek_resume_or_create_decoder(esp_player_stream_t *stream)
 {
-    if (stream->task_status & TASK_STATUS_AUDIO_DECODER_RUNNING) {
-        esp_gmf_pipeline_resume(stream->audio_side->decoder);
-    } else {
-        player_create_pipeline_if_expected(stream, player_create_decoder_pipeline, TASK_STATUS_AUDIO_DECODER_RUNNING, true);
+    if (player_pipe_get_state(stream, PLAYER_PIPE_AUDIO_DEC) == PLAYER_PIPE_STATE_PAUSED
+        && stream->audio_side && stream->audio_side->decoder) {
+        if (esp_gmf_pipeline_resume(stream->audio_side->decoder) != ESP_GMF_ERR_OK) {
+            player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER, "seek resume audio decoder failed");
+            return ESP_PLAYER_ERR_FAIL;
+        }
+        player_pipe_set_state(stream, PLAYER_PIPE_AUDIO_DEC, PLAYER_PIPE_STATE_RUNNING);
+        return ESP_PLAYER_ERR_OK;
     }
+    return player_create_pipeline_if_expected(stream, player_create_decoder_pipeline, PLAYER_PIPE_AUDIO_DEC, true);
 }
 
-static void st_seek_create_render_if_expected(esp_player_stream_t *stream)
+static esp_player_err_t st_seek_create_render_if_expected(esp_player_stream_t *stream)
 {
-    player_create_pipeline_if_expected(stream, player_create_render_pipeline, TASK_STATUS_AUDIO_RENDER_RUNNING, true);
+    player_sync_pipe_state_from_task(stream,
+                                     stream->audio_side ? stream->audio_side->render : NULL,
+                                     PLAYER_PIPE_AUDIO_RENDER);
+    if (player_pipe_get_state(stream, PLAYER_PIPE_AUDIO_RENDER) == PLAYER_PIPE_STATE_FINISHED
+        || player_pipe_get_state(stream, PLAYER_PIPE_AUDIO_RENDER) == PLAYER_PIPE_STATE_STOPPED) {
+        return player_create_pipeline_if_expected(stream, player_create_render_pipeline, PLAYER_PIPE_AUDIO_RENDER, true);
+    }
+    return ESP_PLAYER_ERR_OK;
 }
 
 static bool st_seek_wait_decoder_done(esp_player_stream_t *stream, uint32_t seek_done_bits)
@@ -156,7 +187,7 @@ static bool st_seek_wait_decoder_done(esp_player_stream_t *stream, uint32_t seek
 
 static bool st_decoder_expected_running(esp_player_stream_t *stream)
 {
-    return (stream->expected_tasks & TASK_STATUS_AUDIO_DECODER_RUNNING) != 0;
+    return player_pipe_is_expected(stream, PLAYER_PIPE_AUDIO_DEC);
 }
 
 static void st_seek_paused_disable_flush(esp_player_stream_t *stream, esp_gmf_element_handle_t audio_render_el)
@@ -177,7 +208,7 @@ static void st_seek_playing_disable_flush(esp_player_stream_t *stream, esp_gmf_e
 
 static uint32_t st_seek_done_bit(esp_player_stream_t *stream)
 {
-    if (stream->expected_tasks & TASK_STATUS_AUDIO_DECODER_RUNNING) {
+    if (player_pipe_is_expected(stream, PLAYER_PIPE_AUDIO_DEC)) {
         return _CTRL_PLAYER_DECODER_AUDIO_SEEK_DONE;
     }
     return 0;

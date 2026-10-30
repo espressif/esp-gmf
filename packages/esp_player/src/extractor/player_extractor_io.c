@@ -51,7 +51,6 @@ static uint32_t player_raw_read_pace_cap_ms(const esp_player_stream_t *stream)
     return (uint32_t)chunk_ms;
 }
 
-/* Lead time allowed before throttling; render batches PCM so decode PTS tracks supply better than render PTS. */
 static uint32_t player_raw_read_ahead_target_ms(const esp_player_stream_t *stream)
 {
     uint32_t target_ms = ESP_PLAYER_AUDIO_RENDER_FRAME_MS;
@@ -103,7 +102,7 @@ static esp_player_err_t player_ensure_input_open(esp_player_stream_t *stream)
     if (stream->input_state == ESP_PLAYER_INPUT_OPEN_FAILED) {
         return ESP_PLAYER_ERR_FAIL;
     }
-    if (stream->_is_stop) {
+    if (stream->is_stop) {
         return ESP_PLAYER_ERR_FAIL;
     }
     if (esp_gmf_io_open(stream->input_handle) != ESP_GMF_ERR_OK) {
@@ -136,32 +135,34 @@ int _extractor_read(void *buffer, uint32_t size, void *ctx)
     if (ext_el) {
         player_extractor_get_last_pts(ext_el, &ext_pts);
     }
-    int64_t diff_pts = (int64_t)render_pts - (int64_t)ext_pts;
-    diff_pts = diff_pts > 0 ? diff_pts : ESP_PLAYER_READ_WAIT_TIME_MS;
+    int64_t diff_pts = (int64_t)ext_pts - (int64_t)render_pts;
+    diff_pts = diff_pts > ESP_PLAYER_READ_WAIT_TIME_MS ? diff_pts : ESP_PLAYER_READ_WAIT_TIME_MS;
+    esp_gmf_err_io_t ret = ESP_GMF_IO_ABORT;
 _read_again:
+    if (stream->is_stop) {
+        goto _read_done;
+    }
     load.buf = buffer + pos;
     load.buf_length = size - pos;
     load.valid_size = 0;
-    esp_gmf_err_io_t ret = esp_gmf_io_acquire_read(stream->input_handle, &load, load.buf_length, pdMS_TO_TICKS(diff_pts));
+    ret = esp_gmf_io_acquire_read(stream->input_handle, &load, load.buf_length, pdMS_TO_TICKS(diff_pts));
     if (ret == ESP_GMF_IO_TIMEOUT) {
-        if ((stream->_is_stop == true) && pos == 0) {
+        if ((stream->is_stop == true) && pos == 0) {
             return 0;
         }
-        if (pos > 0) {
-            goto _read_done;
-        }
-    }
-    if ((ret == ESP_GMF_IO_FAIL || ret == ESP_GMF_IO_ABORT) && pos > 0) {
         goto _read_done;
     }
-    if (ret == ESP_GMF_IO_OK && load.valid_size > 0 && load.buf != NULL) {
+    if (ret != ESP_GMF_IO_OK) {
+        goto _read_done;
+    }
+    if (load.valid_size > 0 && load.buf != NULL) {
         if (load.buf != (uint8_t *)buffer + pos) {
             memcpy((uint8_t *)buffer + pos, load.buf, load.valid_size);
         }
     }
     esp_gmf_io_release_read(stream->input_handle, &load, pdMS_TO_TICKS(ESP_PLAYER_READ_WAIT_TIME_MS));
     pos += load.valid_size;
-    if (pos < size && load.is_done != true) {
+    if (pos < size && load.is_done != true && !stream->is_stop) {
         goto _read_again;
     }
 _read_done:

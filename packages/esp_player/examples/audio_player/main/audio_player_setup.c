@@ -5,6 +5,7 @@
  */
 
 #include <inttypes.h>
+#include <string.h>
 
 #include "esp_log.h"
 #include "esp_codec_dev.h"
@@ -25,7 +26,7 @@ static const char *TAG = "AUDIO_PLAYER_SETUP";
 
 static esp_audio_render_handle_t s_render = NULL;
 static esp_gmf_pool_handle_t s_pool = NULL;
-static uint8_t s_next_stream_id = 0;
+static esp_player_handle_t s_players[AUDIO_PLAYER_STREAM_NUM] = {0};
 
 static void destroy_audio_render(void);
 
@@ -71,6 +72,15 @@ static int render_writer_cb(uint8_t *pcm, uint32_t len, void *ctx)
     return esp_codec_dev_write(dev, pcm, len);
 }
 
+static int pool_add_element(esp_gmf_pool_handle_t pool, esp_gmf_element_handle_t el)
+{
+    if (esp_gmf_pool_register_element(pool, el, NULL) != ESP_GMF_ERR_OK) {
+        esp_gmf_obj_delete(el);
+        return -1;
+    }
+    return 0;
+}
+
 static int register_render_pool(esp_gmf_pool_handle_t *out_pool)
 {
     *out_pool = NULL;
@@ -81,22 +91,30 @@ static int register_render_pool(esp_gmf_pool_handle_t *out_pool)
 
     esp_ae_ch_cvt_cfg_t ch_cfg = DEFAULT_ESP_GMF_CH_CVT_CONFIG();
     if (esp_gmf_ch_cvt_init(&ch_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
 
     esp_ae_bit_cvt_cfg_t bit_cfg = DEFAULT_ESP_GMF_BIT_CVT_CONFIG();
     if (esp_gmf_bit_cvt_init(&bit_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
 
     esp_ae_rate_cvt_cfg_t rate_cfg = DEFAULT_ESP_GMF_RATE_CVT_CONFIG();
     if (esp_gmf_rate_cvt_init(&rate_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
 
     esp_ae_alc_cfg_t alc_cfg = DEFAULT_ESP_GMF_ALC_CONFIG();
     if (esp_gmf_alc_init(&alc_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -218,7 +236,7 @@ esp_player_err_t audio_player_setup(const audio_render_settings_t *render_settin
         return ESP_PLAYER_ERR_FAIL;
     }
 
-    s_next_stream_id = 0;
+    memset(s_players, 0, sizeof(s_players));
     return ESP_PLAYER_ERR_OK;
 }
 
@@ -233,17 +251,19 @@ esp_player_err_t audio_player_new(esp_player_handle_t *player)
         ESP_LOGE(TAG, "Call audio_player_setup() first");
         return ESP_PLAYER_ERR_FAIL;
     }
-    if (s_next_stream_id >= AUDIO_PLAYER_STREAM_NUM) {
+    uint8_t stream_id = 0;
+    while (stream_id < AUDIO_PLAYER_STREAM_NUM && s_players[stream_id] != NULL) {
+        stream_id++;
+    }
+    if (stream_id >= AUDIO_PLAYER_STREAM_NUM) {
         ESP_LOGE(TAG, "No free render stream (max=%u)", AUDIO_PLAYER_STREAM_NUM);
         return ESP_PLAYER_ERR_FAIL;
     }
 
-    uint8_t stream_id = s_next_stream_id++;
     esp_audio_render_stream_handle_t stream = NULL;
     if (esp_audio_render_stream_get(s_render, ESP_AUDIO_RENDER_STREAM_ID(stream_id),
                                     &stream) != ESP_AUDIO_RENDER_ERR_OK) {
         ESP_LOGE(TAG, "Failed to get render stream %u", stream_id);
-        s_next_stream_id = stream_id;
         return ESP_PLAYER_ERR_FAIL;
     }
 
@@ -252,10 +272,10 @@ esp_player_err_t audio_player_new(esp_player_handle_t *player)
 
     if (esp_player_init(&player_cfg, player) != ESP_PLAYER_ERR_OK) {
         ESP_LOGE(TAG, "esp_player_init failed for stream %u", stream_id);
-        s_next_stream_id = stream_id;
         return ESP_PLAYER_ERR_FAIL;
     }
 
+    s_players[stream_id] = *player;
     return ESP_PLAYER_ERR_OK;
 }
 
@@ -267,16 +287,19 @@ void audio_player_delete(esp_player_handle_t player)
 
     esp_player_set_event_cb(player, NULL, NULL);
     esp_player_deinit(player);
+    for (int i = 0; i < AUDIO_PLAYER_STREAM_NUM; i++) {
+        if (s_players[i] == player) {
+            s_players[i] = NULL;
+            break;
+        }
+    }
 }
 
 void audio_player_teardown(void)
 {
-    if (s_next_stream_id > 0 && s_render != NULL) {
-        ESP_LOGD(TAG, "Tear down render after %u player(s)", s_next_stream_id);
-    }
     if (s_render != NULL) {
         destroy_audio_render();
         unregister_media_defaults();
     }
-    s_next_stream_id = 0;
+    memset(s_players, 0, sizeof(s_players));
 }

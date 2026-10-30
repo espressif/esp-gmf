@@ -17,31 +17,37 @@ static const char *TAG = "ESP_PLAYER_STATE";
 
 static void st_stop_path(esp_player_stream_t *stream)
 {
-    stream->runned_status &= ~TASK_STATUS_VIDEO_DECODER_RUNNING;
-    stream->runned_status &= ~TASK_STATUS_VIDEO_RENDER_RUNNING;
-    stream->expected_tasks &= ~TASK_STATUS_VIDEO_DECODER_RUNNING;
-    stream->expected_tasks &= ~TASK_STATUS_VIDEO_RENDER_RUNNING;
+    /**
+     * Stop flow (back-to-front for immediate output stop and unblock of upstream writers):
+     * 1. Disable extractor track selection (non-blocking flag) so no new frames enter frame_queue.
+     * 2. Stop render first: immediately stops display output and aborts data_bus so decoder is not blocked on write.
+     * 3. Stop decoder and drain frame_queue.
+     */
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
+    int8_t vid_idx = player_video_track_idx(stream);
+    if (vid_idx >= 0) {
+        player_extractor_enable_stream(player_extractor_el(stream), ESP_EXTRACTOR_STREAM_TYPE_VIDEO, (uint16_t)vid_idx, false);
+    }
+    /* Unblock video render if it is parked in sync_handle_video_pause() during PAUSED seek timeout. */
+    player_set_events(stream, _CTRL_PLAYER_SYNC_VIDEO_RESUMED);
     esp_gmf_db_handle_t vid_db = player_video_db(stream);
-    do {
-        ret = ESP_GMF_ERR_OK;
-        if (stream->task_status & TASK_STATUS_VIDEO_RENDER_RUNNING) {
-            ret |= player_stop_render(stream, stream->task_status, TASK_STATUS_VIDEO_RENDER_RUNNING, vid_db, stream->video_side->render);
-        }
-        if (stream->task_status & TASK_STATUS_VIDEO_DECODER_RUNNING) {
-            ret |= player_stop_decoder(stream, stream->video_side->frame_queue,
-                                       &stream->video_side->read_node,
-                                       stream->task_status, TASK_STATUS_VIDEO_DECODER_RUNNING,
-                                       stream->video_side->decoder, vid_db);
-        } else if (stream->video_side) {
-            player_drop_single_queue(stream, stream->video_side->frame_queue,
-                                     &stream->video_side->read_node);
-        }
-        bool audio_running = (stream->task_status & (TASK_STATUS_AUDIO_DECODER_RUNNING | TASK_STATUS_AUDIO_RENDER_RUNNING)) != 0;
-        if (!audio_running && (stream->task_status & TASK_STATUS_EXTRACTOR_RUNNING)) {
-            ret |= player_stop_extractor(stream);
-        }
-    } while (0);
+    if (stream->video_side && stream->video_side->render && player_pipe_is_active(stream, PLAYER_PIPE_VIDEO_RENDER)) {
+        ret |= player_stop_render(stream, PLAYER_PIPE_VIDEO_RENDER, vid_db, stream->video_side->render);
+    }
+    if (stream->video_side && stream->video_side->decoder && player_pipe_is_active(stream, PLAYER_PIPE_VIDEO_DEC)) {
+        ret |= player_stop_decoder(stream, stream->video_side->frame_queue,
+                                   &stream->video_side->read_node,
+                                   PLAYER_PIPE_VIDEO_DEC,
+                                   stream->video_side->decoder, vid_db);
+    } else if (stream->video_side) {
+        player_drop_single_queue(stream, stream->video_side->frame_queue,
+                                 &stream->video_side->read_node);
+    }
+    player_pipe_set_state(stream, PLAYER_PIPE_VIDEO_DEC, PLAYER_PIPE_STATE_NONE);
+    player_pipe_bump_gen(stream, PLAYER_PIPE_VIDEO_DEC);
+    player_pipe_set_state(stream, PLAYER_PIPE_VIDEO_RENDER, PLAYER_PIPE_STATE_NONE);
+    player_pipe_bump_gen(stream, PLAYER_PIPE_VIDEO_RENDER);
+    (void)ret;
 }
 
 static void st_init_params_format(esp_player_stream_t *stream)
@@ -85,7 +91,7 @@ static void st_seek_pause_decoder(esp_player_stream_t *stream, esp_gmf_db_handle
         *state = ESP_GMF_EVENT_STATE_INITIALIZED;
         esp_gmf_task_get_state(vid_dec_tsk, state);
         player_pause_decoder_task(stream, vid_dec_tsk, vid_db, vid_q, read_node,
-                                  state, TASK_STATUS_VIDEO_DECODER_RUNNING, ret);
+                                  state, PLAYER_PIPE_VIDEO_DEC, ret);
     }
 }
 
@@ -93,16 +99,16 @@ static void st_seek_stop_decoder_if_running(esp_player_stream_t *stream, esp_gmf
                                             player_frame_node_t **read_node,
                                             esp_gmf_db_handle_t vid_db, esp_gmf_err_t *ret)
 {
-    if ((stream->task_status & TASK_STATUS_VIDEO_DECODER_RUNNING) && stream->video_side) {
-        *ret |= player_stop_decoder(stream, vid_q, read_node, stream->task_status,
-                                    TASK_STATUS_VIDEO_DECODER_RUNNING,
+    if (player_pipe_is_active(stream, PLAYER_PIPE_VIDEO_DEC) && stream->video_side) {
+        *ret |= player_stop_decoder(stream, vid_q, read_node,
+                                    PLAYER_PIPE_VIDEO_DEC,
                                     stream->video_side->decoder, vid_db);
     }
 }
 
 static bool st_finished_try_seek(esp_player_stream_t *stream)
 {
-    if (stream->expected_tasks & TASK_STATUS_VIDEO_DECODER_RUNNING) {
+    if (player_pipe_is_expected(stream, PLAYER_PIPE_VIDEO_DEC)) {
         esp_gmf_pipeline_seek(stream->video_side->decoder, 0);
     }
     return false;
@@ -111,9 +117,18 @@ static bool st_finished_try_seek(esp_player_stream_t *stream)
 static void st_start_decoder_mask(esp_player_stream_t *stream)
 {
     ESP_LOGD(TAG, "Starting video decoder");
+    player_pipe_bump_gen(stream, PLAYER_PIPE_VIDEO_DEC);
+    player_pipe_bump_gen(stream, PLAYER_PIPE_VIDEO_RENDER);
+    player_pipe_set_state(stream, PLAYER_PIPE_VIDEO_RENDER, PLAYER_PIPE_STATE_PENDING);
+    player_pipe_set_state(stream, PLAYER_PIPE_VIDEO_DEC, PLAYER_PIPE_STATE_STARTING);
     if (player_create_decoder_pipeline(stream, false) == ESP_PLAYER_ERR_OK) {
-        stream->expected_tasks |= TASK_STATUS_VIDEO_DECODER_RUNNING | TASK_STATUS_VIDEO_RENDER_RUNNING;
         ESP_LOGI(TAG, "Video decoder started, waiting for ready event");
+    } else {
+        if (stream->error_source == ESP_PLAYER_ERROR_SOURCE_NONE) {
+            player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_VIDEO_DECODER, "start video decoder failed");
+        }
+        player_pipe_set_state(stream, PLAYER_PIPE_VIDEO_DEC, PLAYER_PIPE_STATE_NONE);
+        player_pipe_set_state(stream, PLAYER_PIPE_VIDEO_RENDER, PLAYER_PIPE_STATE_NONE);
     }
 }
 
@@ -130,18 +145,30 @@ static void st_seek_flush_render(esp_player_stream_t *stream, esp_gmf_element_ha
     }
 }
 
-static void st_seek_resume_or_create_decoder(esp_player_stream_t *stream)
+static esp_player_err_t st_seek_resume_or_create_decoder(esp_player_stream_t *stream)
 {
-    if (stream->task_status & TASK_STATUS_VIDEO_DECODER_RUNNING) {
-        esp_gmf_pipeline_resume(stream->video_side->decoder);
-    } else {
-        player_create_pipeline_if_expected(stream, player_create_decoder_pipeline, TASK_STATUS_VIDEO_DECODER_RUNNING, false);
+    if (player_pipe_get_state(stream, PLAYER_PIPE_VIDEO_DEC) == PLAYER_PIPE_STATE_PAUSED
+        && stream->video_side && stream->video_side->decoder) {
+        if (esp_gmf_pipeline_resume(stream->video_side->decoder) != ESP_GMF_ERR_OK) {
+            player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_VIDEO_DECODER, "seek resume video decoder failed");
+            return ESP_PLAYER_ERR_FAIL;
+        }
+        player_pipe_set_state(stream, PLAYER_PIPE_VIDEO_DEC, PLAYER_PIPE_STATE_RUNNING);
+        return ESP_PLAYER_ERR_OK;
     }
+    return player_create_pipeline_if_expected(stream, player_create_decoder_pipeline, PLAYER_PIPE_VIDEO_DEC, false);
 }
 
-static void st_seek_create_render_if_expected(esp_player_stream_t *stream)
+static esp_player_err_t st_seek_create_render_if_expected(esp_player_stream_t *stream)
 {
-    player_create_pipeline_if_expected(stream, player_create_render_pipeline, TASK_STATUS_VIDEO_RENDER_RUNNING, false);
+    player_sync_pipe_state_from_task(stream,
+                                     stream->video_side ? stream->video_side->render : NULL,
+                                     PLAYER_PIPE_VIDEO_RENDER);
+    if (player_pipe_get_state(stream, PLAYER_PIPE_VIDEO_RENDER) == PLAYER_PIPE_STATE_FINISHED
+        || player_pipe_get_state(stream, PLAYER_PIPE_VIDEO_RENDER) == PLAYER_PIPE_STATE_STOPPED) {
+        return player_create_pipeline_if_expected(stream, player_create_render_pipeline, PLAYER_PIPE_VIDEO_RENDER, false);
+    }
+    return ESP_PLAYER_ERR_OK;
 }
 
 static bool st_seek_wait_decoder_done(esp_player_stream_t *stream, uint32_t seek_done_bits)
@@ -152,7 +179,7 @@ static bool st_seek_wait_decoder_done(esp_player_stream_t *stream, uint32_t seek
 
 static bool st_decoder_expected_running(esp_player_stream_t *stream)
 {
-    return (stream->expected_tasks & TASK_STATUS_VIDEO_DECODER_RUNNING) != 0;
+    return player_pipe_is_expected(stream, PLAYER_PIPE_VIDEO_DEC);
 }
 
 static void st_seek_paused_disable_flush(esp_player_stream_t *stream, esp_gmf_element_handle_t video_render_el)
@@ -173,7 +200,7 @@ static void st_seek_playing_disable_flush(esp_player_stream_t *stream, esp_gmf_e
 
 static uint32_t st_seek_done_bit(esp_player_stream_t *stream)
 {
-    if (stream->expected_tasks & TASK_STATUS_VIDEO_DECODER_RUNNING) {
+    if (player_pipe_is_expected(stream, PLAYER_PIPE_VIDEO_DEC)) {
         return _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE;
     }
     return 0;

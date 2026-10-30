@@ -47,9 +47,10 @@ esp_gmf_err_t player_data_bus_set_lazy_block(player_data_bus_t *bus, uint32_t it
 /**
  * @brief  Create or grow the inner block bus so one slot is at least `item_size` bytes
  *
- * @note  Grow only while the bus is empty: in-flight frames still reference the old
- *        slots, so a non-empty bus returns ESP_GMF_ERR_INVALID_STATE. Growing frees the
- *        old block first, so on failure the bus is left with no block.
+ * @note  Grow only while the bus is empty and has no active readers: in-flight frames
+ *        still reference the old slots, so a non-empty bus or one with active readers
+ *        returns ESP_GMF_ERR_INVALID_STATE. The new block bus is allocated before the
+ *        old block bus is freed, so on allocation failure the previous bus remains intact.
  */
 esp_gmf_err_t player_data_bus_ensure_block(player_data_bus_t *bus, uint32_t item_size);
 

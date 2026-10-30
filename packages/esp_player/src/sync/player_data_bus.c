@@ -13,10 +13,9 @@
 #include "esp_log.h"
 #include "esp_gmf_oal_mem.h"
 
-#include "player_data_bus.h"
 #include "esp_gmf_new_databus.h"
 
-static const char *TAG = "ESP_PLAYER_DATA_BUS";
+#include "player_data_bus.h"
 
 #define PLAYER_DATA_BUS_MAGIC  0x50444253u  /* 'PDBS' */
 
@@ -33,9 +32,12 @@ struct player_data_bus {
     uint16_t              cap;
     uint16_t              head;
     uint16_t              count;
+    uint16_t              active_readers;   /*!< Readers inside acquire_read or holding an acquired block */
     uint32_t              lazy_block_cnt;   /*!< 0: inner provided by caller; else ensure_block may allocate */
     uint32_t              block_item_size;  /*!< Size of one decoded-frame slot; 0 if not allocated */
 };
+
+static const char *TAG = "ESP_PLAYER_DATA_BUS";
 
 static inline int data_bus_push_meta(player_data_bus_t *bus, uint64_t pts, uint32_t bytes)
 {
@@ -159,6 +161,12 @@ esp_gmf_err_t player_data_bus_ensure_block(player_data_bus_t *bus, uint32_t item
         return ESP_GMF_ERR_OK;
     }
     if (bus->inner != NULL) {
+        if (bus->active_readers != 0) {
+            ESP_LOGE(TAG, "Cannot grow decode block %u -> %u while %u reader(s) active",
+                     (unsigned)bus->block_item_size, (unsigned)item_size, (unsigned)bus->active_readers);
+            xSemaphoreGive(bus->lock);
+            return ESP_GMF_ERR_INVALID_STATE;
+        }
         uint32_t filled = 0;
         (void)esp_gmf_db_get_filled_size(bus->inner, &filled);
         if (filled != 0) {
@@ -318,17 +326,33 @@ esp_gmf_err_io_t player_data_bus_acquire_read(void *ctx, esp_gmf_payload_t *load
     if (!player_data_bus_is_handle(bus) || load == NULL) {
         return ESP_GMF_IO_FAIL;
     }
-    if (bus->inner == NULL) {
-        ESP_LOGE(TAG, "Acquire read with no inner bus");
-        return ESP_GMF_IO_FAIL;
-    }
-    esp_gmf_err_io_t ret = esp_gmf_db_acquire_read(bus->inner, (esp_gmf_data_bus_block_t *)load, wanted_size, wait_ticks);
-    if (ret != ESP_GMF_IO_OK) {
-        return ret;
-    }
     if (xSemaphoreTake(bus->lock, portMAX_DELAY) != pdTRUE) {
         return ESP_GMF_IO_FAIL;
     }
+    esp_gmf_db_handle_t inner = bus->inner;
+    if (inner == NULL) {
+        xSemaphoreGive(bus->lock);
+        ESP_LOGE(TAG, "Acquire read with no inner bus");
+        return ESP_GMF_IO_FAIL;
+    }
+    bus->active_readers++;
+    xSemaphoreGive(bus->lock);
+
+    esp_gmf_err_io_t ret = esp_gmf_db_acquire_read(inner, (esp_gmf_data_bus_block_t *)load, wanted_size, wait_ticks);
+    if (xSemaphoreTake(bus->lock, portMAX_DELAY) != pdTRUE) {
+        if (ret == ESP_GMF_IO_OK) {
+            (void)esp_gmf_db_release_read(inner, (esp_gmf_data_bus_block_t *)load, 0);
+        }
+        return ESP_GMF_IO_FAIL;
+    }
+    if (ret != ESP_GMF_IO_OK) {
+        if (bus->active_readers > 0) {
+            bus->active_readers--;
+        }
+        xSemaphoreGive(bus->lock);
+        return ret;
+    }
+    /* Keep active_readers incremented until player_data_bus_release_read() returns the slot. */
     data_bus_apply_read_meta(bus, load);
     xSemaphoreGive(bus->lock);
     return ESP_GMF_IO_OK;
@@ -340,8 +364,20 @@ esp_gmf_err_io_t player_data_bus_release_read(void *ctx, esp_gmf_payload_t *load
     if (!player_data_bus_is_handle(bus) || load == NULL) {
         return ESP_GMF_IO_FAIL;
     }
-    if (bus->inner == NULL) {
+    if (xSemaphoreTake(bus->lock, portMAX_DELAY) != pdTRUE) {
         return ESP_GMF_IO_FAIL;
     }
-    return esp_gmf_db_release_read(bus->inner, (esp_gmf_data_bus_block_t *)load, wait_ticks);
+    esp_gmf_db_handle_t inner = bus->inner;
+    xSemaphoreGive(bus->lock);
+    if (inner == NULL) {
+        return ESP_GMF_IO_FAIL;
+    }
+    esp_gmf_err_io_t ret = esp_gmf_db_release_read(inner, (esp_gmf_data_bus_block_t *)load, wait_ticks);
+    if (xSemaphoreTake(bus->lock, portMAX_DELAY) == pdTRUE) {
+        if (bus->active_readers > 0) {
+            bus->active_readers--;
+        }
+        xSemaphoreGive(bus->lock);
+    }
+    return ret;
 }

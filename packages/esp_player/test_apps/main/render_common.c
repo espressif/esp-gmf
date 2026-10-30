@@ -33,11 +33,11 @@
 
 #include "render_common.h"
 
-static const char *TAG = "RENDER_COMMON";
-
 #ifdef CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
 #define VIDEO_UT_WARMUP_DRAW_WAIT_MS  500
 #endif  /* CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT */
+
+static const char *TAG = "RENDER_COMMON";
 
 static esp_audio_render_handle_t g_audio_render_handle = NULL;
 static esp_gmf_pool_handle_t g_render_pool = NULL;
@@ -98,16 +98,6 @@ static int audio_render_writer_cb(uint8_t *pcm_data, uint32_t pcm_size, void *ct
     g_audio_write_bytes += pcm_size;
     ESP_LOGD(TAG, "Audio data written: %" PRIu32 " bytes", pcm_size);
     return 0;
-}
-
-void audio_render_reset_write_bytes(void)
-{
-    g_audio_write_bytes = 0;
-}
-
-uint32_t audio_render_get_write_bytes(void)
-{
-    return g_audio_write_bytes;
 }
 
 static esp_player_err_t create_default_pool(esp_gmf_pool_handle_t *pool)
@@ -329,6 +319,16 @@ static esp_player_err_t video_render_test_warmup_draw(void)
     return ESP_PLAYER_ERR_OK;
 }
 #endif  /* CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT */
+
+void audio_render_reset_write_bytes(void)
+{
+    g_audio_write_bytes = 0;
+}
+
+uint32_t audio_render_get_write_bytes(void)
+{
+    return g_audio_write_bytes;
+}
 
 #ifdef CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
 void video_render_reconfig_lcd(void)

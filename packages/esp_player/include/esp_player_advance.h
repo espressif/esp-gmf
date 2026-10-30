@@ -55,7 +55,7 @@ typedef struct {
 } esp_player_frame_t;
 
 /**
- * @brief  Per-handle GMF task configuration (optional; unset = built-in defaults in player_defaults_cfg.h)
+ * @brief  Per-handle GMF task configuration (optional; unset = built-in defaults)
  */
 typedef struct {
     esp_gmf_task_config_t  extractor;
@@ -66,7 +66,7 @@ typedef struct {
 } esp_player_task_config_t;
 
 /**
- * @brief  Per-handle buffer tuning (optional; unset = built-in defaults in player_defaults_cfg.h)
+ * @brief  Per-handle buffer tuning (optional; unset = built-in defaults)
  *
  * @note  Buffer config mainly contain 2 part
  *
@@ -87,7 +87,7 @@ typedef struct {
  *           buffering gate thresholds (ms); 0 = built-in default per field
  *
  *        Gate is on for network URLs when `ESP_PLAYER_DEFAULT_NETWORK_BUFFERING` is non-zero
- *        and `disable_network_buffering` is false. Set the flag in IDLE, STOPPED, or FINISHED
+ *        and `disable_network_buffering` is false. Set the flag in IDLE, STOPPED, FINISHED, or ERROR
  *        before the next run to skip the gate for that playback (for example a live stream)
  *        while leaving HTTP read-ahead and demux pool sizes unchanged. Duration is the
  *        master-clock PTS span (newest queued − newest consumed; AUDIO by default). A full
@@ -293,7 +293,7 @@ esp_player_err_t esp_player_set_track_info(esp_player_handle_t handle,
  *        FILL and BLOCK support audio-only, video-only, and MASK_AV.
  *
  * @param[in]  handle      Player handle
- * @param[in]  frame       Frame payload; frame->data must not be NULL
+ * @param[in]  frame       Frame payload; frame->data must not be NULL unless frame->eos is true and frame->data_len is 0
  * @param[in]  timeout_ms  FILL: max wait to enqueue (ms). BLOCK: ignored
  *
  * @return
@@ -301,15 +301,15 @@ esp_player_err_t esp_player_set_track_info(esp_player_handle_t handle,
  *       - ESP_PLAYER_ERR_INVALID_ARG    Invalid parameters, track_type routing, or wrong av_mask
  *       - ESP_PLAYER_ERR_NOT_SUPPORT    Not a fill/block URL
  *       - ESP_PLAYER_ERR_INVALID_STATE  Not PREPARING or PLAYING
- *       - ESP_PLAYER_ERR_TIMEOUT        FILL: queue full or enqueue timed out
- *       - ESP_PLAYER_ERR_FAIL           Queue error
+ *       - ESP_PLAYER_ERR_TIMEOUT        FILL: queue full and enqueue timed out
+ *       - ESP_PLAYER_ERR_FAIL           Queue error or frame exceeds FILL queue capacity
  */
 esp_player_err_t esp_player_submit_frame(esp_player_handle_t handle, esp_player_frame_t *frame, uint32_t timeout_ms);
 
 /**
  * @brief  Override GMF task parameters for one player instance
  *
- * @note  Advanced / multi-player tuning. Allowed in IDLE, STOPPED, or FINISHED.
+ * @note  Advanced / multi-player tuning. Allowed in IDLE, STOPPED, FINISHED, or ERROR.
  *        Pass NULL to restore built-in defaults. Takes effect when pipeline tasks
  *        are created on the `esp_player_run()` (after `esp_player_set_url()` /
  *        `esp_player_set_data_src()` as usual).
@@ -328,7 +328,7 @@ esp_player_err_t esp_player_set_task_config(esp_player_handle_t handle, const es
 /**
  * @brief  Override buffer / queue parameters for one player instance
  *
- * @note  Advanced / multi-player tuning. Allowed in IDLE, STOPPED, or FINISHED.
+ * @note  Advanced / multi-player tuning. Allowed in IDLE, STOPPED, FINISHED, or ERROR.
  *        Pass NULL to restore built-in defaults. See esp_player_buffer_config_t for the
  *        Common and Network field groups and the buffering gate data path.
  *        `extractor_pool_size` applies when pipelines are (re)created;
@@ -349,7 +349,7 @@ esp_player_err_t esp_player_set_buffer_config(esp_player_handle_t handle, const 
  * @brief  Enable or disable ID3 tag parsing for MP3 sources
  *
  * @note  Disabled by default (saves memory). Only affects bare `.mp3` sources and
- *        must be called in IDLE / STOPPED / FINISHED. When enabled, the player opens
+ *        must be called in IDLE / STOPPED / FINISHED / ERROR. When enabled, the player opens
  *        an ID3 parser on the next run; parsed tags stay in that parser handle until
  *        the source changes, ID3 parsing is disabled, or the player is deinited.
  *        Toggling this setting clears any previously parsed tags for the current source.

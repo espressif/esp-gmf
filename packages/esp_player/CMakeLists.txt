@@ -50,11 +50,11 @@ endif()
 
 set(requires
         gmf_core
+        esp_extractor
 )
 
 set(priv_requires
         gmf_io
-        esp_extractor
 )
 
 if(CONFIG_ESP_PLAYER_ENABLE_HLS_IO)

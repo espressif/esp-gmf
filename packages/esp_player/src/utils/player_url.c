@@ -34,6 +34,8 @@
 #include "player_adec_defaults_cfg.h"
 #endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO */
 
+#define PLAYER_FRAME_CODEC_MAX_LEN  (32)
+
 typedef enum {
     PLAYER_URL_SCHEME_UNKNOWN = 0,
     PLAYER_URL_SCHEME_FILE,
@@ -65,6 +67,7 @@ static void player_url_parsed_free(player_url_parsed_t *parsed)
     parsed->fragment = NULL;
 }
 
+#if CONFIG_ESP_PLAYER_ENABLE_AUDIO
 static bool player_path_has_ext(const char *path, const char *ext)
 {
     if (path == NULL || ext == NULL) {
@@ -74,6 +77,7 @@ static bool player_path_has_ext(const char *path, const char *ext)
     size_t el = strlen(ext);
     return pl >= el && strcasecmp(path + pl - el, ext) == 0;
 }
+#endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO */
 
 #if CONFIG_ESP_PLAYER_ENABLE_HLS_IO
 static bool path_looks_like_hls(const char *path, const char *full)
@@ -85,6 +89,7 @@ static bool path_looks_like_hls(const char *path, const char *full)
 }
 #endif  /* CONFIG_ESP_PLAYER_ENABLE_HLS_IO */
 
+#if CONFIG_ESP_PLAYER_ENABLE_AUDIO
 static bool player_query_get_ulong(const char *query, const char *key, unsigned long *out)
 {
     if (query == NULL || key == NULL || out == NULL) {
@@ -123,6 +128,7 @@ static bool player_query_get_bool(const char *query, const char *key, bool *out)
     *out = (v != 0);
     return true;
 }
+#endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO */
 
 static esp_player_err_t file_vfs_path_dup(const char *url, char **path_out)
 {
@@ -414,9 +420,6 @@ static esp_player_err_t player_hls_init(esp_player_stream_t *stream)
 #endif  /* CONFIG_ESP_PLAYER_ENABLE_HLS_IO */
 
 #if CONFIG_ESP_PLAYER_ENABLE_AUDIO
-/* Headerless PCM parameters come from the URL query only:
- * /path/foo.pcm?sr=<Hz>&ch=<n>&bits=<n>
- * https://host/foo.pcm?sr=<Hz>&ch=<n>&bits=<n> */
 static esp_player_err_t player_apply_raw_pcm_query(esp_player_stream_t *stream, const char *path,
                                                    const char *query)
 {
@@ -530,6 +533,7 @@ static esp_player_err_t player_get_input_io(esp_player_stream_t *stream, const c
     }
 
     if (esp_gmf_io_set_uri(stream->input_handle, parsed.raw) != ESP_GMF_ERR_OK) {
+        player_destroy_input_io(stream);
         player_url_parsed_free(&parsed);
         return ESP_PLAYER_ERR_FAIL;
     }
@@ -559,6 +563,7 @@ static bool player_url_is_frame_mode(const char *url, esp_player_dec_frame_mode_
     return false;
 }
 
+#if CONFIG_ESP_PLAYER_ENABLE_AUDIO
 static esp_player_err_t normalize_frame_url_dup(const char *url, char **norm_out)
 {
     if (url == NULL || norm_out == NULL || url[0] == '\0') {
@@ -588,8 +593,6 @@ static esp_player_err_t normalize_frame_url_dup(const char *url, char **norm_out
     return (*norm_out != NULL) ? ESP_PLAYER_ERR_OK : ESP_PLAYER_ERR_NO_MEM;
 }
 
-#define PLAYER_FRAME_CODEC_MAX_LEN  (32)
-
 static esp_player_err_t frame_url_parse_codec(const esp_gmf_uri_t *uri, char *codec, size_t codec_len)
 {
     if (uri == NULL || codec == NULL || codec_len == 0) {
@@ -617,7 +620,6 @@ static esp_player_err_t frame_url_parse_codec(const esp_gmf_uri_t *uri, char *co
     return ESP_PLAYER_ERR_OK;
 }
 
-#if CONFIG_ESP_PLAYER_ENABLE_AUDIO
 static void player_apply_frame_url_params(esp_audio_simple_dec_type_t dec_type, void *buf,
                                           const esp_gmf_uri_t *uri)
 {
@@ -982,14 +984,25 @@ bool _player_is_network_source_uri(esp_player_stream_t *stream)
 
 esp_player_err_t _player_update_url(esp_player_stream_t *stream, const char *new_url)
 {
+    if (stream->lock_resource == NULL) {
+        return ESP_PLAYER_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(stream->lock_resource, portMAX_DELAY);
     bool old_set = (stream->dec_frame_mode != ESP_PLAYER_DEC_FRAME_MODE_UNKNOWN);
     if (!old_set && new_url == NULL) {
+        xSemaphoreGive(stream->lock_resource);
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     if (player_is_same_url(stream, new_url)) {
+        player_close_input_io(stream);
+        xSemaphoreGive(stream->lock_resource);
         return ESP_PLAYER_ERR_OK;
     }
     stream->start_pos_ms = 0;
+    stream->seek_bookmark_gen++;
+    if (stream->sync_handle) {
+        player_sync_set_seek_target(stream->sync_handle, 0);
+    }
     player_id3_reset(stream);
     if (!old_set) {
         player_drop_all_queues(stream);
@@ -1005,8 +1018,11 @@ esp_player_err_t _player_update_url(esp_player_stream_t *stream, const char *new
     if (new_url == NULL) {
         stream->dec_frame_mode = ESP_PLAYER_DEC_FRAME_MODE_UNKNOWN;
         player_free_frame_url_mem(stream);
+        xSemaphoreGive(stream->lock_resource);
         return ESP_PLAYER_ERR_OK;
     }
+    xSemaphoreGive(stream->lock_resource);
+
     esp_player_dec_frame_mode_t frame_mode;
     if (player_url_is_frame_mode(new_url, &frame_mode)) {
         return player_setup_frame_mode(stream, new_url, frame_mode);

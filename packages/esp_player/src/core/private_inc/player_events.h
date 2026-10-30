@@ -41,10 +41,6 @@ extern "C" {
 #define ALL_TASKS_STOP_TIMEOUT_MS  2000  // All tasks stop timeout
 #define SEEK_DONE_TIMEOUT_MS       5000  // Decoder seek done timeout, generous enough for a network source
 
-#define ESP_PLAYER_TASK_IS_RUNNING(status, task_bit)     ((status & task_bit) != 0)
-#define ESP_PLAYER_SET_TASK_RUNNING(status, task_bit)    (status |= task_bit)
-#define ESP_PLAYER_CLEAR_TASK_RUNNING(status, task_bit)  (status &= ~task_bit)
-
 typedef esp_gmf_err_t (*player_pipe_event_handler_t)(esp_gmf_event_pkt_t *event, void *ctx);
 
 void player_set_events(esp_player_stream_t *stream, uint32_t event_bits);

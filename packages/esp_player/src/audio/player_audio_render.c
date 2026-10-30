@@ -11,14 +11,14 @@
 
 #include "player_audio_render.h"
 
-static const char *TAG = "ESP_PLAYER_AUDIO_RENDER";
-
 typedef struct {
     esp_gmf_element_t  parent;      /*!< Parent element */
     bool               is_paused;   /*!< Is paused */
     bool               is_seeking;  /*!< Is seeking */
     uint32_t           frame_size;  /*!< Bytes to acquire per process call; set via player_audio_render_set_frame_duration() */
 } player_audio_render_t;
+
+static const char *TAG = "ESP_PLAYER_AUDIO_RENDER";
 
 static esp_gmf_job_err_t player_audio_render_open(esp_gmf_element_handle_t self, void *para)
 {

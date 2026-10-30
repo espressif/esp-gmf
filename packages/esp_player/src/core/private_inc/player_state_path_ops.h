@@ -16,6 +16,7 @@
 #include "esp_gmf_err.h"
 #include "esp_gmf_event.h"
 #include "esp_gmf_task.h"
+#include "esp_player_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -39,8 +40,8 @@ typedef struct {
     bool (*finished_try_seek)(esp_player_stream_t *stream);
     void (*start_decoder_mask)(esp_player_stream_t *stream);
     void (*seek_flush_render)(esp_player_stream_t *stream, esp_gmf_element_handle_t *render_el);
-    void (*seek_resume_or_create_decoder)(esp_player_stream_t *stream);
-    void (*seek_create_render_if_expected)(esp_player_stream_t *stream);
+    esp_player_err_t (*seek_resume_or_create_decoder)(esp_player_stream_t *stream);
+    esp_player_err_t (*seek_create_render_if_expected)(esp_player_stream_t *stream);
     uint32_t (*seek_done_bit)(esp_player_stream_t *stream);
     bool (*seek_wait_decoder_done)(esp_player_stream_t *stream, uint32_t seek_done_bits);
     bool (*decoder_expected_running)(esp_player_stream_t *stream);

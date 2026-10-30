@@ -20,12 +20,12 @@
 
 #define EVT_ANY_ERROR  BIT(15)
 
-static const char *TAG = "AUDIO_PLAYER";
-
 typedef struct {
     EventGroupHandle_t  evt;
     int                 stream_id;
 } player_evt_ctx_t;
+
+static const char *TAG = "AUDIO_PLAYER";
 
 static esp_err_t mount_sdcard(void)
 {
@@ -82,6 +82,7 @@ static void playback(void)
     player_evt_ctx_t evt_ctx[AUDIO_PLAYER_STREAM_NUM] = {0};
     EventGroupHandle_t evt = NULL;
     int players_created = 0;
+    int players_started = 0;
 
     ESP_LOGI(TAG, "[ 2 ] Set up %d playback stream(s)", AUDIO_PLAYER_STREAM_NUM);
     audio_render_settings_t render_settings = AUDIO_RENDER_SETTINGS_DEFAULT();
@@ -124,6 +125,7 @@ static void playback(void)
             ESP_LOGE(TAG, "stream %d start failed", i);
             goto out;
         }
+        players_started = i + 1;
         if (i + 1 < AUDIO_PLAYER_STREAM_NUM) {
             vTaskDelay(pdMS_TO_TICKS(200));
         }
@@ -146,17 +148,17 @@ static void playback(void)
     } else {
         ESP_LOGI(TAG, "Audio playback finished, total streams = %d", AUDIO_PLAYER_STREAM_NUM);
     }
-    for (int i = 0; i < AUDIO_PLAYER_STREAM_NUM; i++) {
-        esp_player_stop(players[i]);
-    }
 
 out:
-    if (evt != NULL) {
-        vEventGroupDelete(evt);
+    for (int i = 0; i < players_started; i++) {
+        esp_player_stop(players[i]);
     }
     for (int i = players_created - 1; i >= 0; i--) {
         audio_player_delete(players[i]);
         players[i] = NULL;
+    }
+    if (evt != NULL) {
+        vEventGroupDelete(evt);
     }
     audio_player_teardown();
 }

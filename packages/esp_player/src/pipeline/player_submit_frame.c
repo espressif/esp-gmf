@@ -17,8 +17,6 @@
 #include "player_submit_frame.h"
 #include "player_events.h"
 
-static const char *TAG = "ESP_PLAYER_SUBMIT";
-
 /* esp_gmf_data_queue stores a 4-byte record length before every acquired block. */
 #define PLAYER_FRAME_QUEUE_RECORD_HEAD_SIZE  (sizeof(uint32_t))
 
@@ -53,6 +51,8 @@ struct player_frame_node {
     uint32_t                     data_offset;
 };
 
+static const char *TAG = "ESP_PLAYER_SUBMIT";
+
 static inline uint32_t player_fill_buf_align(esp_player_track_type_t track_type, uint8_t av_mask)
 {
     if (track_type == ESP_PLAYER_TRACK_TYPE_VIDEO
@@ -71,6 +71,14 @@ static inline uint32_t player_frame_record_size(uint32_t data_size, uint32_t ali
 static inline player_frame_node_t *player_frame_node_from_raw(uint8_t *raw)
 {
     return (player_frame_node_t *)ESP_GMF_OAL_ALIGN_UP((uintptr_t)raw, (uintptr_t)PLAYER_FRAME_NODE_ALIGN);
+}
+
+static inline esp_gmf_err_io_t map_queue_err_code(int ret)
+{
+    if (ret == ESP_GMF_IO_ABORT) {
+        return ESP_GMF_IO_ABORT;
+    }
+    return (ret == ESP_GMF_IO_TIMEOUT) ? ESP_GMF_IO_TIMEOUT : ESP_GMF_IO_FAIL;
 }
 
 static uint32_t player_block_done_event(esp_player_stream_t *stream, esp_gmf_data_queue_t *queue)
@@ -113,17 +121,19 @@ static esp_gmf_data_queue_t *player_submit_queue(esp_player_stream_t *stream,
     return stream->video_side ? stream->video_side->frame_queue : NULL;
 }
 
-/* FILL: deep-copy payload into the queue with decoder address alignment. */
 static esp_gmf_err_io_t player_frame_queue_push_copy(esp_gmf_data_queue_t *queue,
                                                      const esp_gmf_payload_t *load,
                                                      uint32_t buf_align,
                                                      uint32_t timeout_ms)
 {
-    if (queue == NULL || load == NULL || load->buf == NULL || load->valid_size == 0) {
+    if (queue == NULL || load == NULL) {
+        return ESP_GMF_IO_FAIL;
+    }
+    if ((load->valid_size == 0 && !load->is_done) || (load->valid_size > 0 && load->buf == NULL)) {
         return ESP_GMF_IO_FAIL;
     }
     uint32_t data_size = load->valid_size;
-    uint32_t align_pad = (buf_align > 1U) ? (buf_align - 1U) : 0U;
+    uint32_t align_pad = (data_size > 0 && buf_align > 1U) ? (buf_align - 1U) : 0U;
     if (data_size > (uint32_t)(INT_MAX - PLAYER_FRAME_RECORD_OVERHEAD - align_pad)) {
         return ESP_GMF_IO_FAIL;
     }
@@ -132,20 +142,26 @@ static esp_gmf_err_io_t player_frame_queue_push_copy(esp_gmf_data_queue_t *queue
     uint8_t *raw = NULL;
     int ret = esp_gmf_data_queue_acquire_write(queue, (void **)&raw, (int)record_size, timeout_ms);
     if (ret != 0 || raw == NULL) {
-        return ret == ESP_GMF_IO_ABORT ? ESP_GMF_IO_ABORT : ESP_GMF_IO_TIMEOUT;
+        return map_queue_err_code(ret);
     }
     player_frame_node_t *node = player_frame_node_from_raw(raw);
     memset(node, 0, sizeof(*node));
     node->load = *load;
     node->mode = ESP_PLAYER_DEC_FRAME_MODE_FILL;
-    uint8_t *buf = (uint8_t *)node + sizeof(*node);
-    if (buf_align > 1U) {
-        buf = (uint8_t *)ESP_GMF_OAL_ALIGN_UP((uintptr_t)buf, (uintptr_t)buf_align);
+    if (data_size > 0) {
+        uint8_t *buf = (uint8_t *)node + sizeof(*node);
+        if (buf_align > 1U) {
+            buf = (uint8_t *)ESP_GMF_OAL_ALIGN_UP((uintptr_t)buf, (uintptr_t)buf_align);
+        }
+        node->data_offset = (uint32_t)(buf - (uint8_t *)node);
+        node->load.buf = buf;
+        node->load.buf_length = data_size;
+        memcpy(node->load.buf, load->buf, data_size);
+    } else {
+        node->data_offset = (uint32_t)sizeof(*node);
+        node->load.buf = NULL;
+        node->load.buf_length = 0;
     }
-    node->data_offset = (uint32_t)(buf - (uint8_t *)node);
-    node->load.buf = buf;
-    node->load.buf_length = data_size;
-    memcpy(node->load.buf, load->buf, data_size);
     if (esp_gmf_data_queue_release_write(queue, (int)record_size) != 0) {
         ESP_LOGE(TAG, "Failed to release frame queue write block");
         return ESP_GMF_IO_FAIL;
@@ -153,7 +169,6 @@ static esp_gmf_err_io_t player_frame_queue_push_copy(esp_gmf_data_queue_t *queue
     return ESP_GMF_IO_OK;
 }
 
-/* EXTRACTOR / BLOCK / wakeup: keep the payload outside the queue, store the node only. */
 esp_gmf_err_io_t player_frame_queue_push_ref(esp_gmf_data_queue_t *queue,
                                              const esp_gmf_payload_t *load,
                                              esp_player_dec_frame_mode_t mode,
@@ -167,7 +182,7 @@ esp_gmf_err_io_t player_frame_queue_push_ref(esp_gmf_data_queue_t *queue,
     /* esp_gmf_data_queue timeouts are milliseconds (see esp_gmf_data_queue.h). */
     int ret = esp_gmf_data_queue_acquire_write(queue, (void **)&raw, (int)record_size, timeout_ms);
     if (ret != 0 || raw == NULL) {
-        return ret == ESP_GMF_IO_ABORT ? ESP_GMF_IO_ABORT : ESP_GMF_IO_TIMEOUT;
+        return map_queue_err_code(ret);
     }
     player_frame_node_t *node = player_frame_node_from_raw(raw);
     memset(node, 0, sizeof(*node));
@@ -189,7 +204,11 @@ uint32_t player_frame_queue_size(const esp_player_stream_t *stream, bool is_audi
     }
     uint64_t node_overhead = (uint64_t)queue_num * slot;
     if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_FILL) {
-        node_overhead += DEFAULT_FILL_QUEUE_DATA_SIZE;
+        uint32_t fill_data_size = DEFAULT_FILL_QUEUE_DATA_SIZE;
+        if (stream->buffer_cfg != NULL && stream->buffer_cfg->extractor_pool_size > fill_data_size) {
+            fill_data_size = stream->buffer_cfg->extractor_pool_size;
+        }
+        node_overhead += fill_data_size;
     }
     return node_overhead > INT_MAX ? 0 : (uint32_t)node_overhead;
 }
@@ -227,7 +246,7 @@ esp_gmf_err_io_t player_frame_queue_acquire(esp_gmf_data_queue_t *queue,
     uint8_t *raw = NULL;
     int ret = esp_gmf_data_queue_acquire_read(queue, (void **)&raw, &record_size, timeout_ms);
     if (ret != 0) {
-        return ret == ESP_GMF_IO_ABORT ? ESP_GMF_IO_ABORT : ESP_GMF_IO_TIMEOUT;
+        return map_queue_err_code(ret);
     }
     if (raw == NULL || record_size <= 0) {
         if (raw != NULL) {
@@ -245,13 +264,17 @@ esp_gmf_err_io_t player_frame_queue_acquire(esp_gmf_data_queue_t *queue,
 
     *load = node->load;
     if (node->mode == ESP_PLAYER_DEC_FRAME_MODE_FILL) {
-        if (node->data_offset < sizeof(*node)
-            || node->load.valid_size > (uint32_t)record_size
-            || pad + node->data_offset > (uint32_t)record_size - (uint32_t)node->load.valid_size) {
-            esp_gmf_data_queue_release_read(queue);
-            return ESP_GMF_IO_FAIL;
+        if (node->load.valid_size == 0) {
+            load->buf = NULL;
+        } else {
+            if (node->data_offset < sizeof(*node)
+                || node->load.valid_size > (uint32_t)record_size
+                || pad + node->data_offset > (uint32_t)record_size - (uint32_t)node->load.valid_size) {
+                esp_gmf_data_queue_release_read(queue);
+                return ESP_GMF_IO_FAIL;
+            }
+            load->buf = (uint8_t *)node + node->data_offset;
         }
-        load->buf = (uint8_t *)node + node->data_offset;
     }
     *read_node = node;
     return ESP_GMF_IO_OK;
@@ -359,7 +382,7 @@ esp_player_err_t player_submit_frame_fill(esp_player_stream_t *stream,
     uint32_t align = player_fill_buf_align(frame->track_type, stream->av_mask);
     esp_gmf_err_io_t ret = player_frame_queue_push_copy(queue, &load, align, timeout_ms);
     if (ret != ESP_GMF_IO_OK) {
-        return ESP_PLAYER_ERR_TIMEOUT;
+        return (ret == ESP_GMF_IO_TIMEOUT) ? ESP_PLAYER_ERR_TIMEOUT : ESP_PLAYER_ERR_FAIL;
     }
     return ESP_PLAYER_ERR_OK;
 }
