@@ -238,12 +238,12 @@ esp_gmf_err_io_t esp_gmf_fifo_release_read(esp_gmf_fifo_handle_t handle, esp_gmf
     }
     esp_gmf_oal_mutex_lock(fifo->lock);
     esp_gmf_fifo_node_t *node = fifo->fill_head;
-    fifo->fill_head = node->next;
-    if (node->buffer != blk->buf) {
+    if (node == NULL || node->buffer != blk->buf) {
         ESP_LOGE(TAG, "Release read error, buffer not match");
         esp_gmf_oal_mutex_unlock(fifo->lock);
         return ESP_GMF_IO_FAIL;
     }
+    fifo->fill_head = node->next;
 
     node->is_done = false;
     node->valid_size = 0;
@@ -289,7 +289,8 @@ esp_gmf_err_io_t esp_gmf_fifo_acquire_write(esp_gmf_fifo_handle_t handle, esp_gm
             esp_gmf_oal_mutex_unlock(fifo->lock);
             while (fifo->empty_head == NULL) {
                 if (xSemaphoreTake(fifo->can_write, block_ticks) != pdTRUE) {
-                    return ESP_GMF_IO_FAIL;
+                    ESP_LOGE(TAG, "FIFO acquire write timeout");
+                    return ESP_GMF_IO_TIMEOUT;
                 }
                 if (fifo->_is_abort) {
                     return ESP_GMF_IO_ABORT;

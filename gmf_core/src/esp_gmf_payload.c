@@ -20,6 +20,7 @@ esp_gmf_err_t esp_gmf_payload_new(esp_gmf_payload_t **instance)
         return ESP_GMF_ERR_INVALID_ARG;
     }
     *instance = (esp_gmf_payload_t *)esp_gmf_oal_calloc(1, sizeof(esp_gmf_payload_t));
+    ESP_GMF_NULL_CHECK(TAG, *instance, return ESP_GMF_ERR_MEMORY_LACK);
     ESP_LOGD(TAG, "New a payload, h:%p, called:0x%08x", *instance, (intptr_t)__builtin_return_address(0) - 2);
     return ESP_GMF_ERR_OK;
 }

@@ -4,45 +4,325 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "unity.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
 #include <sys/stat.h>
+#include "unity.h"
 #include "esp_log.h"
+#include "esp_vfs.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "esp_gmf_oal_mem.h"
-#include "driver/sdmmc_host.h"
-#include "vfs_fat_internal.h"
 
 static const char *TAG = "ESP_GMF_UT_COM";
 
-#ifdef CONFIG_IDF_TARGET_ESP32P4
-// ESP32p4_Function_EV_Board
-// Sdmmc
-#define ESP_SD_PIN_CLK       (GPIO_NUM_43)
-#define ESP_SD_PIN_CMD       (GPIO_NUM_44)
-#define ESP_SD_PIN_D0        (GPIO_NUM_39)
-#define ESP_SD_PIN_D1        (GPIO_NUM_40)
-#define ESP_SD_PIN_D2        (GPIO_NUM_41)
-#define ESP_SD_PIN_D3        (GPIO_NUM_42)
-#define ESP_SD_PIN_D4        (GPIO_NUM_NC)
-#define ESP_SD_PIN_D5        (GPIO_NUM_NC)
-#define ESP_SD_PIN_D6        (GPIO_NUM_NC)
-#define ESP_SD_PIN_D7        (GPIO_NUM_NC)
-#define ESP_SD_PIN_CD        (GPIO_NUM_NC)
-#define ESP_SD_PIN_WP        (GPIO_NUM_NC)
-#define ESP_WIDTH            (4)
-#else
-#define ESP_SD_PIN_CLK GPIO_NUM_15
-#define ESP_SD_PIN_CMD GPIO_NUM_7
-#define ESP_SD_PIN_D0  GPIO_NUM_4
-#define ESP_SD_PIN_D1  -1
-#define ESP_SD_PIN_D2  -1
-#define ESP_SD_PIN_D3  -1
-#define ESP_SD_PIN_D4  -1
-#define ESP_SD_PIN_D5  -1
-#define ESP_SD_PIN_D6  -1
-#define ESP_SD_PIN_D7  -1
-#define ESP_SD_PIN_CD  -1
-#define ESP_SD_PIN_WP  -1
-#endif
+#define UT_FS_BASE       "/sdcard"
+#define UT_FS_TRY_BYTES  (2 * 1024 * 1024)
+#define UT_FS_MIN_BYTES  (16 * 1024)
+#define UT_FS_FD_MAX     4
+
+typedef struct {
+    bool    in_use;
+    bool    is_source;
+    size_t  pos;
+} ut_fd_t;
+
+static uint8_t *s_src;
+static uint8_t *s_dst;
+static size_t s_src_size;
+static size_t s_dst_size;
+static size_t s_cache_bytes;
+static char s_dst_path[64];
+static ut_fd_t s_fds[UT_FS_FD_MAX];
+static SemaphoreHandle_t s_lock;
+static bool s_mounted;
+
+static bool ut_is_source(const char *path)
+{
+    return strcmp(path, "/gmf_ut_test.mp3") == 0 || strcmp(path, "/gmf_ut_test2.mp3") == 0;
+}
+
+static int ut_open(const char *path, int flags, int mode)
+{
+    (void)mode;
+    bool source = ut_is_source(path);
+    int acc = flags & O_ACCMODE;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (source) {
+        if (acc != O_RDONLY) {
+            xSemaphoreGive(s_lock);
+            errno = EACCES;
+            return -1;
+        }
+    } else if (acc == O_RDONLY) {
+        if (s_dst_path[0] == '\0' || strcmp(path, s_dst_path) != 0) {
+            xSemaphoreGive(s_lock);
+            errno = ENOENT;
+            return -1;
+        }
+    } else {
+        strncpy(s_dst_path, path, sizeof(s_dst_path) - 1);
+        s_dst_path[sizeof(s_dst_path) - 1] = '\0';
+        if (flags & O_TRUNC) {
+            s_dst_size = 0;
+        }
+    }
+
+    int fd = -1;
+    for (int i = 0; i < UT_FS_FD_MAX; i++) {
+        if (!s_fds[i].in_use) {
+            s_fds[i].in_use = true;
+            s_fds[i].is_source = source;
+            s_fds[i].pos = 0;
+            fd = i;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (fd < 0) {
+        errno = EMFILE;
+        return -1;
+    }
+    return fd;
+}
+
+static int ut_close(int fd)
+{
+    if (fd < 0 || fd >= UT_FS_FD_MAX || !s_fds[fd].in_use) {
+        errno = EBADF;
+        return -1;
+    }
+    s_fds[fd].in_use = false;
+    return 0;
+}
+
+static ssize_t ut_read(int fd, void *dst, size_t size)
+{
+    if (fd < 0 || fd >= UT_FS_FD_MAX || !s_fds[fd].in_use) {
+        errno = EBADF;
+        return -1;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    uint8_t *base = s_fds[fd].is_source ? s_src : s_dst;
+    size_t len = s_fds[fd].is_source ? s_src_size : s_dst_size;
+    size_t pos = s_fds[fd].pos;
+    size_t n = 0;
+    if (pos < len) {
+        n = size;
+        if (pos + n > len) {
+            n = len - pos;
+        }
+        memcpy(dst, base + pos, n);
+        s_fds[fd].pos = pos + n;
+    }
+    xSemaphoreGive(s_lock);
+    return (ssize_t)n;
+}
+
+static ssize_t ut_write(int fd, const void *data, size_t size)
+{
+    if (fd < 0 || fd >= UT_FS_FD_MAX || !s_fds[fd].in_use) {
+        errno = EBADF;
+        return -1;
+    }
+    if (s_fds[fd].is_source) {
+        errno = EACCES;
+        return -1;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t pos = s_fds[fd].pos;
+    /* No room for the next write: the caller treats a short write as done. */
+    if (pos >= s_cache_bytes || size == 0) {
+        xSemaphoreGive(s_lock);
+        return 0;
+    }
+    size_t n = size;
+    if (n > s_cache_bytes - pos) {
+        n = s_cache_bytes - pos;
+    }
+    memcpy(s_dst + pos, data, n);
+    pos += n;
+    s_fds[fd].pos = pos;
+    if (pos > s_dst_size) {
+        s_dst_size = pos;
+    }
+    xSemaphoreGive(s_lock);
+    return (ssize_t)n;
+}
+
+static off_t ut_lseek(int fd, off_t offset, int whence)
+{
+    if (fd < 0 || fd >= UT_FS_FD_MAX || !s_fds[fd].in_use) {
+        errno = EBADF;
+        return -1;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t len = s_fds[fd].is_source ? s_src_size : s_dst_size;
+    off_t next = -1;
+    if (whence == SEEK_SET) {
+        next = offset;
+    } else if (whence == SEEK_CUR) {
+        next = (off_t)s_fds[fd].pos + offset;
+    } else if (whence == SEEK_END) {
+        next = (off_t)len + offset;
+    }
+    if (next < 0 || (size_t)next > s_cache_bytes) {
+        xSemaphoreGive(s_lock);
+        errno = EINVAL;
+        return -1;
+    }
+    s_fds[fd].pos = (size_t)next;
+    xSemaphoreGive(s_lock);
+    return next;
+}
+
+static int ut_fill_stat(bool source, struct stat *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFREG;
+    st->st_size = source ? (off_t)s_src_size : (off_t)s_dst_size;
+    return 0;
+}
+
+static int ut_fstat(int fd, struct stat *st)
+{
+    if (fd < 0 || fd >= UT_FS_FD_MAX || !s_fds[fd].in_use) {
+        errno = EBADF;
+        return -1;
+    }
+    return ut_fill_stat(s_fds[fd].is_source, st);
+}
+
+static int ut_stat(const char *path, struct stat *st)
+{
+    if (ut_is_source(path)) {
+        return ut_fill_stat(true, st);
+    }
+    if (s_dst_path[0] != '\0' && strcmp(path, s_dst_path) == 0) {
+        return ut_fill_stat(false, st);
+    }
+    errno = ENOENT;
+    return -1;
+}
+
+static int ut_unlink(const char *path)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int rc = -1;
+    if (s_dst_path[0] != '\0' && strcmp(path, s_dst_path) == 0) {
+        s_dst_size = 0;
+        s_dst_path[0] = '\0';
+        rc = 0;
+    } else {
+        errno = ENOENT;
+    }
+    xSemaphoreGive(s_lock);
+    return rc;
+}
+
+static int ut_fsync(int fd)
+{
+    if (fd < 0 || fd >= UT_FS_FD_MAX || !s_fds[fd].in_use) {
+        errno = EBADF;
+        return -1;
+    }
+    return 0;
+}
+
+static const esp_vfs_t s_ut_vfs = {
+    .open   = ut_open,
+    .close  = ut_close,
+    .read   = ut_read,
+    .write  = ut_write,
+    .lseek  = ut_lseek,
+    .fstat  = ut_fstat,
+    .stat   = ut_stat,
+    .unlink = ut_unlink,
+    .fsync  = ut_fsync,
+};
+
+static size_t ut_alloc_cache(void)
+{
+    size_t bytes = UT_FS_TRY_BYTES;
+    while (bytes >= UT_FS_MIN_BYTES) {
+        s_src = esp_gmf_oal_malloc(bytes);
+        s_dst = esp_gmf_oal_malloc(bytes);
+        if (s_src != NULL && s_dst != NULL) {
+            return bytes;
+        }
+        esp_gmf_oal_free(s_src);
+        esp_gmf_oal_free(s_dst);
+        s_src = NULL;
+        s_dst = NULL;
+        bytes /= 2;
+    }
+    return 0;
+}
+
+esp_err_t esp_gmf_ut_prepare_fs(void)
+{
+    if (s_mounted) {
+        return ESP_OK;
+    }
+    size_t bytes = ut_alloc_cache();
+    if (bytes == 0) {
+        ESP_LOGE(TAG, "No memory for the RAM file cache");
+        return ESP_ERR_NO_MEM;
+    }
+    for (size_t i = 0; i < bytes; i++) {
+        s_src[i] = (uint8_t)((i * 131u) + 17u);
+    }
+    s_src_size = bytes;
+    s_dst_size = 0;
+    s_cache_bytes = bytes;
+    s_dst_path[0] = '\0';
+    memset(s_fds, 0, sizeof(s_fds));
+    if (s_lock == NULL) {
+        s_lock = xSemaphoreCreateMutex();
+        if (s_lock == NULL) {
+            esp_gmf_oal_free(s_src);
+            esp_gmf_oal_free(s_dst);
+            s_src = NULL;
+            s_dst = NULL;
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    esp_err_t err = esp_vfs_register(UT_FS_BASE, &s_ut_vfs, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Register RAM VFS failed: %d", err);
+        esp_gmf_oal_free(s_src);
+        esp_gmf_oal_free(s_dst);
+        s_src = NULL;
+        s_dst = NULL;
+        return err;
+    }
+    s_mounted = true;
+    ESP_LOGI(TAG, "RAM VFS ready at %s, cache %u bytes x 2", UT_FS_BASE, (unsigned)bytes);
+    return ESP_OK;
+}
+
+void esp_gmf_ut_release_fs(void)
+{
+    if (!s_mounted) {
+        return;
+    }
+    esp_vfs_unregister(UT_FS_BASE);
+    s_mounted = false;
+    esp_gmf_oal_free(s_src);
+    esp_gmf_oal_free(s_dst);
+    s_src = NULL;
+    s_dst = NULL;
+    s_src_size = 0;
+    s_dst_size = 0;
+    s_cache_bytes = 0;
+    s_dst_path[0] = '\0';
+    if (s_lock != NULL) {
+        vSemaphoreDelete(s_lock);
+        s_lock = NULL;
+    }
+}
+
 int verify_two_files(const char *src_path, const char *dest_path)
 {
     int len = 4096;
@@ -100,73 +380,4 @@ verify_two_files_err:
     remove(dest_path);
     ESP_LOGI(TAG, "Verify two files done, result:%d", result);
     return result;
-}
-
-#if SOC_SDMMC_IO_POWER_EXTERNAL
-#include "sd_pwr_ctrl_by_on_chip_ldo.h"
-#endif  /* SOC_SDMMC_IO_POWER_EXTERNAL */
-
-void esp_gmf_ut_setup_sdmmc(sdmmc_card_t **out_card)
-{
-    sdmmc_card_t *card = NULL;
-    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
-    sdmmc_slot_config_t slot_config = SDMMC_SLOT_CONFIG_DEFAULT();
-
-#if SOC_SDMMC_IO_POWER_EXTERNAL
-    host.slot = SDMMC_HOST_SLOT_0;
-    host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
-    sd_pwr_ctrl_ldo_config_t ldo_config = {
-        .ldo_chan_id = 4,
-    };
-    sd_pwr_ctrl_handle_t pwr_ctrl_handle = NULL;
-    esp_err_t ret = sd_pwr_ctrl_new_on_chip_ldo(&ldo_config, &pwr_ctrl_handle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to create a new on-chip LDO power control driver");
-        return;
-    }
-    host.pwr_ctrl_handle = pwr_ctrl_handle;
-#endif  /* SOC_SDMMC_IO_POWER_EXTERNAL */
-
-    slot_config.width = 1;  // 1-bits
-    esp_vfs_fat_sdmmc_mount_config_t mount_config = {
-        .format_if_mount_failed = true,
-        .max_files = 5,
-        .allocation_unit_size = 16 * 1024};
-#if SOC_SDMMC_USE_GPIO_MATRIX
-    slot_config.clk = ESP_SD_PIN_CLK;
-    slot_config.cmd = ESP_SD_PIN_CMD;
-    slot_config.d0 = ESP_SD_PIN_D0;
-    slot_config.d1 = ESP_SD_PIN_D1;
-    slot_config.d2 = ESP_SD_PIN_D2;
-    slot_config.d3 = ESP_SD_PIN_D3;
-    slot_config.d4 = ESP_SD_PIN_D4;
-    slot_config.d5 = ESP_SD_PIN_D5;
-    slot_config.d6 = ESP_SD_PIN_D6;
-    slot_config.d7 = ESP_SD_PIN_D7;
-    slot_config.cd = ESP_SD_PIN_CD;
-    slot_config.wp = ESP_SD_PIN_WP;
-#endif  /* SOC_SDMMC_USE_GPIO_MATRIX */
-#if defined CONFIG_IDF_TARGET_ESP32P4
-    slot_config.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
-#endif  /* defined CONFIG_IDF_TARGET_ESP32P4 */
-    TEST_ESP_OK(esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot_config, &mount_config, &card));
-    *out_card = card;
-}
-
-void esp_gmf_ut_teardown_sdmmc(sdmmc_card_t *card)
-{
-#if SOC_SDMMC_IO_POWER_EXTERNAL
-    // Cache the LDO handle BEFORE unmount: esp_vfs_fat_sdcard_unmount frees
-    // the card struct, and with CONFIG_HEAP_POISONING_COMPREHENSIVE the freed
-    // memory is filled with 0xfe, turning card->host.pwr_ctrl_handle into a
-    // wild pointer (causes a load-access-fault in sd_pwr_ctrl_del_on_chip_ldo).
-    sd_pwr_ctrl_handle_t pwr_ctrl_handle = card->host.pwr_ctrl_handle;
-#endif  /* SOC_SDMMC_IO_POWER_EXTERNAL */
-    TEST_ESP_OK(esp_vfs_fat_sdcard_unmount("/sdcard", card));
-#if SOC_SDMMC_IO_POWER_EXTERNAL
-    int ret = sd_pwr_ctrl_del_on_chip_ldo(pwr_ctrl_handle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to delete the on-chip LDO power control driver");
-    }
-#endif  /* SOC_SDMMC_IO_POWER_EXTERNAL */
 }

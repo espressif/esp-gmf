@@ -956,9 +956,9 @@ TEST_CASE("Copier, 2 pipeline test, One pipeline play file to I2S, another save 
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_new_ringbuf(20, 1024, &db));
     TEST_ASSERT_NOT_NULL(db);
     esp_gmf_port_handle_t out_port = NEW_ESP_GMF_PORT_OUT_BYTE(esp_gmf_db_acquire_write, esp_gmf_db_release_write, esp_gmf_db_deinit, db,
-                                                               ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 100);
+                                                               ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     esp_gmf_port_handle_t in_port = NEW_ESP_GMF_PORT_IN_BYTE(esp_gmf_db_acquire_read, esp_gmf_db_release_read, esp_gmf_db_deinit, db,
-                                                             ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 100);
+                                                             ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_connect_pipe(pipe, "copier", out_port, pipe2, "aud_rate_cvt", in_port));
 
     esp_gmf_task_cfg_t cfg = DEFAULT_ESP_GMF_TASK_CONFIG();
@@ -1078,16 +1078,16 @@ TEST_CASE("Copier, 3 pipeline test, One pipeline decoding file, one is play to I
     esp_gmf_db_handle_t db2 = NULL;
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_new_ringbuf(10, 1024, &db2));
     esp_gmf_port_handle_t out_port = NEW_ESP_GMF_PORT_OUT_BYTE(esp_gmf_db_acquire_write, esp_gmf_db_release_write, esp_gmf_db_deinit, db,
-                                                               ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 10);
+                                                               ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     esp_gmf_port_handle_t in_port = NEW_ESP_GMF_PORT_IN_BYTE(esp_gmf_db_acquire_read, esp_gmf_db_release_read, esp_gmf_db_deinit, db,
-                                                             ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 10);
+                                                             ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
 
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_connect_pipe(pipe, "copier", out_port, pipe2, "aud_rate_cvt", in_port));
 
     out_port = NEW_ESP_GMF_PORT_OUT_BYTE(esp_gmf_db_acquire_write, esp_gmf_db_release_write, esp_gmf_db_deinit, db2,
-                                         ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 3000);
+                                         ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     in_port = NEW_ESP_GMF_PORT_IN_BYTE(esp_gmf_db_acquire_read, esp_gmf_db_release_read, esp_gmf_db_deinit, db2,
-                                       ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 3000);
+                                       ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
 
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_connect_pipe(pipe, "copier", out_port, pipe3, "aud_rate_cvt", in_port));
 

@@ -115,9 +115,16 @@ esp_gmf_err_io_t esp_gmf_rb_acquire_write(esp_gmf_rb_handle_t handle, esp_gmf_da
  * @brief  Copy the given buffer to the ring buffer with specific handle
  *         When the ring buffer handle cannot accommodate the given buffer size, it will block for the duration specified by block_ticks.
  *
- * @param[in]  handle       The Ringbuffer handle
- * @param[in]  blk          Pointer to the data block structure to release
- * @param[in]  block_ticks  Maximum duration to wait for the operation to complete
+ * @note  On entry, `blk->valid_size` specifies the number of bytes to write. On return, `blk->valid_size` is updated
+ *        to the actual number of bytes written (which may be less than requested if the operation times out, is aborted,
+ *        or the ring buffer is already marked done-write and full).
+ *        A partial write of a block with `blk->is_last` set does not record write-done, so the reader does not see
+ *        the end of the stream until the remaining bytes are released with `is_last` set.
+ *        Pass `portMAX_DELAY` / `ESP_GMF_MAX_DELAY` for `block_ticks` when partial writes are not acceptable.
+ *
+ * @param[in]      handle       The Ringbuffer handle
+ * @param[in,out]  blk          Pointer to the data block structure to release (`valid_size` updated with bytes written)
+ * @param[in]      block_ticks  Maximum duration to wait for the operation to complete
  *
  * @return
  *       - ESP_GMF_IO_OK       Operation succeeded

@@ -6,9 +6,10 @@
 
 #include "unity.h"
 #include "string.h"
+#include <unistd.h>
+#include <sys/stat.h>
 #include "freertos/FreeRTOS.h"
 #include "esp_private/esp_clk.h"
-#include "driver/sdmmc_host.h"
 #include "esp_log.h"
 
 #include "esp_random.h"
@@ -17,20 +18,53 @@
 #include "esp_gmf_block.h"
 
 static const char *TAG = "TEST_ESP_GMF_BLOCK";
-static bool        read_is_done;
-static bool        write_is_done;
-static bool        is_abort_read;
-static bool        is_abort_write;
-static uint8_t     block_size_type;  // 1 for random size; 2 for specific size; others is fixed size
-static bool        use_random_delay;
-uint32_t           specific_block_size = 0;
-static bool        read_run;
-static bool        write_run;
+static bool read_is_done;
+static bool write_is_done;
+static bool is_abort_read;
+static bool is_abort_write;
+static uint8_t block_size_type;  // 1 for random size; 2 for specific size; others is fixed size
+static bool use_random_delay;
+static uint32_t specific_block_size = 0;
 
-static const char *file_name       = "/sdcard/gmf_ut_test2.mp3";
-static const char *file2_name      = "/sdcard/gmf_ut_test_out.mp3";
-int                file2_indx      = 0;
-char               file2_path[100] = "";
+static volatile bool read_run = false;
+static volatile bool write_run = false;
+
+static const char *file_name = "/sdcard/gmf_ut_test2.mp3";
+static const char *file2_name = "/sdcard/gmf_ut_test_out.mp3";
+int file2_indx = 0;
+char file2_path[100] = "";
+static uint32_t block_pace_us;
+
+static void block_set_pace(uint32_t writer_chunk, uint32_t reader_chunk, uint32_t loops, uint32_t budget_ms)
+{
+    struct stat st = {0};
+    block_pace_us = 100;
+    if (stat(file_name, &st) != 0 || st.st_size <= 0 || writer_chunk == 0 || reader_chunk == 0 || loops == 0) {
+        ESP_LOGW(TAG, "Pace fallback %u us", block_pace_us);
+        return;
+    }
+    uint64_t writer_sleeps = ((uint64_t)st.st_size + writer_chunk - 1) / writer_chunk;
+    uint64_t reader_sleeps = ((uint64_t)st.st_size + reader_chunk - 1) / reader_chunk;
+    uint64_t sleeps = (writer_sleeps + reader_sleeps) * loops;
+    uint64_t us = ((uint64_t)budget_ms * 1000ULL) / sleeps;
+    if (us < 20) {
+        us = 20;
+    }
+    if (us > 3000) {
+        us = 3000;
+    }
+    block_pace_us = (uint32_t)us;
+    ESP_LOGI(TAG, "Pace %u us, file %ld, chunks %u/%u, loops %u, budget %u ms",
+             block_pace_us, (long)st.st_size, writer_chunk, reader_chunk, loops, budget_ms);
+}
+
+static void block_pace_sleep(void)
+{
+    if (use_random_delay && block_pace_us > 0) {
+        int random_delay = esp_random() % block_pace_us + block_pace_us / 2;
+        usleep(random_delay);
+    }
+}
 
 static void acquire_write_task(void *param)
 {
@@ -38,6 +72,8 @@ static void acquire_write_task(void *param)
     FILE *f = fopen(file_name, "rb");
     if (f == NULL) {
         ESP_LOGE(TAG, "Open file failed on %s, %d", file_name, __LINE__);
+        /* Unblock a reader already waiting in acquire_read(). */
+        esp_gmf_block_done_write(bk);
         read_is_done = true;
         vTaskDelete(NULL);
     }
@@ -84,9 +120,7 @@ static void acquire_write_task(void *param)
             ESP_LOGE(TAG, "Acquire write quit,ret:%d", result);
             break;
         }
-        if (use_random_delay) {
-            vTaskDelay(start_time * 4 / portTICK_PERIOD_MS);
-        }
+        block_pace_sleep();
         int ret = fread(buf, 1, blk_buf.buf_length, f);
 
         file_sz += ret;
@@ -149,9 +183,7 @@ static void acquire_read_task(void *param)
         int ret = esp_gmf_block_acquire_read(bk, &blk_buf, wanted_size, portMAX_DELAY);
         total_cnt += (esp_clk_rtc_time() - start_cnt);
 
-        if (use_random_delay) {
-            vTaskDelay(start_time * 1 / portTICK_PERIOD_MS);
-        }
+        block_pace_sleep();
 
         if (ret < ESP_OK) {
             if (ret == ESP_GMF_IO_ABORT) {
@@ -163,8 +195,8 @@ static void acquire_read_task(void *param)
         file_sz += blk_buf.valid_size;
         buf = blk_buf.buf;
         ret = fwrite(buf, 1, blk_buf.valid_size, f);
-
-        if (blk_buf.is_last == true) {
+        /* Source EOF, or the RAM cache cannot hold this write. */
+        if (blk_buf.is_last == true || ret < (int)blk_buf.valid_size) {
             write_run = false;
         }
         // printf("%02x ", buf[0]);
@@ -183,8 +215,7 @@ TEST_CASE("Read and write with RANDOM SIZE + NO DELAY on different task", "[ESP_
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("ESP_GMF_BLOCK", ESP_LOG_DEBUG);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     esp_gmf_block_handle_t bk = NULL;
     esp_gmf_block_create(2 * 1000, 4, &bk);
@@ -206,8 +237,14 @@ TEST_CASE("Read and write with RANDOM SIZE + NO DELAY on different task", "[ESP_
         start_cnt = esp_clk_rtc_time();
         read_is_done = false;
         write_is_done = false;
-        xTaskCreate(acquire_read_task, "acq_read", 4096, bk, task_prio[i % 3][0], NULL);
+        read_run = false;
+        write_run = false;
         xTaskCreate(acquire_write_task, "acq_write", 4096, bk, task_prio[i % 3][1], NULL);
+        while (!read_run && !read_is_done) {
+            vTaskDelay(1 / portTICK_PERIOD_MS);
+        }
+        TEST_ASSERT_TRUE_MESSAGE(read_run, "Open input file failed");
+        xTaskCreate(acquire_read_task, "acq_read", 4096, bk, task_prio[i % 3][0], NULL);
         while (1) {
             vTaskDelay(1 / portTICK_PERIOD_MS);
             if (read_is_done && write_is_done) {
@@ -221,7 +258,7 @@ TEST_CASE("Read and write with RANDOM SIZE + NO DELAY on different task", "[ESP_
         vTaskDelay(100 / portTICK_PERIOD_MS);
     }
     esp_gmf_block_destroy(bk);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
 }
 
 TEST_CASE("Read and write with FIXED SIZE + NO DELAY on different task", "[ESP_GMF_BLOCK]")
@@ -229,8 +266,7 @@ TEST_CASE("Read and write with FIXED SIZE + NO DELAY on different task", "[ESP_G
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("ESP_GMF_BLOCK", ESP_LOG_DEBUG);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     esp_gmf_block_handle_t bk = NULL;
     esp_gmf_block_create(2 * 1000, 4, &bk);
@@ -265,7 +301,7 @@ TEST_CASE("Read and write with FIXED SIZE + NO DELAY on different task", "[ESP_G
         esp_gmf_block_reset(bk);
     }
     esp_gmf_block_destroy(bk);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
 }
 
 TEST_CASE("Read and write with RANDOM SIZE + RANDOM DELAY on different task", "[ESP_GMF_BLOCK]")
@@ -273,8 +309,7 @@ TEST_CASE("Read and write with RANDOM SIZE + RANDOM DELAY on different task", "[
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("ESP_GMF_BLOCK", ESP_LOG_DEBUG);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     esp_gmf_block_handle_t bk = NULL;
     esp_gmf_block_create(2 * 1000, 4, &bk);
@@ -290,6 +325,8 @@ TEST_CASE("Read and write with RANDOM SIZE + RANDOM DELAY on different task", "[
 
     uint32_t loop_times = 10;
     file2_indx = 0;
+    /* Random chunks average about 320 B written and 640 B read. */
+    block_set_pace(320, 640, loop_times, 5000);
     for (int i = 0; i < loop_times; ++i) {
         printf("\r\n\r\n ---------- RANDOM SIZE + RANDOM DELAY, %d, priority:%ld, %ld  ---------- \r\n", i, task_prio[i % 3][0], task_prio[i % 3][1]);
         start_cnt = esp_clk_rtc_time();
@@ -310,7 +347,7 @@ TEST_CASE("Read and write with RANDOM SIZE + RANDOM DELAY on different task", "[
         vTaskDelay(100 / portTICK_PERIOD_MS);
     }
     esp_gmf_block_destroy(bk);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
 }
 
 TEST_CASE("Read and write with FIXED SIZE + RANDOM DELAY", "[ESP_GMF_BLOCK]")
@@ -318,8 +355,7 @@ TEST_CASE("Read and write with FIXED SIZE + RANDOM DELAY", "[ESP_GMF_BLOCK]")
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("ESP_GMF_BLOCK", ESP_LOG_DEBUG);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     esp_gmf_block_handle_t bk = NULL;
     esp_gmf_block_create(2 * 1000, 4, &bk);
@@ -335,6 +371,7 @@ TEST_CASE("Read and write with FIXED SIZE + RANDOM DELAY", "[ESP_GMF_BLOCK]")
 
     uint32_t loop_times = 10;
     file2_indx = 0;
+    block_set_pace(2000, 2000, loop_times, 5000);
     for (int i = 0; i < loop_times; ++i) {
         printf("\r\n\r\n ---------- FIXED SIZE + RANDOM DELAY %d, priority:%ld, %ld  ---------- \r\n", i, task_prio[i % 3][0], task_prio[i % 3][1]);
 
@@ -355,7 +392,7 @@ TEST_CASE("Read and write with FIXED SIZE + RANDOM DELAY", "[ESP_GMF_BLOCK]")
         esp_gmf_block_reset(bk);
     }
     esp_gmf_block_destroy(bk);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
 }
 
 TEST_CASE("Read and write with SPECIFIC SIZE + NO DELAY", "[ESP_GMF_BLOCK]")
@@ -363,8 +400,7 @@ TEST_CASE("Read and write with SPECIFIC SIZE + NO DELAY", "[ESP_GMF_BLOCK]")
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("ESP_GMF_BLOCK", ESP_LOG_DEBUG);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     esp_gmf_block_handle_t bk = NULL;
     esp_gmf_block_create(2 * 1000, 4, &bk);
@@ -406,15 +442,14 @@ TEST_CASE("Read and write with SPECIFIC SIZE + NO DELAY", "[ESP_GMF_BLOCK]")
         esp_gmf_block_reset(bk);
     }
     esp_gmf_block_destroy(bk);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
 }
 
 TEST_CASE("Abort when read and write with FIXED SIZE + RANDOM DELAY", "[ESP_GMF_BLOCK]")
 {
     esp_log_level_set("*", ESP_LOG_INFO);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     is_abort_read = false;
     is_abort_write = false;
@@ -428,6 +463,8 @@ TEST_CASE("Abort when read and write with FIXED SIZE + RANDOM DELAY", "[ESP_GMF_
 
     uint32_t loop_times = 10;
     file2_indx = 0;
+    /* One full copy would take ~1 s, so the 100..300 ms abort still lands mid-transfer. */
+    block_set_pace(2000, 2000, 1, 1000);
     for (int i = 0; i < loop_times; ++i) {
         printf("\r\n\r\n ----------ABORT with FIXED SIZE + RANDOM DELAY %d, priority:%ld, %ld  ---------- \r\n", i, task_prio[i % 3][0], task_prio[i % 3][1]);
 
@@ -458,7 +495,7 @@ TEST_CASE("Abort when read and write with FIXED SIZE + RANDOM DELAY", "[ESP_GMF_
         esp_gmf_block_reset(bk);
     }
     esp_gmf_block_destroy(bk);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
 }
 
 TEST_CASE("Wrap Check", "[ESP_GMF_BLOCK]")
@@ -617,6 +654,50 @@ TEST_CASE("Abort and clear abort function", "[ESP_GMF_BLOCK]")
     blk.valid_size = sizeof(test_data);
     ret = esp_gmf_block_release_write(bk, &blk, portMAX_DELAY);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, ret);
+
+    esp_gmf_block_destroy(bk);
+}
+
+TEST_CASE("Set align rejects busy buffer and resets flags on reuse", "[ESP_GMF_BLOCK]")
+{
+    esp_gmf_block_handle_t bk = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_block_create(64, 2, &bk));
+    TEST_ASSERT_NOT_NULL(bk);
+
+    /* Align first so a subsequent set_align with the same alignment hits the reuse branch */
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_block_set_align(bk, 16, 16));
+
+    esp_gmf_data_bus_block_t blk = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_block_acquire_write(bk, &blk, 32, 0));
+    memset(blk.buf, 0x5A, 32);
+    blk.valid_size = 32;
+    blk.is_last = true;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_block_release_write(bk, &blk, 0));
+
+    /* Buffer has unread data: reuse must not bypass fill_size != 0 */
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_INVALID_STATE, esp_gmf_block_set_align(bk, 16, 16));
+
+    /* Drain unread data. Exact-size read leaves is_last=0: block only sets is_last when
+     * fill_size < wanted_size (or empty + _is_write_done). After drain, fill_size==0 while
+     * _is_write_done remains 1 until set_align reuse clears it. */
+    esp_gmf_data_bus_block_t rblk = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_block_acquire_read(bk, &rblk, 32, 0));
+    TEST_ASSERT_EQUAL(32, rblk.valid_size);
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_block_release_read(bk, &rblk, 0));
+
+    /* Reuse when idle must reset _is_write_done so new writes can be read normally */
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_block_set_align(bk, 16, 16));
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_block_acquire_write(bk, &blk, 16, 0));
+    memset(blk.buf, 0xA5, 16);
+    blk.valid_size = 16;
+    blk.is_last = false;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_block_release_write(bk, &blk, 0));
+
+    memset(&rblk, 0, sizeof(rblk));
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_block_acquire_read(bk, &rblk, 16, 0));
+    TEST_ASSERT_EQUAL(16, rblk.valid_size);
+    TEST_ASSERT_FALSE(rblk.is_last);
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_block_release_read(bk, &rblk, 0));
 
     esp_gmf_block_destroy(bk);
 }

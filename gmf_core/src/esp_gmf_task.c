@@ -78,7 +78,6 @@ typedef struct _esp_gmf_task {
     void                       *_strategy_ctx;   /*!< Context for strategy function */
 
     /* Private */
-    void                       *oal_thread;      /*!< Handle to the thread */
     void                       *lock;            /*!< Mutex lock for task synchronization */
     void                       *event_group;     /*!< Event group for wait events */
     void                       *block_sem;       /*!< Semaphore for blocking tasks */
@@ -229,6 +228,15 @@ static inline void __esp_gmf_task_handle_reset_action(esp_gmf_task_t *tsk)
     }
 }
 
+static inline esp_gmf_job_t *__esp_gmf_skip_deleted_jobs(esp_gmf_job_t *job)
+{
+    while (job && job->is_deleted) {
+        ESP_LOGD(TAG, "Skip marked deleted job [wk:%p, ctx:%p, label:%s]", job, job->ctx, job->label);
+        job = job->next;
+    }
+    return job;
+}
+
 static inline esp_gmf_job_t *__esp_gmf_get_next_job(esp_gmf_task_t *tsk, esp_gmf_job_t *worker)
 {
     esp_gmf_job_t *next_job = worker->next;
@@ -238,11 +246,7 @@ static inline esp_gmf_job_t *__esp_gmf_get_next_job(esp_gmf_task_t *tsk, esp_gmf
         esp_gmf_job_item_free(worker);
     }
 
-    // Skip marked deleted jobs in the linked list
-    while (next_job && next_job->is_deleted) {
-        ESP_LOGD(TAG, "Skip marked deleted job [wk:%p, ctx:%p, label:%s]", next_job, next_job->ctx, next_job->label);
-        next_job = next_job->next;
-    }
+    next_job = __esp_gmf_skip_deleted_jobs(next_job);
 
     if (next_job) {
         return next_job;
@@ -270,6 +274,10 @@ static inline int __gmf_task_handle_user_action(esp_gmf_task_t *tsk, esp_gmf_job
         GMF_TASK_SET_STATE_BITS(tsk->event_group, GMF_TASK_PAUSE_BIT);
         TASK_CLR_ACTION(tsk->_actions, GMF_TASK_ACTION_TYPE_PAUSE);
         __esp_gmf_task_acquire_signal(tsk, portMAX_DELAY);
+        if (TASK_HAS_ACTION(tsk->_actions, GMF_TASK_ACTION_TYPE_STOP) && (tsk->state != ESP_GMF_EVENT_STATE_ERROR)) {
+            __esp_gmf_task_delete_jobs(tsk);
+            return GMF_TASK_STRATEGY_ACTION_STOP;
+        }
         ESP_LOGI(TAG, "Resume task, [%s-%p, wk:%p, job:%p-%s]", OBJ_GET_TAG((esp_gmf_obj_handle_t)(tsk)), tsk, worker,
                  worker ? worker->ctx : NULL, worker ? worker->label : "NULL");
         __esp_gmf_task_event_state_change_and_notify(tsk, ESP_GMF_EVENT_STATE_RUNNING);
@@ -322,8 +330,7 @@ static inline int __process_func(esp_gmf_task_handle_t handle, void *para)
             if (worker->times == ESP_GMF_JOB_TIMES_ONCE) {
                 ESP_LOGW(TAG, "Continue once job easy to infinite loop, [wk:%p, ctx:%p, label:%s]", worker, worker->ctx, worker->label);
             }
-            // Restart the first job
-            worker = tsk->working;
+            worker = __esp_gmf_skip_deleted_jobs(tsk->working);
             continue;
         } else if (worker->ret == ESP_GMF_JOB_ERR_TRUNCATE) {
             if (worker->times == ESP_GMF_JOB_TIMES_ONCE) {
@@ -339,7 +346,7 @@ static inline int __process_func(esp_gmf_task_handle_t handle, void *para)
             }
         } else if (worker->ret == ESP_GMF_JOB_ERR_DONE) {
             ESP_LOGI(TAG, "Job is done, [tsk:%s-%p, wk:%p, job:%p-%s]", OBJ_GET_TAG((esp_gmf_obj_handle_t)tsk), tsk, worker, worker->ctx, worker->label);
-            esp_gmf_job_t *next_worker = worker->next;
+            esp_gmf_job_t *next_worker = __esp_gmf_skip_deleted_jobs(worker->next);
             __esp_gmf_task_del_job_at(tsk, worker);
             esp_gmf_job_stack_remove(tsk->start_stack, (uint32_t)worker);
             worker = next_worker;
@@ -411,10 +418,10 @@ static inline int __process_func(esp_gmf_task_handle_t handle, void *para)
         worker = __esp_gmf_get_next_job(tsk, worker);
     }
     tsk->state = quit_state;
-    TASK_CLR_ACTION(tsk->_actions, GMF_TASK_ACTION_TYPE_RUNNING);
     __esp_gmf_event_state_notify(tsk, ESP_GMF_EVT_TYPE_CHANGE_STATE, tsk->state);
-    GMF_TASK_SET_STATE_BITS(tsk->event_group, GMF_TASK_STOP_BIT);
+    TASK_CLR_ACTION(tsk->_actions, GMF_TASK_ACTION_TYPE_RUNNING);
     TASK_CLR_ACTION(tsk->_actions, GMF_TASK_ACTION_TYPE_STOP);
+    GMF_TASK_SET_STATE_BITS(tsk->event_group, GMF_TASK_STOP_BIT);
     return result;
 }
 
@@ -437,11 +444,16 @@ static void esp_gmf_thread_fun(void *pv)
                 TASK_CLR_ACTION(tsk->_actions, GMF_TASK_ACTION_TYPE_RUN);
             }
         }
+        // Clear any STOP_BIT set by the previous cycle's terminate tail before publishing RUN_BIT
+        GMF_TASK_CLR_STATE_BITS(tsk->event_group, GMF_TASK_STOP_BIT);
         // Set RUN_BIT before io open for maybe time consuming
         GMF_TASK_SET_STATE_BITS(tsk->event_group, GMF_TASK_RUN_BIT);
         int ret = __esp_gmf_task_event_state_change_and_notify(tsk, ESP_GMF_EVENT_STATE_RUNNING);
         if (ret != ESP_GMF_ERR_OK) {
+            tsk->state = ESP_GMF_EVENT_STATE_ERROR;
             TASK_CLR_ACTION(tsk->_actions, GMF_TASK_ACTION_TYPE_RUNNING);
+            TASK_CLR_ACTION(tsk->_actions, GMF_TASK_ACTION_TYPE_PAUSE);
+            TASK_CLR_ACTION(tsk->_actions, GMF_TASK_ACTION_TYPE_STOP);
             ESP_LOGE(TAG, "Failed on prepare, [%s,%p],ret:%d", OBJ_GET_TAG((esp_gmf_obj_handle_t)tsk), tsk, ret);
             // Clear the jobs, to make sure the task re-running must need to loading jobs again
             __esp_gmf_task_delete_jobs(tsk);
@@ -455,10 +467,9 @@ static void esp_gmf_thread_fun(void *pv)
     }
 ESP_GMF_THREAD_EXIT:
     tsk->state = ESP_GMF_EVENT_STATE_NONE;
-    void *oal_thread = tsk->oal_thread;
     GMF_TASK_SET_STATE_BITS(tsk->event_group, GMF_TASK_EXIT_BIT);
     ESP_LOGD(TAG, "Thread destroyed! [%s,%p]", OBJ_GET_TAG((esp_gmf_obj_handle_t)tsk), tsk);
-    esp_gmf_oal_thread_delete(oal_thread);
+    esp_gmf_oal_thread_delete(NULL);
 }
 
 static esp_gmf_err_t _task_new(void *cfg, esp_gmf_obj_handle_t *handle)
@@ -469,7 +480,10 @@ static esp_gmf_err_t _task_new(void *cfg, esp_gmf_obj_handle_t *handle)
 esp_gmf_err_t esp_gmf_task_init(esp_gmf_task_cfg_t *config, esp_gmf_task_handle_t *tsk_hd)
 {
     ESP_GMF_NULL_CHECK(TAG, tsk_hd, return ESP_GMF_ERR_INVALID_ARG);
-    ESP_GMF_NULL_CHECK(TAG, config, return ESP_GMF_ERR_INVALID_ARG);
+    if (config == NULL || config->thread.stack <= 0) {
+        ESP_LOGE(TAG, "Invalid task configuration");
+        return ESP_GMF_ERR_INVALID_ARG;
+    }
     esp_gmf_task_t *handle = calloc(1, sizeof(struct _esp_gmf_task));
     ESP_GMF_MEM_CHECK(TAG, handle, return ESP_GMF_ERR_MEMORY_LACK);
     handle->lock = esp_gmf_oal_mutex_create();
@@ -504,10 +518,9 @@ esp_gmf_err_t esp_gmf_task_init(esp_gmf_task_cfg_t *config, esp_gmf_task_handle_
     obj->new_obj = _task_new;
     obj->del_obj = esp_gmf_task_deinit;
 
-    if (cfg->thread.stack > 0) {
-        handle->thread.stack = cfg->thread.stack;
-        handle->thread.stack_in_ext = cfg->thread.stack_in_ext;
-    }
+    handle->thread.stack = cfg->thread.stack;
+    handle->thread.stack_in_ext = cfg->thread.stack_in_ext;
+
     if (cfg->thread.prio) {
         handle->thread.prio = cfg->thread.prio;
     } else {
@@ -519,14 +532,12 @@ esp_gmf_err_t esp_gmf_task_init(esp_gmf_task_cfg_t *config, esp_gmf_task_handle_
         handle->thread.core = DEFAULT_ESP_GMF_TASK_CORE;
     }
     TASK_SET_ACTION(handle->_actions, GMF_TASK_ACTION_TYPE_CREATED);
-    if (handle->thread.stack > 0) {
-        ret = esp_gmf_oal_thread_create(&handle->oal_thread, OBJ_GET_TAG(obj), esp_gmf_thread_fun, handle, handle->thread.stack,
-                                        handle->thread.prio, handle->thread.stack_in_ext, handle->thread.core);
-        if (ret == ESP_GMF_ERR_FAIL) {
-            TASK_CLR_ACTION(handle->_actions, GMF_TASK_ACTION_TYPE_CREATED);
-            ESP_LOGE(TAG, "Create thread failed, [%s]", OBJ_GET_TAG((esp_gmf_obj_handle_t)handle));
-            goto _tsk_init_failed;
-        }
+    ret = esp_gmf_oal_thread_create(NULL, OBJ_GET_TAG(obj), esp_gmf_thread_fun, handle, handle->thread.stack,
+                                    handle->thread.prio, handle->thread.stack_in_ext, handle->thread.core);
+    if (ret == ESP_GMF_ERR_FAIL) {
+        TASK_CLR_ACTION(handle->_actions, GMF_TASK_ACTION_TYPE_CREATED);
+        ESP_LOGE(TAG, "Create thread failed, [%s]", OBJ_GET_TAG((esp_gmf_obj_handle_t)handle));
+        goto _tsk_init_failed;
     }
     handle->state = ESP_GMF_EVENT_STATE_INITIALIZED;
     *tsk_hd = handle;
@@ -678,6 +689,7 @@ esp_gmf_err_t esp_gmf_task_run(esp_gmf_task_handle_t handle)
         ESP_LOGW(TAG, "No task for run, %s, [%s,%p]", esp_gmf_event_get_state_str(tsk->state), OBJ_GET_TAG((esp_gmf_obj_handle_t)tsk), tsk);
         return ESP_GMF_ERR_INVALID_STATE;
     }
+    GMF_TASK_CLR_STATE_BITS(tsk->event_group, GMF_TASK_RUN_BIT | GMF_TASK_PAUSE_BIT | GMF_TASK_RESUME_BIT | GMF_TASK_STOP_BIT);
     TASK_SET_ACTION(tsk->_actions, GMF_TASK_ACTION_TYPE_RUN);
     xSemaphoreGive(tsk->block_sem);
     // Wait for run finished

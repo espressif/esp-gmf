@@ -44,6 +44,7 @@ typedef struct {
     uint32_t      consumed_bytes;
     uint32_t      consumer_wait_count;
     uint32_t      consumer_pause_count;
+    bool          verify_failed;
     TaskHandle_t  consumer_task;
 } preload_context_t;
 
@@ -204,10 +205,14 @@ static void consumer_task(void *arg)
                 if (data_ptr[i] != expected) {
                     ESP_LOGE(TAG, "Data verification failed at offset %u: got %u, expected %u",
                              total_consumed + i, data_ptr[i], expected);
-                    TEST_FAIL_MESSAGE("Data verification failed");
+                    ctx->verify_failed = true;
+                    break;
                 }
             }
             esp_gmf_io_release_read(&io->base, &payload, 0);
+            if (ctx->verify_failed) {
+                break;
+            }
             total_consumed += payload.valid_size;
             ctx->consumed_bytes = total_consumed;
             ESP_LOGD(TAG, "Consumer: read %u bytes, total %u", payload.valid_size, total_consumed);
@@ -257,6 +262,7 @@ TEST_CASE("GMF IO preload functionality test - slow producer", "[ESP_GMF_IO]")
     ESP_LOGI(TAG, "  Consumed bytes: %u", ctx.consumed_bytes);
     ESP_LOGI(TAG, "  Consumer wait count: %u", ctx.consumer_wait_count);
     ESP_LOGI(TAG, "  Consumer pause count: %u", ctx.consumer_pause_count);
+    TEST_ASSERT_FALSE_MESSAGE(ctx.verify_failed, "Data verification failed");
     TEST_ASSERT_GREATER_THAN(0, ctx.consumer_pause_count);
     TEST_ASSERT_EQUAL(ctx.test_io->produced_bytes, ctx.consumed_bytes);
 
@@ -294,6 +300,7 @@ TEST_CASE("GMF IO preload functionality test - fast producer", "[ESP_GMF_IO]")
     ESP_LOGI(TAG, "  Consumed bytes: %u", ctx.consumed_bytes);
     ESP_LOGI(TAG, "  Consumer wait count: %u", ctx.consumer_wait_count);
     ESP_LOGI(TAG, "  Consumer pause count: %u", ctx.consumer_pause_count);
+    TEST_ASSERT_FALSE_MESSAGE(ctx.verify_failed, "Data verification failed");
     TEST_ASSERT_EQUAL(ctx.test_io->produced_bytes, ctx.consumed_bytes);
 
     if (ctx.test_io) {

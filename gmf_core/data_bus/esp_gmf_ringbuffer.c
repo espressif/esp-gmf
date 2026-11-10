@@ -43,15 +43,16 @@ esp_gmf_err_t esp_gmf_rb_create(int block_size, int n_blocks, esp_gmf_rb_handle_
     }
     struct esp_gmf_ringbuffer *rb = NULL;
     *handle = NULL;
-    bool _success = (
-                        (rb            = esp_gmf_oal_malloc(sizeof(struct esp_gmf_ringbuffer))) &&
-                        (rb->p_o       = esp_gmf_oal_calloc(n_blocks, block_size)) &&
-                        (rb->can_read  = xSemaphoreCreateBinary()) &&
-                        (rb->lock      = xSemaphoreCreateMutex()) &&
-                        (rb->can_write = xSemaphoreCreateBinary())
-                    );
-
-    ESP_GMF_MEM_CHECK(TAG, _success, goto _esp_gmf_rb_init_failed);
+    rb = esp_gmf_oal_calloc(1, sizeof(struct esp_gmf_ringbuffer));
+    ESP_GMF_MEM_CHECK(TAG, rb, goto _esp_gmf_rb_init_failed);
+    rb->p_o = esp_gmf_oal_malloc((size_t)n_blocks * (size_t)block_size);
+    ESP_GMF_MEM_CHECK(TAG, rb->p_o, goto _esp_gmf_rb_init_failed);
+    rb->can_read = xSemaphoreCreateBinary();
+    ESP_GMF_MEM_CHECK(TAG, rb->can_read, goto _esp_gmf_rb_init_failed);
+    rb->lock = xSemaphoreCreateMutex();
+    ESP_GMF_MEM_CHECK(TAG, rb->lock, goto _esp_gmf_rb_init_failed);
+    rb->can_write = xSemaphoreCreateBinary();
+    ESP_GMF_MEM_CHECK(TAG, rb->can_write, goto _esp_gmf_rb_init_failed);
     rb->p_r = rb->p_w = rb->p_o;
     rb->fill_cnt = 0;
     rb->size = block_size * n_blocks;
@@ -304,14 +305,16 @@ esp_gmf_err_io_t esp_gmf_rb_release_write(esp_gmf_rb_handle_t handle, esp_gmf_da
         }
     }
 write_err:
+    blk->valid_size = total_write_size;
     if (total_write_size > 0) {
         xSemaphoreGive(rb->can_read);
-        ret_val = ESP_GMF_IO_OK;
+        if (ret_val == ESP_GMF_IO_TIMEOUT) {
+            ESP_LOGW(TAG, "Ringbuf release timeout with partial data (%d), set timeout to portMAX_DELAY if data is critical", total_write_size);
+        }
     }
     ESP_LOGV(TAG, "RLS_WR-:%p, ret:%d, ws:%d, fill:%ld", rb, ret_val, total_write_size, rb->fill_cnt);
-    if (blk->is_last) {
+    if (blk->is_last && ret_val == ESP_GMF_IO_OK) {
         esp_gmf_rb_done_write(rb);
-        ret_val = ESP_GMF_IO_OK;
     }
     return ret_val;
 }

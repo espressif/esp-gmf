@@ -27,6 +27,11 @@ esp_gmf_err_io_t _file_acquire_read(esp_gmf_io_handle_t handle, void *payload, u
     esp_gmf_payload_t *pload = (esp_gmf_payload_t *)payload;
     pload->valid_size = wanted_size;
     vTaskDelay(3 / portTICK_PERIOD_MS);
+    /* ABORT is one shot. Leaving it set aborts the read that follows a RESET. */
+    if (file_io->acquire_read_return == ESP_GMF_IO_ABORT) {
+        file_io->acquire_read_return = ESP_GMF_IO_OK;
+        return ESP_GMF_IO_ABORT;
+    }
     return file_io->acquire_read_return;
 }
 
@@ -73,13 +78,14 @@ static esp_gmf_err_t _file_delete(esp_gmf_io_handle_t io)
 {
     fake_io_t *file_io = (fake_io_t *)io;
     ESP_LOGI(TAG, "%s, %s-%p", __func__, OBJ_GET_TAG(file_io), file_io);
+    esp_gmf_err_t ret = file_io->delete_return;
     void *cfg = OBJ_GET_CFG(io);
     if (cfg) {
         esp_gmf_oal_free(cfg);
     }
     esp_gmf_io_deinit(io);
     esp_gmf_oal_free(file_io);
-    return file_io->delete_return;
+    return ret;
 }
 
 static esp_gmf_err_t fake_io_new(void *cfg, esp_gmf_obj_handle_t *io)

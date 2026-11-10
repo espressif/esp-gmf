@@ -274,6 +274,9 @@ esp_gmf_err_io_t esp_gmf_pbuf_acquire_write(esp_gmf_pbuf_handle_t handle, esp_gm
     if (pbuf->empty_head->block.buf_length < wanted_size) {
         if (pbuf->empty_head->block.buf) {
             esp_gmf_oal_free(pbuf->empty_head->block.buf);
+            pbuf->empty_head->block.buf = NULL;
+            pbuf->empty_head->block.buf_length = 0;
+            pbuf->empty_head->block.valid_size = 0;
         }
         if (pbuf_alloc_payload_buf(pbuf, wanted_size, &pbuf->empty_head->block.buf) != ESP_GMF_IO_OK) {
             pbuf_unlock(pbuf->lock);

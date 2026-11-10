@@ -59,7 +59,7 @@ typedef esp_gmf_err_t (*esp_gmf_task_strategy_func)(esp_gmf_task_handle_t handle
  *         priority, CPU core affinity, and whether the stack is allocated in external memory.
  */
 typedef struct esp_gmf_task_config {
-    int       stack;             /*!< Size of the task stack */
+    int       stack;             /*!< Size of the task stack in bytes (must be > 0) */
     int       prio;              /*!< Priority of the task */
     uint32_t  core         : 4;  /*!< CPU core affinity for the task */
     uint32_t  stack_in_ext : 4;  /*!< Flag indicating if the stack is in external memory */
@@ -161,6 +161,10 @@ esp_gmf_err_t esp_gmf_task_insert_head_job(esp_gmf_task_handle_t handle, const c
 
 /**
  * @brief  Set the event callback function for a GMF task
+ *
+ * @note  The callback runs synchronously on the task's worker thread. Do not call blocking task or pipeline
+ *        control APIs (such as `esp_gmf_task_stop`, `esp_gmf_task_run`, `esp_gmf_task_pause`, `esp_gmf_task_resume`)
+ *        for the same task from inside this callback.
  *
  * @param[in]  handle  GMF task handle
  * @param[in]  cb      Event callback function

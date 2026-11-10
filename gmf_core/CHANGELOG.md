@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- Supported stopping a GMF task directly from `PAUSED` state without triggering a transient resume
+
+### Bug Fixes
+
+- Fixed multiple issues in GMF core, including memory leaks, invalid memory access, resource cleanup, data bus synchronization (`esp_gmf_rb_release_write` partial-write `ESP_GMF_IO_TIMEOUT` and `valid_size` update, `esp_gmf_fifo_acquire_write` timeout return), pipeline state handling, buffered I/O error propagation, URI parsing (scheme default port and RFC 3986 authority boundary), and argument/capability handling
+- Fixed task scheduling and execution issues (including rejecting `stack <= 0` in `esp_gmf_task_init`), and improved unit test reliability and coverage
+- Cleared stale event bits on `esp_gmf_task_run` and ordered stop action cleanup before signaling `STOP_BIT`
+- Updated `pipeline->state` before invoking user callbacks, including `RUNNING` when the tail element opens
+- Skipped reader drain wait on `esp_gmf_io_close` and used atomic operations for IO control flags
+
 ## v1.1.0
 
 ### Features
