@@ -94,20 +94,21 @@ struct audio_render_t {
     esp_audio_render_stream_id_t      solo_stream;
 };
 
+static inline uint8_t get_input_stream_num(audio_render_t* render)
+{
+    return render->stream_num > 1 ? (render->stream_num - 1) : render->stream_num;
+}
+
 static inline audio_render_stream_t* get_stream(audio_render_t* render, esp_audio_render_stream_id_t stream_id)
 {
-    uint8_t idx = 0;
     if (stream_id == ESP_AUDIO_RENDER_MIXED_STREAM) {
         if (render->stream_num > 1) {
-            idx = render->stream_num - 1;
-        } else {
-            return NULL;
+            return &render->streams[render->stream_num - 1];
         }
-    } else {
-        idx = stream_id;
+        return NULL;
     }
-    if (idx < render->stream_num) {
-        return &render->streams[idx];
+    if (stream_id < get_input_stream_num(render)) {
+        return &render->streams[stream_id];
     }
     return NULL;
 }
@@ -755,7 +756,7 @@ esp_audio_render_err_t esp_audio_render_set_solo_stream(esp_audio_render_handle_
         return ESP_AUDIO_RENDER_ERR_INVALID_ARG;
     }
     audio_render_t *audio_render = (audio_render_t *)render;
-    if (stream_id >= audio_render->stream_num && stream_id != ESP_AUDIO_RENDER_MIXED_STREAM) {
+    if (stream_id >= get_input_stream_num(audio_render) && stream_id != ESP_AUDIO_RENDER_MIXED_STREAM) {
         ESP_LOGE(TAG, "Invalid stream id %d", stream_id);
         return ESP_AUDIO_RENDER_ERR_INVALID_ARG;
     }

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+- Return `ESP_AUDIO_RENDER_ERR_NOT_SUPPORTED` when a required channel, bit, or sample-rate converter is not registered, instead of passing a NULL element tag
+- Limit numeric stream ids to the input streams, so an out-of-range id no longer selects the mixed stream
+- Stop the audio_render decode task when the simple player reports `ESP_ASP_STATE_ERROR`
+- Return from the audio_render and simple_piano examples when the DAC device fails to initialize, instead of using a NULL codec handle
+- Keep the released piano note for the release tail, and clear the song render task handle when playback finishes
+
+### Docs
+
+- Corrected the `esp_audio_render_sample_info_t` field name in the README examples
+
 ## v1.1.0
 
 ### Features

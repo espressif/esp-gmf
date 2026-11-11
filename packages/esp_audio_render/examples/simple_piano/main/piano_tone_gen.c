@@ -240,7 +240,7 @@ int piano_tone_gen_note_from_offset(piano_tone_gen_handle_t handle,
                                     int16_t *buffer,
                                     uint32_t buffer_size,
                                     uint32_t start_time_offset_ms,
-                                    uint16_t full_note_duration_ms)
+                                    uint32_t full_note_duration_ms)
 {
     if (!handle || !buffer || note >= NOTE_COUNT) {
         return -1;
@@ -284,7 +284,7 @@ int piano_tone_gen_note_from_offset(piano_tone_gen_handle_t handle,
         }
     }
 
-    return samples_needed;
+    return needed_bytes;
 }
 
 int piano_tone_gen_chord_float(piano_tone_gen_handle_t handle,

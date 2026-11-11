@@ -326,10 +326,15 @@ void app_main(void)
     esp_err_t ret = esp_board_device_init(ESP_BOARD_DEVICE_NAME_AUDIO_DAC);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Fail to init play codec device");
+        return;
     }
     esp_codec_dev_handle_t play_codec_handle = NULL;
     dev_audio_codec_handles_t *codec_handle = NULL;
-    esp_board_device_get_handle(ESP_BOARD_DEVICE_NAME_AUDIO_DAC, (void **)&codec_handle);
+    ret = esp_board_device_get_handle(ESP_BOARD_DEVICE_NAME_AUDIO_DAC, (void **)&codec_handle);
+    if (ret != ESP_OK || codec_handle == NULL || codec_handle->codec_dev == NULL) {
+        ESP_LOGE(TAG, "Fail to get play codec handle");
+        return;
+    }
     play_codec_handle = codec_handle->codec_dev;
     esp_codec_dev_set_out_vol(play_codec_handle, 70);
 

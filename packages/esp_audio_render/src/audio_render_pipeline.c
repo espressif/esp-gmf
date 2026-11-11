@@ -22,6 +22,9 @@
 
 static inline void add_proc(const char *pipeline_tag[], const char *proc_tag, uint8_t* element_num)
 {
+    if (proc_tag == NULL) {
+        return;
+    }
     uint8_t n = *element_num;
     // Not add duplicate one
     for (int i = 0; i < n; i++) {
@@ -48,6 +51,20 @@ static const char* get_element_tag_by_caps(esp_gmf_pool_handle_t pool, uint64_t 
         }
     }
     return NULL;
+}
+
+static esp_audio_render_err_t add_convert_proc(esp_gmf_pool_handle_t pool, uint64_t caps_cc,
+                                               const char *pipeline_tag[], uint8_t *element_num)
+{
+    const char *tag = get_element_tag_by_caps(pool, caps_cc);
+    if (tag == NULL) {
+        char str[9];
+        gmf_eightcc_to_str(caps_cc, str);
+        ESP_LOGE(TAG, "Not found element for %s", str);
+        return ESP_AUDIO_RENDER_ERR_NOT_SUPPORTED;
+    }
+    add_proc(pipeline_tag, tag, element_num);
+    return ESP_AUDIO_RENDER_ERR_OK;
 }
 
 static esp_gmf_element_handle_t get_element_by_caps(esp_gmf_pipeline_handle_t pipeline, uint64_t caps_cc)
@@ -138,25 +155,33 @@ static void audio_render_pipeline_print(const char *pipeline_tag[], uint8_t elem
 #endif
 }
 
-static uint8_t audio_render_optimize_pipeline(audio_render_pipeline_cfg_t *proc_cfg, const char *pipeline_tag[])
+static esp_audio_render_err_t audio_render_optimize_pipeline(audio_render_pipeline_cfg_t *proc_cfg, const char *pipeline_tag[],
+                                                             uint8_t *pipeline_element_num)
 {
     uint8_t element_num = 0;
+    esp_audio_render_err_t ret = ESP_AUDIO_RENDER_ERR_OK;
 
     // Add Proc which decrease data size
     if (proc_cfg->in_sample_info.channel > proc_cfg->out_sample_info.channel) {
-        const char *tag = get_element_tag_by_caps(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_CHANNEL_CONVERT);
-        add_proc(pipeline_tag, tag, &element_num);
+        ret = add_convert_proc(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_CHANNEL_CONVERT, pipeline_tag, &element_num);
+        if (ret != ESP_AUDIO_RENDER_ERR_OK) {
+            return ret;
+        }
     }
     if (proc_cfg->in_sample_info.bits_per_sample > proc_cfg->out_sample_info.bits_per_sample) {
-        const char *tag = get_element_tag_by_caps(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_BIT_CONVERT);
-        add_proc(pipeline_tag, tag, &element_num);
+        ret = add_convert_proc(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_BIT_CONVERT, pipeline_tag, &element_num);
+        if (ret != ESP_AUDIO_RENDER_ERR_OK) {
+            return ret;
+        }
     }
     uint32_t in_sample_size = SAMPLE_SIZE_PER_SECOND(proc_cfg->in_sample_info);
     uint32_t out_sample_size = SAMPLE_SIZE_PER_SECOND(proc_cfg->out_sample_info);
     if (proc_cfg->in_sample_info.sample_rate > proc_cfg->out_sample_info.sample_rate ||
         in_sample_size > out_sample_size) {
-        const char *tag = get_element_tag_by_caps(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_RATE_CONVERT);
-        add_proc(pipeline_tag, tag, &element_num);
+        ret = add_convert_proc(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_RATE_CONVERT, pipeline_tag, &element_num);
+        if (ret != ESP_AUDIO_RENDER_ERR_OK) {
+            return ret;
+        }
     }
 
     // Add Normal procs
@@ -165,22 +190,29 @@ static uint8_t audio_render_optimize_pipeline(audio_render_pipeline_cfg_t *proc_
         add_proc(pipeline_tag, tag, &element_num);
     }
     if (proc_cfg->in_sample_info.sample_rate < proc_cfg->out_sample_info.sample_rate) {
-        const char *tag = get_element_tag_by_caps(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_RATE_CONVERT);
-        add_proc(pipeline_tag, tag, &element_num);
+        ret = add_convert_proc(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_RATE_CONVERT, pipeline_tag, &element_num);
+        if (ret != ESP_AUDIO_RENDER_ERR_OK) {
+            return ret;
+        }
     }
 
     // Add Proc which decrease data size firstly
     if (proc_cfg->in_sample_info.bits_per_sample < proc_cfg->out_sample_info.bits_per_sample) {
-        const char *tag = get_element_tag_by_caps(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_BIT_CONVERT);
-        add_proc(pipeline_tag, tag, &element_num);
+        ret = add_convert_proc(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_BIT_CONVERT, pipeline_tag, &element_num);
+        if (ret != ESP_AUDIO_RENDER_ERR_OK) {
+            return ret;
+        }
     }
     if (proc_cfg->in_sample_info.channel < proc_cfg->out_sample_info.channel) {
-        const char *tag = get_element_tag_by_caps(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_CHANNEL_CONVERT);
-        add_proc(pipeline_tag, tag, &element_num);
+        ret = add_convert_proc(proc_cfg->pool, ESP_GMF_CAPS_AUDIO_CHANNEL_CONVERT, pipeline_tag, &element_num);
+        if (ret != ESP_AUDIO_RENDER_ERR_OK) {
+            return ret;
+        }
     }
 
     audio_render_pipeline_print(pipeline_tag, element_num);
-    return element_num;
+    *pipeline_element_num = element_num;
+    return ESP_AUDIO_RENDER_ERR_OK;
 }
 
 static esp_gmf_element_handle_t *get_proc_element( esp_gmf_element_handle_t proc_elements[], uint8_t proc_num, const char *el_name)
@@ -306,7 +338,17 @@ esp_audio_render_err_t audio_render_pipeline_open(audio_render_pipeline_cfg_t *p
 {
     // Optimized element order and create pipeline
     const char *pipeline_tag[proc_cfg->proc_num + 3];
-    uint8_t element_num = audio_render_optimize_pipeline(proc_cfg, pipeline_tag);
+    uint8_t element_num = 0;
+    esp_audio_render_err_t opt_ret = audio_render_optimize_pipeline(proc_cfg, pipeline_tag, &element_num);
+    if (opt_ret != ESP_AUDIO_RENDER_ERR_OK) {
+        if (proc_cfg->in_port) {
+            esp_gmf_port_deinit(proc_cfg->in_port);
+        }
+        if (proc_cfg->out_port) {
+            esp_gmf_port_deinit(proc_cfg->out_port);
+        }
+        return opt_ret;
+    }
     int ret = audio_render_new_pipeline(proc_cfg->pool, pipeline_tag, element_num,
                                         proc_cfg->proc_elements, proc_cfg->proc_num,
                                         pipeline);
