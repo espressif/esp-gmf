@@ -384,7 +384,10 @@ esp_player_err_t audio_render_create_handle(esp_audio_render_stream_handle_t *st
 
     esp_gmf_app_codec_info_t codec_info = ESP_GMF_APP_CODEC_INFO_DEFAULT();
     codec_info.play_info.sample_rate = sample_rate;
+    codec_info.play_info.bits_per_sample = bits_per_sample;
     codec_info.play_info.channel = channels;
+    codec_info.record_info.sample_rate = sample_rate;
+    codec_info.record_info.bits_per_sample = bits_per_sample;
     esp_gmf_app_setup_codec_dev(&codec_info);
 
     if (g_codec_dev_io_handle == NULL) {
@@ -469,11 +472,11 @@ void audio_render_destroy_handle(void)
     }
 
     if (g_codec_dev_io_handle) {
-        esp_gmf_app_teardown_codec_dev();
         esp_gmf_io_close(g_codec_dev_io_handle);
         esp_gmf_io_deinit(g_codec_dev_io_handle);
         esp_gmf_obj_delete(g_codec_dev_io_handle);
         g_codec_dev_io_handle = NULL;
+        esp_gmf_app_teardown_codec_dev();
         ESP_LOGI(TAG, "Codec dev IO handle destroyed");
     }
 

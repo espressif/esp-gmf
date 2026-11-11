@@ -41,6 +41,8 @@ Provides interactive CLI support where users can customize command prompts and r
     - Display free size of internal memory and PSRAM
     - Show historical minimum free memory records
   - `tasks`: Display task running information and CPU usage
+    - Only registered when `CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS` is enabled in menuconfig
+    - Printing the statistics also requires `CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID` and `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS`
   - `log`: Set module log level
     - Usage: log <tag> <level 0-5>
     - Levels: NONE(0), ERROR(1), WARN(2), INFO(3), DEBUG(4), VERBOSE(5)

@@ -10,6 +10,8 @@
 #include "vfs_fat_internal.h"
 #include "nvs_flash.h"
 #include "esp_event.h"
+#include "esp_wifi.h"
+#include "esp_wifi_default.h"
 #include "protocol_examples_common.h"
 #include "esp_board_manager_includes.h"
 #include "esp_gmf_app_setup_peripheral.h"
@@ -21,10 +23,38 @@ static const char *TAG = "GMF_APP_UTILS_SETUP_PERIPH";
 #define DEFAULT_VOLUME              60.0
 #define DEFAULT_IN_GAIN             30.0
 
+static bool wifi_event_loop_created = false;
+static bool wifi_connected = false;
+
+static void wifi_cleanup_after_failed_connect(void)
+{
+    esp_err_t err = esp_wifi_stop();
+    if (err == ESP_ERR_WIFI_NOT_INIT) {
+        return;
+    }
+    if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED) {
+        ESP_ERROR_CHECK(err);
+    }
+    ESP_ERROR_CHECK(esp_wifi_deinit());
+#if CONFIG_EXAMPLE_CONNECT_WIFI
+    esp_netif_t *netif = get_example_netif_from_desc(EXAMPLE_NETIF_DESC_STA);
+    if (netif) {
+        ESP_ERROR_CHECK(esp_wifi_clear_default_wifi_driver_and_handlers(netif));
+        esp_netif_destroy(netif);
+    }
+#endif  /* CONFIG_EXAMPLE_CONNECT_WIFI */
+}
+
 static void setup_create_codec_dev(esp_gmf_app_codec_info_t *codec_info)
 {
     void *playback_handle = esp_gmf_app_get_playback_handle();
     void *record_handle = esp_gmf_app_get_record_handle();
+    if (playback_handle) {
+        esp_codec_dev_close(playback_handle);
+    }
+    if (record_handle) {
+        esp_codec_dev_close(record_handle);
+    }
     if (playback_handle) {
         esp_codec_dev_set_out_vol(playback_handle, DEFAULT_VOLUME);
         esp_codec_dev_sample_info_t fs = {
@@ -112,11 +142,19 @@ void *esp_gmf_app_get_record_handle(void)
 
 void esp_gmf_app_teardown_codec_dev(void)
 {
+    void *playback_handle = esp_gmf_app_get_playback_handle();
+    void *record_handle = esp_gmf_app_get_record_handle();
+    if (playback_handle) {
+        esp_codec_dev_close(playback_handle);
+    }
+    if (record_handle) {
+        esp_codec_dev_close(record_handle);
+    }
     ESP_ERROR_CHECK(esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_AUDIO_ADC));
     ESP_ERROR_CHECK(esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_AUDIO_DAC));
 }
 
-void esp_gmf_app_wifi_connect(void)
+esp_err_t esp_gmf_app_wifi_connect(void)
 {
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -126,13 +164,29 @@ void esp_gmf_app_wifi_connect(void)
     ESP_ERROR_CHECK(ret);
 
     ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    ESP_ERROR_CHECK(example_connect());
+    // The default event loop may already be created by the application or another component
+    ret = esp_event_loop_create_default();
+    if (ret == ESP_OK) {
+        wifi_event_loop_created = true;
+    } else if (ret != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(ret);
+    }
+    ret = example_connect();
+    wifi_connected = (ret == ESP_OK);
+    return ret;
 }
 
 void esp_gmf_app_wifi_disconnect(void)
 {
-    ESP_ERROR_CHECK(example_disconnect());
-    ESP_ERROR_CHECK(esp_event_loop_delete_default());
+    if (wifi_connected) {
+        example_disconnect();
+        wifi_connected = false;
+    } else {
+        wifi_cleanup_after_failed_connect();
+    }
+    if (wifi_event_loop_created) {
+        ESP_ERROR_CHECK(esp_event_loop_delete_default());
+        wifi_event_loop_created = false;
+    }
     esp_netif_deinit();
 }

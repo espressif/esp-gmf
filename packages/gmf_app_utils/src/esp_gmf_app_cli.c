@@ -18,7 +18,9 @@
 #include "esp_gmf_oal_sys.h"
 #include "esp_gmf_app_cli.h"
 
-static bool is_app_cli_initialized = false;
+#define TAG  "GMF_APP_CLI"
+
+static esp_console_repl_t *repl = NULL;
 
 #ifdef CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS
 #define WITH_TASKS_INFO 1
@@ -112,6 +114,11 @@ static int io_set(int argc, char **argv)
     if (io_args.io->count == 0 || io_args.lvl->count == 0) {
         return 2;
     }
+    if (io_args.io->ival[0] < 0 || io_args.io->ival[0] >= GPIO_PIN_COUNT
+        || !GPIO_IS_VALID_OUTPUT_GPIO(io_args.io->ival[0])) {
+        ESP_LOGE("GPIO", "Invalid output pin %d", io_args.io->ival[0]);
+        return 3;
+    }
     printf("Set IO [%d] - [%d]\n", io_args.io->ival[0], io_args.lvl->ival[0]);
     if (io_args.lvl->ival[0] == 0 || io_args.lvl->ival[0] == 1) {
         gpio_config_t io_conf = {
@@ -132,7 +139,35 @@ static int io_set(int argc, char **argv)
     return 0;
 }
 
-void cli_register_sys()
+static void free_cli_args(void)
+{
+    if (log_args.tag) {
+        free(log_args.tag);
+        log_args.tag = NULL;
+    }
+    if (log_args.lvl) {
+        free(log_args.lvl);
+        log_args.lvl = NULL;
+    }
+    if (log_args.end) {
+        free(log_args.end);
+        log_args.end = NULL;
+    }
+    if (io_args.io) {
+        free(io_args.io);
+        io_args.io = NULL;
+    }
+    if (io_args.lvl) {
+        free(io_args.lvl);
+        io_args.lvl = NULL;
+    }
+    if (io_args.end) {
+        free(io_args.end);
+        io_args.end = NULL;
+    }
+}
+
+esp_err_t cli_register_sys()
 {
     static const esp_console_cmd_t cmds[] = {
         {
@@ -179,18 +214,23 @@ void cli_register_sys()
     io_args.end = arg_end(2);
 
     for (int i = 0; i < sizeof(cmds) / sizeof(esp_console_cmd_t); i++) {
-        ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));
+        esp_err_t ret = esp_console_cmd_register(&cmds[i]);
+        if (ret != ESP_OK) {
+            return ret;
+        }
     }
+    return ESP_OK;
 }
 
 esp_err_t esp_gmf_app_cli_init(const char *prompt, console_cmds_register cmds)
 {
-    if (is_app_cli_initialized) {
-        ESP_LOGW("GMF_APP_CLI", "CLI already initialized. Your commands may not be registered.");
+    if (repl) {
+        ESP_LOGW(TAG, "CLI already initialized. Your commands may not be registered.");
         return ESP_OK;
     }
 
-    esp_console_repl_t *repl = NULL;
+    esp_err_t ret = ESP_OK;
+
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
 
     repl_config.prompt = prompt;
@@ -198,23 +238,47 @@ esp_err_t esp_gmf_app_cli_init(const char *prompt, console_cmds_register cmds)
     // init console REPL environment
 #if CONFIG_ESP_CONSOLE_UART
     esp_console_dev_uart_config_t uart_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_console_new_repl_uart(&uart_config, &repl_config, &repl));
+    ret = esp_console_new_repl_uart(&uart_config, &repl_config, &repl);
 #elif CONFIG_ESP_CONSOLE_USB_CDC
     esp_console_dev_usb_cdc_config_t cdc_config = ESP_CONSOLE_DEV_CDC_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_console_new_repl_usb_cdc(&cdc_config, &repl_config, &repl));
+    ret = esp_console_new_repl_usb_cdc(&cdc_config, &repl_config, &repl);
 #elif CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     esp_console_dev_usb_serial_jtag_config_t usbjtag_config = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_console_new_repl_usb_serial_jtag(&usbjtag_config, &repl_config, &repl));
+    ret = esp_console_new_repl_usb_serial_jtag(&usbjtag_config, &repl_config, &repl);
+#else
+    (void)repl_config;
+    ESP_LOGE(TAG, "No console backend (UART / USB CDC / USB Serial JTAG) is selected");
+    ret = ESP_ERR_NOT_SUPPORTED;
 #endif  /* CONFIG_ESP_CONSOLE_UART */
+    if (ret != ESP_OK) {
+        goto _exit;
+    }
 
-    cli_register_sys();
-
-    // start console REPL
-    ESP_ERROR_CHECK(esp_console_start_repl(repl));
+    ret = cli_register_sys();
+    if (ret == ESP_OK) {
+        // start console REPL
+        ret = esp_console_start_repl(repl);
+    }
+    if (ret != ESP_OK) {
+        repl->del(repl);
+        goto _exit;
+    }
     if (cmds) {
         cmds();
     }
-    is_app_cli_initialized = true;
-
     return ESP_OK;
+_exit:
+    free_cli_args();
+    repl = NULL;
+    ESP_LOGE(TAG, "CLI initialization failed, ret: %s", esp_err_to_name(ret));
+    return (ret == ESP_ERR_NO_MEM || ret == ESP_ERR_INVALID_ARG) ? ret : ESP_FAIL;
+}
+
+void esp_gmf_app_cli_deinit(void)
+{
+    if (repl) {
+        esp_console_stop_repl(repl);
+        free_cli_args();
+        repl = NULL;
+    }
 }
