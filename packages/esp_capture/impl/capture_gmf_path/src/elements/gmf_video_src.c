@@ -179,6 +179,11 @@ static esp_gmf_job_err_t video_src_el_close(esp_gmf_element_handle_t self, void 
 
 static esp_gmf_err_t video_src_el_destroy(esp_gmf_obj_handle_t self)
 {
+    video_src_t *video_src = (video_src_t *)self;
+    if (video_src->is_open) {
+        video_src->video_src_if->close(video_src->video_src_if);
+        video_src->is_open = false;
+    }
     esp_gmf_video_el_deinit(self);
     void *cfg = OBJ_GET_CFG(self);
     if (cfg) {
@@ -225,7 +230,7 @@ esp_gmf_err_t capture_video_src_el_init(capture_video_src_el_cfg_t *cfg, esp_gmf
         capture_video_src_el_cfg_t *src_cfg = esp_gmf_oal_calloc(1, sizeof(capture_video_src_el_cfg_t));
         ESP_GMF_MEM_CHECK(TAG, src_cfg, {goto VSRC_FAIL;});
         *src_cfg = *cfg;
-        esp_gmf_obj_set_config(obj, cfg, sizeof(capture_video_src_el_cfg_t));
+        esp_gmf_obj_set_config(obj, src_cfg, sizeof(capture_video_src_el_cfg_t));
     }
     ret = esp_gmf_obj_set_tag(obj, "vid_src");
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto VSRC_FAIL, "Failed set OBJ tag");

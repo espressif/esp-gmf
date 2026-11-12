@@ -312,7 +312,7 @@ static esp_gmf_job_err_t audio_src_el_close(esp_gmf_audio_element_handle_t self,
     if (audio_src->fetching_audio) {
         audio_src->fetching_audio = false;
         esp_gmf_data_queue_consume_all(audio_src->audio_src_q);
-        capture_event_group_wait_bits(audio_src->event_group, EVENT_GROUP_AUDIO_SRC_EXITED, 1000);
+        CAPTURE_CHECK_WAIT_EVENT_GROUP(audio_src->event_group, EVENT_GROUP_AUDIO_SRC_EXITED, 1000, "audio source exited");
         capture_event_group_clr_bits(audio_src->event_group, EVENT_GROUP_AUDIO_SRC_EXITED);
     } else if (audio_src->sync_read && audio_src->audio_src_q) {
         esp_gmf_data_queue_consume_all(audio_src->audio_src_q);
@@ -394,7 +394,7 @@ esp_gmf_err_t capture_audio_src_el_init(capture_aud_src_el_cfg_t *cfg, esp_gmf_e
         capture_aud_src_el_cfg_t *src_cfg = esp_gmf_oal_calloc(1, sizeof(capture_aud_src_el_cfg_t));
         ESP_GMF_MEM_CHECK(TAG, src_cfg, {goto ASRC_FAIL;});
         *src_cfg = *cfg;
-        esp_gmf_obj_set_config(obj, cfg, sizeof(capture_aud_src_el_cfg_t));
+        esp_gmf_obj_set_config(obj, src_cfg, sizeof(capture_aud_src_el_cfg_t));
     }
     ret = esp_gmf_obj_set_tag(obj, "aud_src");
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto ASRC_FAIL, "Failed set OBJ tag");

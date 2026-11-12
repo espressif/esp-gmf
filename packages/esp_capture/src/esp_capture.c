@@ -667,6 +667,7 @@ esp_capture_err_t esp_capture_advance_open(esp_capture_advance_cfg_t *cfg, esp_c
                 ESP_LOGE(TAG, "Failed to open audio path");
                 break;
             }
+            capture->cfg.audio_path = cfg->audio_path;
         }
         esp_capture_path_mngr_if_t *video_path = &cfg->video_path->base;
         if (video_path) {
@@ -679,6 +680,7 @@ esp_capture_err_t esp_capture_advance_open(esp_capture_advance_cfg_t *cfg, esp_c
                 ESP_LOGE(TAG, "Failed to video capture path");
                 break;
             }
+            capture->cfg.video_path = cfg->video_path;
         }
         capture->cfg = *cfg;
         *h = capture;
@@ -817,17 +819,18 @@ esp_capture_err_t esp_capture_sink_setup(esp_capture_handle_t h, uint8_t type, e
             ESP_LOGE(TAG, "Maximum sink %d reached", CONFIG_ESP_CAPTURE_MAX_SINK_NUM);
             CAPTURE_BREAK_SET_RETURN(ret, ESP_CAPTURE_ERR_NOT_ENOUGH);
         }
-        capture->path[capture->path_num] = (capture_path_t *)capture_calloc(1, sizeof(capture_path_t));
-        if (path == NULL) {
+        cur = (capture_path_t *)capture_calloc(1, sizeof(capture_path_t));
+        if (cur == NULL) {
             CAPTURE_BREAK_SET_RETURN(ret, ESP_CAPTURE_ERR_NO_MEM);
         }
-        cur = capture->path[capture->path_num];
+        capture->path[capture->path_num] = cur;
         cur->path_type = type;
         cur->sink_cfg = *sink_info;
         cur->parent = capture;
         ret = capture_add_path(capture, cur);
         if (ret != ESP_CAPTURE_ERR_OK) {
             capture_free(cur);
+            capture->path[capture->path_num] = NULL;
             CAPTURE_BREAK_SET_RETURN(ret, ret);
         }
         capture->path_num++;
@@ -1030,12 +1033,19 @@ esp_capture_err_t esp_capture_sink_enable(esp_capture_sink_handle_t h, esp_captu
         capture_mutex_unlock(capture->api_lock);
         return ret;
     }
+    ret = ESP_CAPTURE_ERR_OK;
 
     if (enable) {
         SET_STAT(path->stat, STAT_FLAG_ENABLE);
         CLR_STAT(path->stat, STAT_FLAG_SINK_DISABLED);
         // Prepare so that data pushed to path queue
         ret = start_path(path);
+        CAPTURE_LOG_ON_ERR(ret, "Failed to start sink %d ret %d", path->path_type, ret);
+        if (ret != ESP_CAPTURE_ERR_OK) {
+            CLR_STAT(path->stat, STAT_FLAG_ENABLE);
+            capture_mutex_unlock(capture->api_lock);
+            return ret;
+        }
     } else {
         // Stop from last to first one src -> path -> muxer
         SET_STAT(path->stat, STAT_FLAG_SINK_DISABLED);
@@ -1045,27 +1055,35 @@ esp_capture_err_t esp_capture_sink_enable(esp_capture_sink_handle_t h, esp_captu
         }
         flush_path_stream_output(path);
     }
-    esp_capture_path_mngr_if_t *audio_path = &capture->cfg.audio_path->base;
-    if (audio_path &&
-        path->sink_cfg.audio_info.format_id != ESP_CAPTURE_FMT_ID_NONE) {
-        ret = audio_path->enable_path(audio_path, path->path_type, enable);
-        if (ret != ESP_CAPTURE_ERR_OK) {
-            capture_mutex_unlock(capture->api_lock);
-            return ret;
+    if (ret == ESP_CAPTURE_ERR_OK) {
+        esp_capture_path_mngr_if_t *audio_path = &capture->cfg.audio_path->base;
+        if (audio_path &&
+            path->sink_cfg.audio_info.format_id != ESP_CAPTURE_FMT_ID_NONE) {
+            ret = audio_path->enable_path(audio_path, path->path_type, enable);
+            if (ret != ESP_CAPTURE_ERR_OK) {
+                if (enable) {
+                    CLR_STAT(path->stat, STAT_FLAG_ENABLE);
+                }
+                capture_mutex_unlock(capture->api_lock);
+                return ret;
+            }
         }
-    }
-    if (video_path &&
-        path->sink_cfg.video_info.format_id != ESP_CAPTURE_FMT_ID_NONE) {
-        ret = video_path->enable_path(video_path, path->path_type, enable);
-        if (ret != ESP_CAPTURE_ERR_OK) {
-            capture_mutex_unlock(capture->api_lock);
-            return ret;
+        if (video_path &&
+            path->sink_cfg.video_info.format_id != ESP_CAPTURE_FMT_ID_NONE) {
+            ret = video_path->enable_path(video_path, path->path_type, enable);
+            if (ret != ESP_CAPTURE_ERR_OK) {
+                if (enable) {
+                    CLR_STAT(path->stat, STAT_FLAG_ENABLE);
+                }
+                capture_mutex_unlock(capture->api_lock);
+                return ret;
+            }
         }
-    }
-    if (enable) {
-        SET_STAT(path->stat, STAT_FLAG_ENABLE);
-    } else {
-        CLR_STAT(path->stat, STAT_FLAG_ENABLE);
+        if (enable) {
+            SET_STAT(path->stat, STAT_FLAG_ENABLE);
+        } else {
+            CLR_STAT(path->stat, STAT_FLAG_ENABLE);
+        }
     }
     if (enable == false) {
         ret = stop_path(path);
@@ -1133,19 +1151,31 @@ esp_capture_err_t esp_capture_start(esp_capture_handle_t h)
         }
     }
     // We start video firstly for initialize video take long time than audio
-    esp_capture_path_mngr_if_t *video_path = &capture->cfg.video_path->base;
-    if (video_path) {
-        CAPTURE_PERF_MON(0, "Start Video Path", {
-            ret = video_path->start(video_path);
+    esp_capture_err_t video_ret = ESP_CAPTURE_ERR_OK;
+    bool has_video = false;
+    if (capture->cfg.video_path) {
+        esp_capture_path_mngr_if_t *video_path = &capture->cfg.video_path->base;
+        CAPTURE_PERF_MON(0, "Start Video Path", {video_ret = video_path->start(video_path);
         });
-        CAPTURE_LOG_ON_ERR(ret, "Fail to start video path ret %d", ret);
+        CAPTURE_LOG_ON_ERR(video_ret, "Fail to start video path ret %d", video_ret);
+        has_video = true;
     }
-    esp_capture_path_mngr_if_t *audio_path = &capture->cfg.audio_path->base;
-    if (audio_path) {
-        CAPTURE_PERF_MON(0, "Start Audio Path", {
-            ret = audio_path->start(audio_path);
+    esp_capture_err_t audio_ret = ESP_CAPTURE_ERR_OK;
+    bool has_audio = false;
+    if (capture->cfg.audio_path) {
+        esp_capture_path_mngr_if_t *audio_path = &capture->cfg.audio_path->base;
+        CAPTURE_PERF_MON(0, "Start Audio Path", {audio_ret = audio_path->start(audio_path);
         });
-        CAPTURE_LOG_ON_ERR(ret, "Fail to start audio path ret %d", ret);
+        CAPTURE_LOG_ON_ERR(audio_ret, "Fail to start audio path ret %d", audio_ret);
+        has_audio = true;
+    }
+    // Either path started mark as OK
+    bool video_ok = has_video && video_ret == ESP_CAPTURE_ERR_OK;
+    bool audio_ok = has_audio && audio_ret == ESP_CAPTURE_ERR_OK;
+    if (video_ok || audio_ok) {
+        ret = ESP_CAPTURE_ERR_OK;
+    } else {
+        ret = (video_ret != ESP_CAPTURE_ERR_OK) ? video_ret : audio_ret;
     }
     if (capture->sync_handle) {
         esp_capture_sync_on(capture->sync_handle);

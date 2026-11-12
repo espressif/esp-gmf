@@ -166,6 +166,7 @@ esp_capture_err_t esp_capture_sink_enable_overlay(esp_capture_sink_handle_t sink
  *       - ESP_CAPTURE_ERR_OK             On success
  *       - ESP_CAPTURE_ERR_INVALID_ARG    Invalid input argument
  *       - ESP_CAPTURE_ERR_NOT_SUPPORTED  Path interface not provided
+ *       - Others                         Failed to start or enable capture sink
  */
 esp_capture_err_t esp_capture_sink_enable(esp_capture_sink_handle_t sink, esp_capture_run_mode_t run_type);
 
@@ -229,6 +230,7 @@ esp_capture_err_t esp_capture_sink_acquire_frame(esp_capture_sink_handle_t sink,
  * @brief  Release stream data from capture sink
  *
  * @note  User need make sure frame data, size, stream_type is same as the one acquired from `esp_capture_sink_acquire_frame`
+ *        User need release holded frame before do `esp_capture_sink_enable` to avoid possible memory leak
  *
  * @param[in]  sink   Capture sink handle
  * @param[in]  frame  Capture frame information

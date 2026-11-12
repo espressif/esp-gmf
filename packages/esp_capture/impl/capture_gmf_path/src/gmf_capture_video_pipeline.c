@@ -148,7 +148,7 @@ static esp_capture_err_t gmf_video_pipeline_get(esp_capture_pipeline_builder_if_
 static esp_capture_err_t gmf_video_pipeline_get_element(esp_capture_pipeline_builder_if_t *builder, uint8_t path_idx, const char *tag, esp_gmf_element_handle_t *element)
 {
     video_pipeline_t *video_pipe = (video_pipeline_t *)builder;
-    if (path_idx > video_pipe->sink_num || video_pipe->enc_pipeline[path_idx] == NULL) {
+    if (path_idx >= video_pipe->sink_num || video_pipe->enc_pipeline[path_idx] == NULL) {
         return ESP_CAPTURE_ERR_NOT_SUPPORTED;
     }
     int ret = esp_gmf_pipeline_get_el_by_name(video_pipe->enc_pipeline[path_idx], tag, element);
@@ -239,7 +239,7 @@ static esp_capture_err_t video_pipeline_cfg(video_pipeline_t *video_pipe, esp_ca
 static void gmf_video_pipeline_destroy(esp_capture_pipeline_builder_if_t *pipeline)
 {
     video_pipeline_t *video_pipe = (video_pipeline_t *)pipeline;
-    for (int i = 0; i < video_pipe->sink_num; i++) {
+    for (int i = 0; i < CAPTURE_ELEMS(video_pipe->enc_pipeline); i++) {
         if (video_pipe->enc_pipeline[i]) {
             esp_gmf_pipeline_destroy(video_pipe->enc_pipeline[i]);
             video_pipe->enc_pipeline[i] = NULL;

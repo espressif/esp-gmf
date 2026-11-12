@@ -117,11 +117,16 @@ static void sort_path_ops(audio_path_ops_t *ops, esp_capture_audio_info_t *src, 
     }
 }
 
+static esp_gmf_pool_handle_t get_pool(audio_pipeline_t *audio_pipe)
+{
+    return audio_pipe->cfg.element_pool ? (esp_gmf_pool_handle_t)audio_pipe->cfg.element_pool : audio_pipe->pool;
+}
+
 static void get_element_tag_by_caps(audio_pipeline_t *audio_pipe)
 {
     const void *iter = NULL;
     esp_gmf_element_handle_t element = NULL;
-    while (esp_gmf_pool_iterate_element(audio_pipe->pool, &iter, &element) == ESP_GMF_ERR_OK) {
+    while (esp_gmf_pool_iterate_element(get_pool(audio_pipe), &iter, &element) == ESP_GMF_ERR_OK) {
         const esp_gmf_cap_t *caps = NULL;
         esp_gmf_element_get_caps(element, &caps);
         while (caps) {
@@ -265,7 +270,7 @@ static esp_capture_err_t buildup_pipelines(audio_pipeline_t *audio_pipe)
     }
     int ret = ESP_GMF_ERR_OK;
     // Create source pipeline
-    esp_gmf_pool_handle_t pool = audio_pipe->cfg.element_pool ? (esp_gmf_pool_handle_t)audio_pipe->cfg.element_pool : audio_pipe->pool;
+    esp_gmf_pool_handle_t pool = get_pool(audio_pipe);
     // Create source pipeline if more than one sink
     if ((audio_pipe->sink_num > 1) || have_user_pipe(audio_pipe)) {
         const char *copy_elements[] = {"aud_src", "share_copier"};
@@ -409,10 +414,11 @@ static esp_capture_err_t gmf_audio_pool_create(esp_capture_pipeline_builder_if_t
 static esp_capture_err_t gmf_audio_pipeline_reg_element(esp_capture_pipeline_builder_if_t *builder, esp_gmf_element_handle_t element)
 {
     audio_pipeline_t *audio_pipe = (audio_pipeline_t *)builder;
-    if (audio_pipe->pool == NULL) {
+    esp_gmf_pool_handle_t pool = get_pool(audio_pipe);
+    if (pool == NULL) {
         return ESP_CAPTURE_ERR_INTERNAL;
     }
-    esp_gmf_err_t ret = esp_gmf_pool_register_element_at_head(audio_pipe->pool, element, NULL);
+    esp_gmf_err_t ret = esp_gmf_pool_register_element_at_head(pool, element, NULL);
     if (ret != ESP_GMF_ERR_OK) {
         ESP_LOGE(TAG, "Fail to register element");
         return ESP_CAPTURE_ERR_NO_RESOURCES;
@@ -431,7 +437,7 @@ static esp_capture_err_t gmf_audio_pipeline_build(esp_capture_pipeline_builder_i
         ESP_LOGW(TAG, "Pipeline for %d already buildup", path_idx);
         return ESP_CAPTURE_ERR_OK;
     }
-    esp_gmf_err_t ret = esp_gmf_pool_new_pipeline(audio_pipe->pool, NULL, pipe_cfg->element_tags, pipe_cfg->element_num, NULL, &audio_pipe->enc_pipeline[path_idx]);
+    esp_gmf_err_t ret = esp_gmf_pool_new_pipeline(get_pool(audio_pipe), NULL, pipe_cfg->element_tags, pipe_cfg->element_num, NULL, &audio_pipe->enc_pipeline[path_idx]);
     if (ret != ESP_GMF_ERR_OK) {
         return ESP_CAPTURE_ERR_NO_RESOURCES;
     }

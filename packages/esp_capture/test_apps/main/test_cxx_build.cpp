@@ -62,6 +62,7 @@ extern "C" void test_cxx_build(void)
                 .ctx = NULL,
                 .ram_cache_size = 16384,
                 .no_key_frame_verify = false,
+                .no_packet_overwrite = false,
             },
             .display_in_order = false,
             .moov_before_mdat = false,

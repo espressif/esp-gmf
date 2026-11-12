@@ -204,11 +204,16 @@ static void sort_path_ops(video_path_ops_t *ops, esp_capture_video_info_t *src, 
     }
 }
 
+static inline esp_gmf_pool_handle_t get_pool(video_pipeline_t *video_pipe)
+{
+    return video_pipe->cfg.element_pool ? (esp_gmf_pool_handle_t)video_pipe->cfg.element_pool : video_pipe->pool;
+}
+
 static void get_element_tag_by_caps(video_pipeline_t *video_pipe)
 {
     const void *iter = NULL;
     esp_gmf_element_handle_t element = NULL;
-    while (esp_gmf_pool_iterate_element(video_pipe->pool, &iter, &element) == ESP_GMF_ERR_OK) {
+    while (esp_gmf_pool_iterate_element(get_pool(video_pipe), &iter, &element) == ESP_GMF_ERR_OK) {
         const esp_gmf_cap_t *caps = NULL;
         esp_gmf_element_get_caps(element, &caps);
         while (caps) {
@@ -410,7 +415,7 @@ static esp_capture_err_t buildup_pipelines(video_pipeline_t *video_pipe)
     // Build pipelines according negotiate result
     const char *proc_elements[VIDEO_PATH_OPS_MAX] = {NULL};
     int proc_num = 0;
-    esp_gmf_pool_handle_t pool = video_pipe->cfg.element_pool ? (esp_gmf_pool_handle_t)video_pipe->cfg.element_pool : video_pipe->pool;
+    esp_gmf_pool_handle_t pool = get_pool(video_pipe);
     esp_capture_video_info_t src_info = {};
     bool dec_in_src = false;
     int ret = ESP_CAPTURE_ERR_OK;
@@ -485,6 +490,10 @@ static esp_capture_err_t buildup_pipelines(video_pipeline_t *video_pipe)
                     break;
                 }
                 const char *element_name = get_ops_element(video_pipe, ops[op_idx]);
+                if (element_name == NULL) {
+                    ESP_LOGE(TAG, "Can not find element for operation %d", ops[op_idx]);
+                    return ESP_CAPTURE_ERR_INTERNAL;
+                }
                 if (is_dup_element(proc_elements, proc_num, element_name) == false) {
                     proc_elements[proc_num++] = element_name;
                 }
@@ -521,10 +530,11 @@ static esp_capture_err_t gmf_video_pipeline_reg_element(esp_capture_pipeline_bui
                                                         esp_gmf_element_handle_t element)
 {
     video_pipeline_t *video_pipe = (video_pipeline_t *)builder;
-    if (video_pipe->pool == NULL) {
+    esp_gmf_pool_handle_t pool = get_pool(video_pipe);
+    if (pool == NULL) {
         return ESP_CAPTURE_ERR_INTERNAL;
     }
-    esp_gmf_err_t ret = esp_gmf_pool_register_element_at_head(video_pipe->pool, element, NULL);
+    esp_gmf_err_t ret = esp_gmf_pool_register_element_at_head(pool, element, NULL);
     if (ret != ESP_GMF_ERR_OK) {
         ESP_LOGE(TAG, "Fail to register element");
         return ESP_CAPTURE_ERR_NO_RESOURCES;
@@ -543,7 +553,7 @@ static esp_capture_err_t gmf_video_pipeline_build(esp_capture_pipeline_builder_i
         ESP_LOGW(TAG, "Pipeline for %d already buildup", path_idx);
         return ESP_CAPTURE_ERR_OK;
     }
-    int ret = esp_gmf_pool_new_pipeline(video_pipe->pool, NULL, pipe_cfg->element_tags, pipe_cfg->element_num, NULL, &video_pipe->enc_pipeline[path_idx]);
+    int ret = esp_gmf_pool_new_pipeline(get_pool(video_pipe), NULL, pipe_cfg->element_tags, pipe_cfg->element_num, NULL, &video_pipe->enc_pipeline[path_idx]);
     if (ret != ESP_GMF_ERR_OK) {
         return ESP_CAPTURE_ERR_NO_RESOURCES;
     }

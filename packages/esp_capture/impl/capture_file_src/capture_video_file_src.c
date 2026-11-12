@@ -33,19 +33,28 @@ typedef struct {
     bool                        is_start;
     bool                        nego_ok;
     esp_gmf_data_queue_t       *frame_q;
+    int                         sps_bit_pos;
+    int                         sps_bit_size;
+    bool                        sps_overrun;
 } video_file_src_t;
 
-static int sps_bit_pos = 0;
-
-static inline uint32_t read_bits(uint8_t *buffer, uint32_t count)
+static inline uint32_t read_bits(video_file_src_t *src, uint8_t *buffer, uint32_t count)
 {
     uint32_t res = 0;
-    uint8_t index = (sps_bit_pos >> 3);
-    uint8_t bit_num = sps_bit_pos & 0x7;
+    if (count == 0) {
+        return 0;
+    }
+    if (src->sps_bit_pos + (int)count > src->sps_bit_size) {
+        src->sps_overrun = true;
+        src->sps_bit_pos = src->sps_bit_size;
+        return 0;
+    }
+    uint32_t index = (src->sps_bit_pos >> 3);
+    uint8_t bit_num = src->sps_bit_pos & 0x7;
     uint8_t out_bit_num = count - 1;
     for (uint8_t c = 0; c < count; c++) {
         if (buffer[index] << bit_num & 0x80) {
-            res |= (1 << out_bit_num);
+            res |= (1u << out_bit_num);
         }
         if (++bit_num > 7) {
             bit_num = 0;
@@ -53,27 +62,31 @@ static inline uint32_t read_bits(uint8_t *buffer, uint32_t count)
         }
         out_bit_num--;
     }
-    sps_bit_pos += count;
+    src->sps_bit_pos += count;
     return res;
 }
 
-static inline uint32_t read_ueg(uint8_t *buffer)
+static inline uint32_t read_ueg(video_file_src_t *src, uint8_t *buffer)
 {
     uint32_t bits = 0;
-    while (read_bits(buffer, 1) == 0) {
+    while (read_bits(src, buffer, 1) == 0) {
+        if (src->sps_overrun || bits >= 31) {
+            src->sps_overrun = true;
+            return 0;
+        }
         bits++;
     }
     uint32_t res = 0;
     if (bits) {
-        uint32_t val = read_bits(buffer, bits);
-        res = (uint32_t)((1 << bits) - 1 + val);
+        uint32_t val = read_bits(src, buffer, bits);
+        res = (uint32_t)((1u << bits) - 1 + val);
     }
     return res;
 }
 
-static int32_t read_eg(uint8_t *buffer)
+static int32_t read_eg(video_file_src_t *src, uint8_t *buffer)
 {
-    uint32_t val = read_ueg(buffer);
+    uint32_t val = read_ueg(src, buffer);
     if (val & 0x01) {
         return (val + 1) / 2;
     } else {
@@ -81,81 +94,89 @@ static int32_t read_eg(uint8_t *buffer)
     }
 }
 
-static inline void skip_scaling_list(uint8_t *buffer, uint8_t count)
+static inline void skip_scaling_list(video_file_src_t *src, uint8_t *buffer, uint8_t count)
 {
     uint32_t delta_scale, last_scale = 8, next_scale = 8;
     for (uint8_t j = 0; j < count; j++) {
         if (next_scale != 0) {
-            delta_scale = read_eg(buffer);
+            delta_scale = read_eg(src, buffer);
             next_scale = (last_scale + delta_scale + 256) & 0xFF;
         }
         last_scale = (next_scale == 0 ? last_scale : next_scale);
     }
 }
 
-static inline void parse_sps(uint8_t *buffer, size_t sps_size, esp_capture_video_info_t *info)
+static inline int parse_sps(video_file_src_t *src, uint8_t *buffer, size_t sps_size, esp_capture_video_info_t *info)
 {
-    sps_bit_pos = 8;
-    uint8_t profile = read_bits(buffer, 8);
-    sps_bit_pos += 16;
-    read_ueg(buffer);
+    src->sps_bit_size = (int)sps_size * 8;
+    src->sps_overrun = false;
+    src->sps_bit_pos = 8;
+    uint8_t profile = read_bits(src, buffer, 8);
+    src->sps_bit_pos += 16;
+    read_ueg(src, buffer);
     if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 || profile == 86 || profile == 118 || profile == 128) {
-        uint32_t chroma_format = read_ueg(buffer);
+        uint32_t chroma_format = read_ueg(src, buffer);
         if (chroma_format == 3) {
-            sps_bit_pos++;
+            src->sps_bit_pos++;
         }
-        read_ueg(buffer);
-        read_ueg(buffer);
-        sps_bit_pos++;
-        if (read_bits(buffer, 1)) {
+        read_ueg(src, buffer);
+        read_ueg(src, buffer);
+        src->sps_bit_pos++;
+        if (read_bits(src, buffer, 1)) {
             for (int i = 0; i < (chroma_format != 3 ? 8 : 12); i++) {
-                if (read_bits(buffer, 1)) {
+                if (read_bits(src, buffer, 1)) {
                     if (i < 6) {
-                        skip_scaling_list(buffer, 16);
+                        skip_scaling_list(src, buffer, 16);
                     } else {
-                        skip_scaling_list(buffer, 64);
+                        skip_scaling_list(src, buffer, 64);
                     }
                 }
             }
         }
     }
-    read_ueg(buffer);
-    uint32_t pic_order_type = read_ueg(buffer);
+    read_ueg(src, buffer);
+    uint32_t pic_order_type = read_ueg(src, buffer);
     if (pic_order_type == 0) {
-        read_ueg(buffer);
+        read_ueg(src, buffer);
     } else if (pic_order_type == 1) {
-        sps_bit_pos++;
-        read_eg(buffer);
-        read_eg(buffer);
-        for (int i = 0; i < read_ueg(buffer); i++) {
-            read_eg(buffer);
+        src->sps_bit_pos++;
+        read_eg(src, buffer);
+        read_eg(src, buffer);
+        uint32_t cycle_num = read_ueg(src, buffer);
+        for (uint32_t i = 0; i < cycle_num && !src->sps_overrun; i++) {
+            read_eg(src, buffer);
         }
     }
-    read_ueg(buffer);
-    sps_bit_pos++;
+    read_ueg(src, buffer);
+    src->sps_bit_pos++;
 
-    uint32_t width_minus1 = read_ueg(buffer);
-    uint32_t height_minus1 = read_ueg(buffer);
-    uint8_t frame_mbs_only = read_bits(buffer, 1);
+    uint32_t width_minus1 = read_ueg(src, buffer);
+    uint32_t height_minus1 = read_ueg(src, buffer);
+    uint8_t frame_mbs_only = read_bits(src, buffer, 1);
     if (!frame_mbs_only) {
-        sps_bit_pos++;
+        src->sps_bit_pos++;
     }
-    sps_bit_pos++;
+    src->sps_bit_pos++;
 
     uint32_t crop_left = 0;
     uint32_t crop_right = 0;
     uint32_t crop_top = 0;
     uint32_t crop_bottom = 0;
-    if (read_bits(buffer, 1)) {
-        crop_left = read_ueg(buffer);
-        crop_right = read_ueg(buffer);
-        crop_top = read_ueg(buffer);
-        crop_bottom = read_ueg(buffer);
+    if (read_bits(src, buffer, 1)) {
+        crop_left = read_ueg(src, buffer);
+        crop_right = read_ueg(src, buffer);
+        crop_top = read_ueg(src, buffer);
+        crop_bottom = read_ueg(src, buffer);
+    }
+    if (src->sps_overrun) {
+        ESP_LOGE(TAG, "SPS data truncated or invalid");
+        return -1;
     }
     info->width = (((width_minus1 + 1) << 4) - crop_left * 2 - crop_right * 2);
     info->height = ((2 - frame_mbs_only) * (height_minus1 + 1) << 4);
     info->height -= ((frame_mbs_only ? 2 : 4) * (crop_top + crop_bottom));
     ESP_LOGI(TAG, "Parse sps ok %dx%d", (int)info->width, (int)info->height);
+    return 0;
 }
 
 static inline int is_start_code(video_file_src_t *src, uint8_t *data)
@@ -181,8 +202,7 @@ static int try_parse_sps(video_file_src_t *src, uint8_t *data, int size)
         }
         uint8_t nal_type = data[i + start_code_len] & 0x1F;
         if (nal_type == NAL_UNIT_TYPE_SPS) {
-            parse_sps(data + i + start_code_len, size - (i + start_code_len + 1), &src->vid_info);
-            return 0;
+            return parse_sps(src, data + i + start_code_len, size - (i + start_code_len), &src->vid_info);
         }
         i += start_code_len;
     }
@@ -381,6 +401,8 @@ static esp_capture_err_t video_file_src_stop(esp_capture_video_src_if_t *h)
     if (src->fp) {
         fseek(src->fp, 0, SEEK_SET);
     }
+    // Drop cached data, next read restarts from file beginning
+    src->cached_size = 0;
     src->is_start = false;
     return ESP_CAPTURE_ERR_OK;
 }

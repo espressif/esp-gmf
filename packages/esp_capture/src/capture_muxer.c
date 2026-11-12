@@ -478,7 +478,7 @@ esp_capture_err_t capture_muxer_stop(capture_muxer_path_handle_t muxer_path)
         esp_capture_stream_frame_t frame = {0};
         frame.stream_type = STOP_CMD_STREAM_TYPE;
         msg_q_send(muxer_path->muxer_q, &frame, sizeof(frame));
-        capture_event_group_wait_bits(muxer_path->event_grp, EVENT_GROUP_MUXER_EXITED, 1000);
+        CAPTURE_CHECK_WAIT_EVENT_GROUP(muxer_path->event_grp, EVENT_GROUP_MUXER_EXITED, 1000, "muxer exited");
         capture_event_group_clr_bits(muxer_path->event_grp, EVENT_GROUP_MUXER_EXITED);
         // Receive all pending messages
         muxer_flush_msg(muxer_path);

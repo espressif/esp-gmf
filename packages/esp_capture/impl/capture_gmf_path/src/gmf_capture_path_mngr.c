@@ -347,7 +347,8 @@ static void stop_pipelines(gmf_capture_path_mngr_t *mngr, uint8_t path, gmf_capt
     }
 }
 
-static esp_capture_err_t start_path(gmf_capture_path_mngr_t *mngr, uint8_t path, gmf_capture_prepare_path_cb prepare_cb)
+static esp_capture_err_t start_path(gmf_capture_path_mngr_t *mngr, uint8_t path, gmf_capture_prepare_path_cb prepare_cb,
+                                    gmf_capture_stop_path_cb stop_cb, gmf_capture_release_path_cb release_cb)
 {
     gmf_capture_path_res_t *res = gmf_capture_path_mngr_get_path(mngr, path);
     if (res->configured == false) {
@@ -364,13 +365,13 @@ static esp_capture_err_t start_path(gmf_capture_path_mngr_t *mngr, uint8_t path,
             break;
         }
         ret = prepare_pipeline(mngr, path, prepare_cb);
-        if (ret != ESP_CAPTURE_ERR_OK) {
-            ESP_LOGE(TAG, "Fail to prepare pipeline");
-            break;
+        if (ret == ESP_CAPTURE_ERR_OK) {
+            ret = run_pipelines(mngr, path);
         }
-        ret = run_pipelines(mngr, path);
         if (ret != ESP_CAPTURE_ERR_OK) {
-            ESP_LOGE(TAG, "Fail to run pipeline");
+            ESP_LOGE(TAG, "Fail to prepare or run pipeline");
+            stop_pipelines(mngr, path, stop_cb);
+            release_pipelines(mngr, path, release_cb);
             break;
         }
         res->started = true;
@@ -399,7 +400,8 @@ static esp_capture_err_t stop_path(gmf_capture_path_mngr_t *mngr, uint8_t path, 
 }
 
 static esp_capture_err_t start_all_path(gmf_capture_path_mngr_t *mngr, gmf_capture_prepare_all_path_cb prepare_all,
-                                        gmf_capture_prepare_path_cb prepare_cb)
+                                        gmf_capture_prepare_path_cb prepare_cb, gmf_capture_stop_path_cb stop_cb,
+                                        gmf_capture_release_path_cb release_cb)
 {
     int ret = ESP_CAPTURE_ERR_OK;
     // Only get pipeline when all sinks are set
@@ -415,7 +417,7 @@ static esp_capture_err_t start_all_path(gmf_capture_path_mngr_t *mngr, gmf_captu
     for (int i = 0; i < mngr->path_num; i++) {
         gmf_capture_path_res_t *res = gmf_capture_path_mngr_get_idx(mngr, i);
         if (res->enable) {
-            ret = start_path(mngr, res->path, prepare_cb);
+            ret = start_path(mngr, res->path, prepare_cb, stop_cb, release_cb);
             if (ret != ESP_CAPTURE_ERR_OK) {
                 ESP_LOGE(TAG, "Fail to start path %d", i);
                 break;
@@ -532,7 +534,7 @@ esp_capture_err_t gmf_capture_path_mngr_enable_path(gmf_capture_path_mngr_t *mng
     }
     int ret = 0;
     if (enable) {
-        ret = start_path(mngr, path, prepare_cb);
+        ret = start_path(mngr, path, prepare_cb, stop_cb, release_cb);
     } else {
         ret = stop_path(mngr, path, stop_cb, release_cb);
     }
@@ -540,7 +542,8 @@ esp_capture_err_t gmf_capture_path_mngr_enable_path(gmf_capture_path_mngr_t *mng
 }
 
 esp_capture_err_t gmf_capture_path_mngr_start(gmf_capture_path_mngr_t *mngr, gmf_capture_prepare_all_path_cb prepare_all,
-                                              gmf_capture_prepare_path_cb prepare_cb)
+                                              gmf_capture_prepare_path_cb prepare_cb, gmf_capture_stop_path_cb stop_cb,
+                                              gmf_capture_release_path_cb release_cb)
 {
     // Already started
     if (mngr->started == true) {
@@ -551,7 +554,7 @@ esp_capture_err_t gmf_capture_path_mngr_start(gmf_capture_path_mngr_t *mngr, gmf
     if (mngr->path_num == 0) {
         return ESP_CAPTURE_ERR_OK;
     }
-    return start_all_path(mngr, prepare_all, prepare_cb);
+    return start_all_path(mngr, prepare_all, prepare_cb, stop_cb, release_cb);
 }
 
 esp_capture_err_t gmf_capture_path_mngr_frame_reached(gmf_capture_path_res_t *res, esp_capture_stream_frame_t *frame)

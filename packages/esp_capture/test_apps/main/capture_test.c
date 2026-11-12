@@ -41,9 +41,10 @@
     break;                                                           \
 }
 
-#define BREAK_ON_FALSE(ret)  if (ret == false) {                     \
-    ESP_LOGE(TAG, "Fail on %s:%d ret:%d", __func__, __LINE__, ret);  \
-    break;                                                           \
+#define BREAK_ON_FALSE(ret, ok)  if ((ok) == false) {    \
+    ESP_LOGE(TAG, "Fail on %s:%d", __func__, __LINE__);  \
+    ret = -1;                                            \
+    break;                                               \
 }
 
 #define RET_ON_FAIL(ret)  if (ret != 0) {                            \
@@ -1391,6 +1392,7 @@ int auto_av_path_test(int timeout, bool dual)
         if (!verify_test_result(&capture_sys, dual, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, timeout)) {
             ESP_LOGE(TAG, "Failed to verify frame and PTS");
             ret = -1;
+            break;
         }
         ESP_LOGW(TAG, "Rerun start and stop flow");
         // Restart
@@ -1472,17 +1474,14 @@ int auto_av_path_dynamic_enable_test(int timeout, bool dual)
         if (dual) {
             // Sink 0 have data sink not has
             ESP_LOGI(TAG, "Verify expect sink0 enabled sink1 disabled");
-            ret = verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true);
-            BREAK_ON_FALSE(ret);
-            ret = verify_test_result_for_path(&capture_sys, 1, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false);
-            BREAK_ON_FALSE(ret);
+            BREAK_ON_FALSE(ret, verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true));
+            BREAK_ON_FALSE(ret, verify_test_result_for_path(&capture_sys, 1, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false));
             esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_DISABLE);
             esp_capture_sink_enable(capture_sys.capture_sink[1], ESP_CAPTURE_RUN_MODE_ALWAYS);
         } else {
             // Sink 0 not enable yet
             ESP_LOGI(TAG, "Verify expect sink0 disabled");
-            ret = verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false);
-            BREAK_ON_FALSE(ret);
+            BREAK_ON_FALSE(ret, verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false));
             esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_ALWAYS);
         }
 
@@ -1490,34 +1489,27 @@ int auto_av_path_dynamic_enable_test(int timeout, bool dual)
         if (dual) {
             // Sink 0 have data sink not has
             ESP_LOGI(TAG, "Verify expect sink0 disabled sink1 enabled");
-            ret = verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false);
-            BREAK_ON_FALSE(ret);
-            ret = verify_test_result_for_path(&capture_sys, 1, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true);
-            BREAK_ON_FALSE(ret);
+            BREAK_ON_FALSE(ret, verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false));
+            BREAK_ON_FALSE(ret, verify_test_result_for_path(&capture_sys, 1, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true));
             esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_ALWAYS);
             esp_capture_sink_enable(capture_sys.capture_sink[1], ESP_CAPTURE_RUN_MODE_DISABLE);
         } else {
             // Sink 0 not enable yet
             ESP_LOGI(TAG, "Verify expect sink0 enabled");
-            ret = verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true);
-            BREAK_ON_FALSE(ret);
+            BREAK_ON_FALSE(ret, verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true));
             esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_DISABLE);
         }
         read_with_timeout(&capture_sys, dual, timeout);
         if (dual) {
             // Sink 0 have data sink not has
             ESP_LOGI(TAG, "Verify expect sink0 enable sink1 disable");
-            ret = verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true);
-            BREAK_ON_FALSE(ret);
-            ret = verify_test_result_for_path(&capture_sys, 1, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false);
-            BREAK_ON_FALSE(ret);
+            BREAK_ON_FALSE(ret, verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true));
+            BREAK_ON_FALSE(ret, verify_test_result_for_path(&capture_sys, 1, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false));
         } else {
             // Sink 0 not enable yet
             ESP_LOGI(TAG, "Verify expect sink0 disabled");
-            ret = verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false);
-            BREAK_ON_FALSE(ret);
+            BREAK_ON_FALSE(ret, verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false));
         }
-        ret = 0;
         esp_capture_stop(capture_sys.capture);
     } while (0);
     destroy_capture_sys(&capture_sys);
@@ -1607,6 +1599,7 @@ int manual_av_path_test(int timeout, bool dual)
         if (!verify_test_result(&capture_sys, dual, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, timeout)) {
             ESP_LOGE(TAG, "Failed to verify frame and PTS");
             ret = -1;
+            break;
         }
         // Restart again
         ret = read_all_frames(&capture_sys, dual, timeout);
@@ -2089,10 +2082,14 @@ int dynamic_setup_after_start(int timeout, bool dual_path)
             if (!verify_test_result_for_path(&capture_sys, 0,
                                              TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false)) {
                 ESP_LOGE(TAG, "Audio video received not expected when disabled on loop %d", i);
+                ret = -1;
+                break;
             }
             if (!verify_test_result_for_path(&capture_sys, 1,
                                              TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true)) {
                 ESP_LOGE(TAG, "Audio video not received before re_setup on loop %d", i);
+                ret = -1;
+                break;
             }
             if (file_end_slice == -1 || check_file_size(file_end_slice) == 0) {
                 ESP_LOGE(TAG, "File not generated on loop %d", i);
@@ -2113,10 +2110,14 @@ int dynamic_setup_after_start(int timeout, bool dual_path)
             if (!verify_test_result_for_path(&capture_sys, 0,
                                              TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true)) {
                 ESP_LOGE(TAG, "Audio video not received when enable again on loop %d", i);
+                ret = -1;
+                break;
             }
             if (!verify_test_result_for_path(&capture_sys, 1,
                                              TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, true)) {
                 ESP_LOGE(TAG, "Audio video not received after configure sink0 on loop %d", i);
+                ret = -1;
+                break;
             }
             if (file_end_slice != -1) {
                 ESP_LOGE(TAG, "File generated when mux disabled on loop %d", i);

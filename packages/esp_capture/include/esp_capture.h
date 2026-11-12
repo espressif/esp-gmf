@@ -127,6 +127,7 @@ esp_capture_err_t esp_capture_set_event_cb(esp_capture_handle_t capture, esp_cap
  * @return
  *       - ESP_CAPTURE_ERR_OK           On success
  *       - ESP_CAPTURE_ERR_INVALID_ARG  Invalid input argument
+ *       - Others                       Neither the audio path nor the video path started
  */
 esp_capture_err_t esp_capture_start(esp_capture_handle_t capture);
 

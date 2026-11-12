@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+- `esp_capture_start` succeeds when either the audio or the video path starts
+- `esp_capture_sink_enable` clears the enable flag when start fails, so the next enable can retry
+- PCM file source returns `ESP_CAPTURE_ERR_NOT_FOUND` at end of file
+- A path that fails to start is stopped and released
+- DVP source rejects an unsupported resolution instead of falling back to QVGA
+- H.264 file source stops parsing a truncated SPS instead of reading past the buffer
+
 ## 1.1.2~1
 
 ### Changes

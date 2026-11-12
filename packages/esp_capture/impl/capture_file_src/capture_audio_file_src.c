@@ -126,12 +126,13 @@ static esp_capture_err_t audio_file_src_read_frame(esp_capture_audio_src_if_t *h
         return ESP_CAPTURE_ERR_NOT_SUPPORTED;
     }
     if (src->aud_info.format_id == ESP_CAPTURE_FMT_ID_PCM) {
-        int ret = fread(frame->data, 1, frame->size, src->fp);
-        if (ret >= 0) {
-            frame->size = ret;
-            src->frame_count++;
-            return ESP_CAPTURE_ERR_OK;
+        size_t ret = fread(frame->data, 1, frame->size, src->fp);
+        if (ret == 0) {
+            return ESP_CAPTURE_ERR_NOT_FOUND;
         }
+        frame->size = ret;
+        src->frame_count++;
+        return ESP_CAPTURE_ERR_OK;
     } else if (src->aud_info.format_id == ESP_CAPTURE_FMT_ID_OPUS) {
         uint32_t payload_size = 0;
         int ret = fread(&payload_size, 1, 4, src->fp);
@@ -171,6 +172,9 @@ esp_capture_audio_src_if_t *esp_capture_new_audio_file_src(esp_capture_audio_fil
         return NULL;
     }
     strncpy(src->file_path, cfg->url, sizeof(src->file_path) - 1);
+    if (cfg->frame_duration_ms > 0) {
+        src->frame_duration_ms = cfg->frame_duration_ms;
+    }
     src->base.open = audio_file_src_open;
     src->base.get_support_codecs = audio_file_src_get_codec;
     src->base.negotiate_caps = audio_file_src_nego;
