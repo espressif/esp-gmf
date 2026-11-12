@@ -18,6 +18,7 @@
 #else
 #include <stdio.h>
 #define ESP_LOGE(tag, fmt, ...)  fprintf(stderr, "E (%s): " fmt "\n", tag, ##__VA_ARGS__)
+#define ESP_LOGW(tag, fmt, ...)  fprintf(stderr, "W (%s): " fmt "\n", tag, ##__VA_ARGS__)
 #endif  /* defined(ESP_PLATFORM) */
 
 #ifndef M_PI
@@ -99,6 +100,22 @@ static void fft_hp_scale_to_q15(int16_t *data, int n, int out_exponent)
         return;
     }
     fft_hp_scale_s16(data, (int32_t)n, (int32_t)shl);
+}
+
+/**
+ * Nyquist is at data[1] and again at data[2*cpx_points] (== data[n_fft]). PIE ffti reads
+ * the tail; the portable C ffti reads data[1]. esp_gmf_fft_inverse reconciles both slots
+ * before ffti so every variant agrees when callers edit data[1] only.
+ */
+static void fft_sync_nyquist_tail_for_inverse(int16_t *data, uint16_t cpx_point)
+{
+    const size_t tail = (size_t)cpx_point * 2u;
+
+    if (data[1] != data[tail]) {
+        ESP_LOGW(TAG, "Nyquist slot mismatch: data[1]=%" PRId16 " data[%zu]=%" PRId16 ", setting data[%zu]=data[1]",
+                 data[1], tail, data[tail], tail);
+        data[tail] = data[1];
+    }
 }
 
 static void fft_plan_free(gmf_fft_plan_t *plan)
@@ -207,6 +224,7 @@ esp_gmf_fft_err_t esp_gmf_fft_inverse(esp_gmf_fft_handle_t handle, int16_t *data
         return ESP_GMF_FFT_ERR_INVALID_ARG;
     }
     gmf_fft_plan_t *plan = (gmf_fft_plan_t *)handle;
+    fft_sync_nyquist_tail_for_inverse(data, plan->cpx_point);
     fft_radix2_ffti_s16(data, plan->twiddle_win2, (int32_t)plan->cpx_point, FFT_TWIDDLE_SHIFT_R);
     fft_radix2_ifft_bf_s16(data, plan->twiddle_win, FFT_TWIDDLE_SHIFT_BF, (int32_t)plan->log2_n, (int32_t)plan->cpx_point);
     fft_radix2_bit_reverse_s16(data, (int32_t)plan->cpx_point, (int32_t)plan->log2_n);

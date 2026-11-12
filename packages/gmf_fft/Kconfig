@@ -7,7 +7,9 @@ menu "GMF FFT Configuration"
         help
             Select the RISC-V PIE assembly implementation for ESP32-S31.
             Disable this option to use the portable C implementation.
-            When PIE assembly is enabled, related *_process() calls must
-            run on Core 1.
+            When PIE assembly is enabled, esp_gmf_fft_init(),
+            esp_gmf_fft_forward(), esp_gmf_fft_inverse(),
+            esp_gmf_fft_forward_hp() and esp_gmf_fft_inverse_hp() must
+            run on Core 1, because they execute PIE instructions.
 
 endmenu

@@ -9,7 +9,7 @@
 
 - Supports real FFT / IFFT sizes from 32 to 8192 points, power-of-two only. On PIE targets, hardware bit-reverse covers real `N` up to 2048 (10-bit `ESP.FFT.BITREV` / `EE.BITREV`); `N=4096` and `N=8192` fall back to a software bit-reverse while butterflies stay in PIE.
 - Uses Q15 `int16_t` data to reduce compute and memory cost.
-- A handle can be shared by multiple threads when each thread uses its own `data` buffer.
+- A handle can be shared by multiple threads for `esp_gmf_fft_forward` / `inverse` when each thread uses its own `data` buffer. The HP APIs store the block-float exponent in the handle, so each concurrent `forward_hp` -> `inverse_hp` pipeline needs its own handle.
 - Optional HP APIs (`esp_gmf_fft_forward_hp` / `inverse_hp`) use block floating point internally. Inverse output is Q15 and does not need an `N/4` multiply.
 
 ## Supported Targets
@@ -20,7 +20,7 @@
 ## Breaking changes since v1.1.0
 
 - ESP32-S31 adds `CONFIG_GMF_FFT_S31_USE_ASM` (default `n`) to choose between PIE assembly and the portable C implementation. PIE on ESP32-S31 exists only on Core 1, so this option lets FFT/IFFT run on other cores when assembly is disabled.
-  - Enabled: related FFT/IFFT APIs must run on **Core 1**.
+  - Enabled: `esp_gmf_fft_init`, `esp_gmf_fft_forward`, `esp_gmf_fft_inverse`, `esp_gmf_fft_forward_hp` and `esp_gmf_fft_inverse_hp` must run on **Core 1** (`esp_gmf_fft_init` also executes PIE instructions).
   - Disabled: APIs can run on any core, at lower performance than PIE assembly; see the table below.
 
 ## API
@@ -86,15 +86,6 @@ Regular round-trip tests scale the inverse output by `N/4`. With peak input 1000
 ## Comparison With dl_fft And ESP-DSP (ESP32-P4)
 
 Board: ESP32-P4 rev v3.2, 400 MHz, ESP-IDF v6.1, `-O2`. Golden reference is an unnormalized double-precision real DFT of `x/32768`. Forward SNR is least-squares gain-matched. Round-trip SNR uses Q15 for `gmf_fft_hp` and `N/4` for `gmf_fft`. Signals: cosine (bin 8, amplitude 10000), two-tone (8000+4000), random (~0.25 FS). Timing is 20-loop average including memcpy. `dsps_fft2r_sc16` is ESP-DSP's N-point complex Q15 FFT (imaginary part set to 0).
-
-```bash
-cd examples/fft_p4_compare_dl
-idf.py set-target esp32p4
-idf.py -p PORT flash
-# wait for FFT_COMPARE_DONE
-```
-
-Full tables: [`examples/fft_p4_compare_dl/TEST_REPORT_CN.md`](examples/fft_p4_compare_dl/TEST_REPORT_CN.md).
 
 **N=1024 accuracy (forward SNR / round-trip SNR, dB)**
 

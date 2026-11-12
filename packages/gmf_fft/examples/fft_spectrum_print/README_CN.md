@@ -149,6 +149,6 @@ idf.py -p PORT flash monitor
 请按照下面的链接获取技术支持：
 
 - 技术支持参见 [esp32.com](https://esp32.com/viewforum.php?f=20) 论坛
-- 问题反馈与功能需求，请创建 [GitLab issue](https://gitlab.espressif.cn/adf/gmf_fft/-/issues)
+- 问题反馈与功能需求，请创建 [GitHub issue](https://github.com/espressif/esp-gmf/issues)
 
 我们会尽快回复。

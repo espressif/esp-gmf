@@ -100,7 +100,10 @@ esp_gmf_fft_err_t esp_gmf_fft_forward(esp_gmf_fft_handle_t handle, int16_t *data
  * @note
  *       1. `data` is an in-place processing buffer used to store both input and output data.
  *          Its capacity must be no less than `ESP_GMF_FFT_BUFFER_SIZE(n_fft) * sizeof(int16_t)` bytes.
- *       2. Input must use the half-spectrum layout produced by @ref esp_gmf_fft_forward
+ *       2. Input must use the half-spectrum layout produced by @ref esp_gmf_fft_forward.
+ *          Nyquist is stored at both `data[1]` and `data[n_fft]`; if they differ before
+ *          inverse, the implementation logs a warning and copies `data[n_fft] = data[1]`
+ *          so every inverse implementation sees the same Nyquist value.
  *       3. A `forward -> inverse` round trip is scaled by `4/N` relative to the original input
  *          Multiply the inverse output by `N/4` if identity scaling is required
  *

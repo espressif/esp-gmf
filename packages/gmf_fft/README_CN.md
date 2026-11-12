@@ -9,7 +9,7 @@
 
 - 支持 32 到 8192 点、长度为 2 的幂的实数 FFT / IFFT。PIE 目标上硬件 bit-reverse 最多 10 bit（实数 `N` 不超过 2048，对应 `ESP.FFT.BITREV` / `EE.BITREV`）；`N=4096` 和 `N=8192` 回退到软件 bit-reverse，蝴蝶结仍用 PIE。
 - 使用 Q15 `int16_t` 数据格式，减少运算和存储开销。
-- 同一 `handle` 可被多个线程共享，前提是不同线程使用各自的 `data` 缓冲区。
+- 对 `esp_gmf_fft_forward` / `inverse`，同一 `handle` 可被多个线程共享，前提是不同线程使用各自的 `data` 缓冲区。HP 接口会把块浮点指数保存在 `handle` 中，因此每条并发的 `forward_hp` -> `inverse_hp` 流水线需使用独立的 `handle`。
 - 可选 HP 接口（`esp_gmf_fft_forward_hp` / `inverse_hp`）：块浮点在库内完成。逆变换输出为 Q15，不必再乘 `N/4`。
 
 ## 支持目标
@@ -20,7 +20,7 @@
 ## 自 v1.1.0 起的不兼容变更
 
 - ESP32-S31 新增 `CONFIG_GMF_FFT_S31_USE_ASM`（默认 `n`），可在 PIE 汇编与纯 C 实现之间切换。ESP32-S31 的 PIE 仅在核 1 上可用，因此提供该开关，便于在其他核上调用 FFT/IFFT。
-  - 开启：相关 FFT/IFFT API 必须在 **核 1** 上调用。
+  - 开启：`esp_gmf_fft_init`、`esp_gmf_fft_forward`、`esp_gmf_fft_inverse`、`esp_gmf_fft_forward_hp` 和 `esp_gmf_fft_inverse_hp` 必须在 **核 1** 上调用（`esp_gmf_fft_init` 同样会执行 PIE 指令）。
   - 关闭：可在任意核上运行，性能低于 PIE 汇编，详见下方性能表。
 
 ## API
@@ -86,15 +86,6 @@ esp_gmf_fft_inverse_hp(handle, data);
 ## 与 dl_fft / ESP-DSP 的性能对比（ESP32-P4）
 
 测试板：ESP32-P4 rev v3.2，400 MHz，ESP-IDF v6.1，`-O2`。金标准为 `x/32768` 的未归一化双精度实 DFT。正变换 SNR 做最小二乘增益匹配。往返 SNR：HP 接口按 Q15 比较，`gmf_fft` 乘 `N/4`。激励：cosine（bin 8，幅度 10000）、two_tone（8000+4000）、random（约 0.25 FS）。耗时为含 memcpy 的 20 次平均。`dsps_fft2r_sc16` 为 ESP-DSP 的 N 点复数 Q15（虚部填 0）。
-
-```bash
-cd examples/fft_p4_compare_dl
-idf.py set-target esp32p4
-idf.py -p PORT flash
-# 等到 FFT_COMPARE_DONE
-```
-
-完整表格见 [`examples/fft_p4_compare_dl/TEST_REPORT_CN.md`](examples/fft_p4_compare_dl/TEST_REPORT_CN.md)。
 
 **N=1024 精度（正变换 SNR / 往返 SNR，dB）**
 
