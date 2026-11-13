@@ -31,7 +31,7 @@ extern "C" void test_cxx_build(void)
     err = esp_audio_simple_player_set_event(handle, NULL, NULL);
     TEST_ASSERT_EQUAL(ESP_OK, err);
     const char *name[] = {"aud_dec", "aud_rate_cvt", "aud_ch_cvt", "aud_bit_cvt", "aud_alc"};
-    err = esp_audio_simple_player_set_pipeline(handle, NULL, name, 5);
+    err = esp_audio_simple_player_set_pipeline(handle, NULL, name, 5, NULL);
     TEST_ASSERT_EQUAL(ESP_OK, err);
     err = esp_audio_simple_player_destroy(handle);
     TEST_ASSERT_EQUAL(ESP_OK, err);
