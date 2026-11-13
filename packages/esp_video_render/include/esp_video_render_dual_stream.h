@@ -5,6 +5,8 @@
  * See LICENSE file for details.
  */
 
+#pragma once
+
 #include "esp_video_render_types.h"
 #include "esp_video_render.h"
 

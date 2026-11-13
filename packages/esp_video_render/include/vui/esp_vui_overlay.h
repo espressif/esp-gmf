@@ -150,6 +150,8 @@ esp_video_render_err_t esp_vui_overlay_compose_unlock(esp_vui_overlay_handle_t o
 /**
  * @brief  Add region to overlay
  *
+ * @note  Adding a region which is already in the overlay does nothing and returns `ESP_VIDEO_RENDER_ERR_OK`
+ *
  * @param[in]  overlay  Overlay handle
  * @param[in]  region   Region to add
  *
@@ -174,6 +176,10 @@ esp_video_render_err_t esp_vui_overlay_remove_region(esp_vui_overlay_handle_t ov
 
 /**
  * @brief  Add container to overlay
+ *
+ * @note  `esp_vui_container_create` already adds the container to its overlay,
+ *        call this only to add it back after `esp_vui_overlay_remove_container`
+ *        Adding a container which is already in the overlay does nothing and returns `ESP_VIDEO_RENDER_ERR_OK`
  *
  * @param[in]  overlay    Overlay handle
  * @param[in]  container  Container handle

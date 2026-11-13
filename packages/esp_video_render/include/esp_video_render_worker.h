@@ -19,7 +19,9 @@ extern "C" {
  * @note  Video render worker is a helper module which helper use to process frame data in async way
  *        It internally create a cached queue to store frame data, and use a worker task to process frame data
  *        User can set alignment for the cached frame data
- *        User can set exit on error, if set, worker will exit the task and free the resources when error occurs
+ *        User can set exit on error, if set, worker task exits when error occurs and later writes return
+ *        `ESP_VIDEO_RENDER_ERR_INVALID_STATE`, the caller still needs to call `esp_video_render_worker_destroy`
+ *        to free the resources
  */
 typedef void *esp_video_render_worker_handle_t;
 

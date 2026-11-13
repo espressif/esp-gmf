@@ -77,8 +77,10 @@ esp_video_render_err_t esp_video_render_blend_process(esp_video_render_blend_han
                                                       esp_video_render_rect_t *src_rect,
                                                       uint8_t global_alpha)
 {
-    if (handle == NULL || dst == NULL || src == NULL || dst->data == NULL || src->data == NULL) {
-        ESP_LOGE(TAG, "Invalid argument handle=%p dst=%p src=%p", handle, dst, src);
+    if (handle == NULL || dst == NULL || src == NULL || dst->data == NULL || src->data == NULL ||
+        dst_rect == NULL || src_rect == NULL) {
+        ESP_LOGE(TAG, "Invalid argument handle=%p dst=%p src=%p dst_rect=%p src_rect=%p",
+                 handle, dst, src, dst_rect, src_rect);
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
     if (!rect_in_fb(dst, dst_rect) || !rect_in_fb(src, src_rect)) {

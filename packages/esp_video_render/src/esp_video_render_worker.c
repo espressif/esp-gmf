@@ -49,6 +49,8 @@ static void worker_task(void *arg)
             break;
         }
     }
+    esp_gmf_data_queue_wakeup(inst->queue);
+    inst->is_running = false;
     video_render_event_grp_set_bits(inst->event_grp, VIDEO_RENDER_WORKER_EXIT_BIT);
     esp_gmf_oal_thread_delete(NULL);
 }
@@ -98,8 +100,8 @@ esp_video_render_err_t esp_video_render_worker_write(esp_video_render_worker_han
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
     worker_inst_t *inst = (worker_inst_t *)handle;
-    if (inst->queue == NULL) {
-        ESP_LOGE(TAG, "Worker cache queue not exists");
+    if (inst->queue == NULL || inst->is_running == false) {
+        ESP_LOGE(TAG, "Worker cache queue not exists or worker exited");
         return ESP_VIDEO_RENDER_ERR_INVALID_STATE;
     }
     int q_size = frame->size + sizeof(esp_video_render_frame_t) + inst->align_size;

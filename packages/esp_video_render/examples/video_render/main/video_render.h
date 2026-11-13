@@ -6,13 +6,16 @@
 
 #pragma once
 
+#include "sdkconfig.h"
 #include "esp_video_render.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif  /* __cplusplus */
 
+#ifdef CONFIG_ESP_VIDEO_RENDER_LVGL_BACKEND_SUPPORT
 #define VIDEO_RENDER_LVGL_SUPPORT
+#endif  /* CONFIG_ESP_VIDEO_RENDER_LVGL_BACKEND_SUPPORT */
 
 #define BREAK_ON_FAIL(sta)  {                                             \
     int _ret = sta;                                                       \

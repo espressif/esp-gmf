@@ -52,6 +52,14 @@ static inline Uint32 sdl_pixfmt_from_render_fmt(esp_video_render_format_t fmt)
     return SDL_PIXELFORMAT_RGB565;
 }
 
+static inline int sdl_bpp_from_render_fmt(esp_video_render_format_t fmt)
+{
+    if (fmt == ESP_VIDEO_RENDER_FORMAT_RGB888 || fmt == ESP_VIDEO_RENDER_FORMAT_BGR888) {
+        return 3;
+    }
+    return 2;
+}
+
 // SDL event loop thread - processes events continuously to keep window responsive
 static void *sdl_event_thread(void *arg)
 {
@@ -137,7 +145,7 @@ static esp_video_render_err_t sdl_backend_init(void *cfg, int cfg_size, esp_vide
         bk->fb.info.format = c->format;
         bk->fb.info.width = c->width;
         bk->fb.info.height = c->height;
-        bk->fb.size = (uint32_t)(c->width * c->height * 2);  // RGB565
+        bk->fb.size = (uint32_t)(c->width * c->height * sdl_bpp_from_render_fmt(c->format));
         bk->fb.data = (uint8_t *)video_render_malloc_align(bk->fb.size, video_render_get_default_alignment());
         if (!bk->fb.data) {
             break;
@@ -217,7 +225,7 @@ static esp_video_render_err_t sdl_backend_write_fb(esp_video_render_backend_hand
     }
     sdl_backend_t *bk = (sdl_backend_t *)backend;
 
-    const int bpp = 2;  // RGB565
+    const int bpp = sdl_bpp_from_render_fmt(bk->fb.info.format);
     const int dst_pitch = bk->fb.info.width * bpp;
     const int src_pitch = fb->info.width * bpp;
     esp_video_render_rect_t d = {0};
@@ -261,8 +269,8 @@ static esp_video_render_err_t sdl_backend_write_fb(esp_video_render_backend_hand
         for (int y = 0; y < (int)d.height; y++) {
             if (bk->fb.info.format == ESP_VIDEO_RENDER_FORMAT_RGB565_BE) {
                 for (int x = 0; x < (int)d.width; x++) {
-                    uint16_t src_native = __builtin_bswap16(src0[x]);
-                    dst0[x] = src_native;
+                    dst0[2 * x] = src0[2 * x + 1];
+                    dst0[2 * x + 1] = src0[2 * x];
                 }
             } else {
                 memcpy(dst0, src0, (size_t)d.width * bpp);
@@ -360,6 +368,28 @@ static esp_video_render_err_t sdl_backend_deinit(esp_video_render_backend_handle
 
     video_render_free(bk);
     return ESP_VIDEO_RENDER_ERR_OK;
+}
+
+int sdl_backend_copy_fb(uint8_t *dst, size_t dst_size, uint16_t *width, uint16_t *height)
+{
+    if (dst == NULL || s_last_backend == NULL || s_last_backend->fb.data == NULL) {
+        return -1;
+    }
+    sdl_backend_t *bk = s_last_backend;
+    size_t frame_size = (size_t)bk->fb.info.width * bk->fb.info.height * 2;
+    if (bk->fb.size < frame_size || dst_size < frame_size) {
+        return -2;
+    }
+    video_render_mutex_lock(bk->lock, VIDEO_RENDER_MAX_LOCK_TIME);
+    memcpy(dst, bk->fb.data, frame_size);
+    video_render_mutex_unlock(bk->lock);
+    if (width) {
+        *width = bk->fb.info.width;
+    }
+    if (height) {
+        *height = bk->fb.info.height;
+    }
+    return 0;
 }
 
 int sdl_backend_dump_jpg(const char *jpg_path)

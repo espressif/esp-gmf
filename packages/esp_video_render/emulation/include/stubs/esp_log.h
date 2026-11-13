@@ -29,7 +29,7 @@ typedef enum {
     ESP_LOG_VERBOSE
 } esp_log_level_t;
 
-#define LOGOUT(tag, format, ...)  printf(format, (int)esp_timer_get_time() / 1000, tag, ##__VA_ARGS__);
+#define LOGOUT(tag, format, ...)  printf(format, (int)(esp_timer_get_time() / 1000), tag, ##__VA_ARGS__);
 
 #if CONFIG_LOG_COLORS
 #define LOG_COLOR_BLACK   "30"

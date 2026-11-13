@@ -34,15 +34,19 @@ esp_video_render_err_t esp_video_render_decode_image(void *pool, esp_video_rende
                                                      esp_video_render_format_t prefer_fmt,
                                                      esp_video_render_frame_t *frame)
 {
+    // Notes PC emulation no need pool
+    if (img == NULL || frame == NULL) {
+        return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
+    }
     video_render_proc_handle_t proc_handle = NULL;
     int ret = ESP_VIDEO_RENDER_ERR_OK;
+    frame->data = NULL;
     do {
         ret = video_render_proc_create(pool, &proc_handle);
         if (ret != ESP_VIDEO_RENDER_ERR_OK) {
             ESP_LOGE(TAG, "Failed to create proc ret %d", ret);
             break;
         }
-        frame->data = NULL;
         video_render_proc_set_writer(proc_handle, image_decode_cb, frame);
         esp_video_render_proc_type_t proc_type = ESP_VIDEO_RENDER_PROC_DEC;
         ret = video_render_proc_add(proc_handle, &proc_type, 1);

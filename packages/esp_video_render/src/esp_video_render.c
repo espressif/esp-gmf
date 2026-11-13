@@ -87,11 +87,15 @@ esp_video_render_err_t esp_video_render_task_reconfigure(esp_video_render_handle
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
     video_render_t *video_render = (video_render_t *)render;
-    if (video_render->running) {
-        return ESP_VIDEO_RENDER_ERR_INVALID_STATE;
+    esp_video_render_err_t ret = ESP_VIDEO_RENDER_ERR_OK;
+    video_render_mutex_lock(video_render->render_mutex, VIDEO_RENDER_MAX_LOCK_TIME);
+    if (video_render->running || video_render->active_stream_num > 0) {
+        ret = ESP_VIDEO_RENDER_ERR_INVALID_STATE;
+    } else {
+        video_render->task_cfg = *task_cfg;
     }
-    video_render->task_cfg = *task_cfg;
-    return ESP_VIDEO_RENDER_ERR_OK;
+    video_render_mutex_unlock(video_render->render_mutex);
+    return ret;
 }
 
 esp_video_render_err_t esp_video_render_set_event_cb(esp_video_render_handle_t render,
@@ -113,8 +117,10 @@ esp_video_render_err_t esp_video_render_set_display(esp_video_render_handle_t re
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
     video_render_t *video_render = (video_render_t *)render;
-    if (video_render->running) {
-        ESP_LOGE(TAG, "Not allow add display after running");
+    video_render_mutex_lock(video_render->render_mutex, VIDEO_RENDER_MAX_LOCK_TIME);
+    if (video_render->running || video_render->active_stream_num > 0) {
+        video_render_mutex_unlock(video_render->render_mutex);
+        ESP_LOGE(TAG, "Not allow set display when stream is opened");
         return ESP_VIDEO_RENDER_ERR_INVALID_STATE;
     }
     esp_video_render_err_t ret = ESP_VIDEO_RENDER_ERR_OK;
@@ -129,12 +135,13 @@ esp_video_render_err_t esp_video_render_set_display(esp_video_render_handle_t re
     if (ret == ESP_VIDEO_RENDER_ERR_OK) {
         esp_video_render_disp_info_t disp_info = {};
         ret = backend->ops->get_display_info(backend->handle, &disp_info);
-        if (video_render->display_format == ESP_VIDEO_RENDER_FORMAT_NONE) {
+        if (ret == ESP_VIDEO_RENDER_ERR_OK) {
             video_render->display_format = disp_info.format;
             video_render->display_width = disp_info.width;
             video_render->display_height = disp_info.height;
         }
     }
+    video_render_mutex_unlock(video_render->render_mutex);
     return ret;
 }
 
@@ -429,6 +436,7 @@ static esp_video_render_err_t try_create_render_thread(video_render_t *video_ren
             task_cfg.core_id = CONFIG_ESP_VIDEO_RENDER_BLEND_THREAD_CORE_ID;
         }
         video_render->running = true;
+        video_render_event_grp_clr_bits(video_render->event_grp, VIDEO_RENDER_EXIT_BIT);
         if (ESP_GMF_ERR_OK != esp_gmf_oal_thread_create(NULL, "Blender", video_render_blend_thread, video_render,
                                                         task_cfg.stack_size, task_cfg.priority, true, task_cfg.core_id)) {
             video_render->running = false;
@@ -620,6 +628,17 @@ esp_video_render_err_t esp_video_render_stream_set_zorder(esp_video_render_strea
     return ESP_VIDEO_RENDER_ERR_OK;
 }
 
+esp_video_render_err_t esp_video_render_stream_get_disp_rect(esp_video_render_stream_handle_t handle,
+                                                             esp_video_render_rect_t *disp_rect)
+{
+    if (handle == NULL || disp_rect == NULL) {
+        return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
+    }
+    video_render_stream_t *stream = (video_render_stream_t *)handle;
+    *disp_rect = stream->compose.disp_rect;
+    return ESP_VIDEO_RENDER_ERR_OK;
+}
+
 esp_video_render_err_t esp_video_render_stream_set_disp_rect(esp_video_render_stream_handle_t handle,
                                                              esp_video_render_rect_t *disp_rect)
 {
@@ -627,7 +646,9 @@ esp_video_render_err_t esp_video_render_stream_set_disp_rect(esp_video_render_st
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
     video_render_stream_t *stream = (video_render_stream_t *)handle;
+    video_render_mutex_lock(stream->video_render->compose_mutex, VIDEO_RENDER_MAX_LOCK_TIME);
     if (rect_equal(&stream->compose.disp_rect, disp_rect)) {
+        video_render_mutex_unlock(stream->video_render->compose_mutex);
         return ESP_VIDEO_RENDER_ERR_OK;
     }
     if (stream->fb.data && stream->compose.visible) {
@@ -641,6 +662,7 @@ esp_video_render_err_t esp_video_render_stream_set_disp_rect(esp_video_render_st
     if (stream->fb.data) {
         stream->compose.is_fresh = true;
     }
+    video_render_mutex_unlock(stream->video_render->compose_mutex);
     esp_video_render_err_t ret = video_render_check_proc(stream, ESP_VIDEO_RENDER_PROC_SCALE);
     if (ret != ESP_VIDEO_RENDER_ERR_OK) {
         ESP_LOGE(TAG, "Failed to add scale process ret %d", ret);
@@ -681,26 +703,28 @@ esp_video_render_err_t esp_video_render_stream_set_rotate(esp_video_render_strea
         video_render_mutex_unlock(stream->mutex);
         return ESP_VIDEO_RENDER_ERR_OK;
     }
+    esp_video_render_err_t ret = video_render_check_proc(stream, ESP_VIDEO_RENDER_PROC_ROTATE);
+    if (ret != ESP_VIDEO_RENDER_ERR_OK) {
+        ESP_LOGE(TAG, "Failed to add rotate process ret %d", ret);
+        video_render_mutex_unlock(stream->mutex);
+        return ret;
+    }
+    int16_t angle = degree % 360;
+    if (angle < 0) {
+        angle += 360;
+    }
+    esp_gmf_element_handle_t rotate_element = video_render_proc_get_element(stream->proc_hd, ESP_VIDEO_RENDER_PROC_ROTATE);
+    if (esp_gmf_video_param_set_rotate_angle(rotate_element, (uint16_t)angle) != ESP_GMF_ERR_OK) {
+        ESP_LOGE(TAG, "Failed to set rotate angle");
+        video_render_mutex_unlock(stream->mutex);
+        return ESP_VIDEO_RENDER_ERR_FAIL;
+    }
     stream->degree = degree;
     if (stream->fb.data) {
         if (stream->compose.visible) {
             stream->compose.prev_rect = stream->compose.disp_rect;
         }
         stream->compose.is_fresh = true;
-    }
-    esp_video_render_err_t ret = video_render_check_proc(stream, ESP_VIDEO_RENDER_PROC_ROTATE);
-    if (ret != ESP_VIDEO_RENDER_ERR_OK) {
-        ESP_LOGE(TAG, "Failed to add rotate process ret %d", ret);
-        return ret;
-    }
-    esp_gmf_element_handle_t rotate_element = video_render_proc_get_element(stream->proc_hd, ESP_VIDEO_RENDER_PROC_ROTATE);
-    degree = degree % 360;
-    if (degree < 0) {
-        degree += 360;
-    }
-    if (esp_gmf_video_param_set_rotate_angle(rotate_element, (uint16_t)degree) != ESP_GMF_ERR_OK) {
-        ESP_LOGE(TAG, "Failed to set rotate angle");
-        return ESP_VIDEO_RENDER_ERR_FAIL;
     }
     stream->need_rebuild = true;
     video_render_mutex_unlock(stream->mutex);
@@ -1072,17 +1096,20 @@ esp_video_render_err_t esp_video_render_stream_close(esp_video_render_stream_han
     }
     video_render_free(stream);
     bool wait_for_blend = false;
+    bool all_closed = false;
     video_render_mutex_lock(video_render->render_mutex, VIDEO_RENDER_MAX_LOCK_TIME);
-    if (video_render->running && video_render->active_stream_num == 0) {
+    all_closed = (video_render->active_stream_num == 0);
+    if (video_render->running && all_closed) {
         video_render->running = false;
         wait_for_blend = true;
     }
     video_render_mutex_unlock(video_render->render_mutex);
     if (wait_for_blend) {
         video_render_event_grp_wait_bits(video_render->event_grp, VIDEO_RENDER_EXIT_BIT, VIDEO_RENDER_MAX_LOCK_TIME);
-        if (video_render->event_cb) {
-            video_render->event_cb(ESP_VIDEO_RENDER_EVENT_TYPE_CLOSED, video_render->event_ctx);
-        }
+    }
+    // Report CLOSED once all streams are closed
+    if (all_closed && video_render->event_cb) {
+        video_render->event_cb(ESP_VIDEO_RENDER_EVENT_TYPE_CLOSED, video_render->event_ctx);
     }
     return ESP_VIDEO_RENDER_ERR_OK;
 }
@@ -1099,13 +1126,13 @@ esp_video_render_err_t esp_video_render_destroy(esp_video_render_handle_t render
         video_render->running = false;
         video_render_mutex_unlock(video_render->render_mutex);
     }
+    // Wait for blend thread exited before closing streams, so CLOSED is reported after render stopped
+    if (running && video_render->event_grp) {
+        video_render_event_grp_wait_bits(video_render->event_grp, VIDEO_RENDER_EXIT_BIT, VIDEO_RENDER_MAX_LOCK_TIME);
+    }
     // Close all stream
     while (video_render->stream_list) {
         esp_video_render_stream_close((esp_video_render_stream_handle_t)video_render->stream_list);
-    }
-    // Wait for exited
-    if (running && video_render->event_grp) {
-        video_render_event_grp_wait_bits(video_render->event_grp, VIDEO_RENDER_EXIT_BIT, VIDEO_RENDER_MAX_LOCK_TIME);
     }
     // Free display
     video_render_backend_t *backend = &video_render->backend;

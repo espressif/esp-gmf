@@ -37,6 +37,9 @@
 static esp_video_render_handle_t video_render[2];
 static esp_gmf_pool_handle_t render_pool;
 static bool use_lvgl_backend = false;
+#ifdef DUAL_EYES_ON_DUAL_DISPLAY
+static dual_display_t dual_disp[2];
+#endif  /* DUAL_EYES_ON_DUAL_DISPLAY */
 #ifdef VIDEO_RENDER_LVGL_SUPPORT
 static lv_disp_t *disp_handle[2] = {NULL, NULL};
 static int lvgl_init_ref = 0;
@@ -124,13 +127,14 @@ static int get_display_cfg(uint8_t idx, esp_video_render_lcd_cfg_t *cfg)
     cfg->lcd_type = ESP_VIDEO_RENDER_LCD_TYPE_DVP;
     // Use AB buffer for fast decode
     cfg->fb_num = 2;
-    dual_display_t disp[2] = {};
-    if (dual_display_init(disp) == ESP_OK) {
-        cfg->lcd_handle = disp[idx].lcd_handle;
-        cfg->io_handle = disp[idx].io_handle;
-        return 0;
+    // Displays are initialized once in create_video_render, only read the cached handles here
+    if (dual_disp[idx].lcd_handle == NULL) {
+        ESP_LOGE(TAG, "Dual display %d not initialized", idx);
+        return -1;
     }
-    return -1;
+    cfg->lcd_handle = dual_disp[idx].lcd_handle;
+    cfg->io_handle = dual_disp[idx].io_handle;
+    return 0;
 #else
     dev_display_lcd_config_t *lcd_cfg = NULL;
     dev_display_lcd_handles_t *lcd_handle = NULL;
@@ -267,6 +271,7 @@ lv_disp_t *init_lvgl_display(uint8_t idx, esp_video_render_lcd_cfg_t *lcd_cfg)
         return NULL;
     }
     dev_display_lcd_config_t *dev_lcd_cfg = NULL;
+#ifndef DUAL_EYES_ON_DUAL_DISPLAY
     dev_display_lcd_handles_t *lcd_handle = NULL;
     esp_board_manager_get_device_handle(ESP_BOARD_DEVICE_NAME_DISPLAY_LCD, (void **)&lcd_handle);
     if (lcd_handle == NULL) {
@@ -278,6 +283,10 @@ lv_disp_t *init_lvgl_display(uint8_t idx, esp_video_render_lcd_cfg_t *lcd_cfg)
         ESP_LOGE(TAG, "Failed to get display config");
         return NULL;
     }
+#else
+    dev_display_lcd_config_t dual_lcd_cfg = {};
+    dev_lcd_cfg = &dual_lcd_cfg;
+#endif  /* DUAL_EYES_ON_DUAL_DISPLAY */
     lvgl_port_cfg_t vgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
     if (lvgl_init_ref == 0) {
         if (lvgl_port_init(&vgl_port_cfg) != 0) {
@@ -361,7 +370,9 @@ esp_video_render_handle_t create_lvgl_render(uint8_t idx, uint8_t fps)
 {
 #ifdef VIDEO_RENDER_LVGL_SUPPORT
     esp_video_render_lcd_cfg_t lcd_cfg = {};
-    get_display_cfg(idx, &lcd_cfg);
+    if (get_display_cfg(idx, &lcd_cfg) != 0) {
+        return NULL;
+    }
     lv_disp_t *disp_handle = init_lvgl_display(idx, &lcd_cfg);
     if (disp_handle == NULL) {
         ESP_LOGE(TAG, "LVGL display not initialized");
@@ -398,7 +409,8 @@ esp_video_render_handle_t create_lvgl_render(uint8_t idx, uint8_t fps)
 
 void get_video_render_info(uint8_t idx, video_render_info_t *info)
 {
-    esp_video_render_lcd_cfg_t lcd_cfg;
+    // Report 0x0 if display config is not available
+    esp_video_render_lcd_cfg_t lcd_cfg = {};
     get_display_cfg(idx, &lcd_cfg);
     info->width = lcd_cfg.width;
     info->height = lcd_cfg.height;
@@ -409,6 +421,11 @@ int create_video_render(uint8_t fps)
     int ret = 0;
     fps = fps > 0 ? fps : 10;
     do {
+#ifdef DUAL_EYES_ON_DUAL_DISPLAY
+        // Initialize both displays only once, each render then uses its cached handle
+        ret = (dual_display_init(dual_disp) == ESP_OK) ? 0 : -1;
+        BREAK_ON_FAIL(ret);
+#endif  /* DUAL_EYES_ON_DUAL_DISPLAY */
         // Register decode to decode image, if render raw frame no need to call it
         esp_video_dec_register_default();
         ret = create_default_pool(&render_pool);
@@ -436,7 +453,8 @@ int create_video_render(uint8_t fps)
         for (int i = 0; i < render_count; i++) {
             // Create video render
             esp_video_render_lcd_cfg_t lcd_cfg = {};
-            get_display_cfg(i, &lcd_cfg);
+            ret = get_display_cfg(i, &lcd_cfg);
+            BREAK_ON_FAIL(ret);
 
             esp_video_render_cfg_t render_cfg = {
                 .pool = render_pool,
@@ -497,6 +515,7 @@ void destroy_video_render(void)
 #endif  /* VIDEO_RENDER_LVGL_SUPPORT */
 #ifdef DUAL_EYES_ON_DUAL_DISPLAY
     dual_display_deinit();
+    memset(dual_disp, 0, sizeof(dual_disp));
 #endif  /* DUAL_EYES_ON_DUAL_DISPLAY */
     esp_video_dec_unregister_default();
 }

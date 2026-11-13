@@ -248,16 +248,8 @@ progress_bar_handle_t progress_bar_create(const esp_video_render_rect_t *video_r
     return NULL;
 }
 
-esp_video_render_err_t progress_bar_update(progress_bar_handle_t handle, uint8_t percent)
+static esp_video_render_err_t progress_bar_update_locked(progress_bar_widget_t *bar, uint8_t percent)
 {
-    if (handle == NULL) {
-        ESP_LOGE(TAG, "update: Invalid handle");
-        return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
-    }
-    progress_bar_widget_t *bar = (progress_bar_widget_t *)handle;
-    if (percent > 100) {
-        percent = 100;
-    }
     // Only update if percentage changed
     if (bar->current_percent == percent) {
         return ESP_VIDEO_RENDER_ERR_OK;
@@ -313,6 +305,27 @@ esp_video_render_err_t progress_bar_update(progress_bar_handle_t handle, uint8_t
     bar->widget.dirty = widget_dirty;
     esp_vui_container_notify_compose_changed(bar->container, &widget_dirty, false);
     return ESP_VIDEO_RENDER_ERR_OK;
+}
+
+esp_video_render_err_t progress_bar_update(progress_bar_handle_t handle, uint8_t percent)
+{
+    if (handle == NULL) {
+        ESP_LOGE(TAG, "update: Invalid handle");
+        return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
+    }
+    progress_bar_widget_t *bar = (progress_bar_widget_t *)handle;
+    if (percent > 100) {
+        percent = 100;
+    }
+    // Hold compose lock, the async blend thread reads widget dirty and percent while redrawing
+    esp_video_render_err_t ret = esp_vui_container_compose_lock(bar->container);
+    if (ret != ESP_VIDEO_RENDER_ERR_OK) {
+        ESP_LOGE(TAG, "update: Failed to lock compose: %d", ret);
+        return ret;
+    }
+    ret = progress_bar_update_locked(bar, percent);
+    esp_vui_container_compose_unlock(bar->container);
+    return ret;
 }
 
 esp_video_render_err_t progress_bar_destroy(progress_bar_handle_t handle)

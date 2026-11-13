@@ -180,7 +180,7 @@ static uint8_t video_render_calc_new_dirty(video_render_t *video_render,
             if (iter) {
                 filled = video_compose_calc_dirty_area(&iter->compose,
                                                        video_render_overlay_next_compose,
-                                                       final_rect, filled, limit);
+                                                       final_rect, filled, limit, true);
             }
             video_render_printf(ESP_VIDEO_RENDER_LOG_LEVEL_DEBUG, "Overlay calcdirty %d\n", filled);
             for (int i = 0; i < filled; i++) {
@@ -195,7 +195,7 @@ static uint8_t video_render_calc_new_dirty(video_render_t *video_render,
     if (video_render->stream_list) {
         filled = video_compose_calc_dirty_area(&video_render->stream_list->compose,
                                                video_render_next_stream_compose,
-                                               final_rect, filled, limit);
+                                               final_rect, filled, limit, false);
         video_render_printf(ESP_VIDEO_RENDER_LOG_LEVEL_DEBUG, "Stream calc dirty %d\n", filled);
         for (int i = 0; i < filled; i++) {
             video_render_printf(ESP_VIDEO_RENDER_LOG_LEVEL_DEBUG, "  final %d: %d-%d %dx%d opaque=%d\n", i,

@@ -73,7 +73,12 @@ void app_main()
         return;
     }
     trace_for_leak(true);
-    for (int i = 0; i < 2; i++) {
+#ifdef VIDEO_RENDER_LVGL_SUPPORT
+    int backend_num = 2;
+#else
+    int backend_num = 1;
+#endif  /* VIDEO_RENDER_LVGL_SUPPORT */
+    for (int i = 0; i < backend_num; i++) {
         video_render_use_lvgl(i > 0);
         ESP_LOGI(TAG, "Now render use %s", i ? "LVGL" : "LCD");
 

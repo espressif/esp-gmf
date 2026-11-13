@@ -100,6 +100,7 @@ static esp_gmf_err_io_t sink_release(void *handle, esp_gmf_payload_t *load, int 
         proc->cur_frame->width = proc->out_frame_info.width;
         proc->cur_frame->height = proc->out_frame_info.height;
         proc->cur_frame->size = load->valid_size;
+        proc->cur_frame->pts = load->pts;
         valid_size = (int)((proc->cur_frame->data + proc->cur_frame->size) - (uint8_t *)proc->cur_frame);
     } while (0);
     if (proc->cur_frame) {
@@ -368,6 +369,24 @@ esp_video_render_err_t esp_video_render_proc_release_out(esp_video_render_proc_h
     return ret;
 }
 
+esp_video_render_err_t esp_video_render_proc_acquire(esp_video_render_proc_handle_t proc_hd)
+{
+    if (proc_hd == NULL) {
+        return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
+    }
+    inc_refer_count((video_render_proc_t *)proc_hd);
+    return ESP_VIDEO_RENDER_ERR_OK;
+}
+
+esp_video_render_err_t esp_video_render_proc_release(esp_video_render_proc_handle_t proc_hd)
+{
+    if (proc_hd == NULL) {
+        return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
+    }
+    dec_refer_count((video_render_proc_t *)proc_hd);
+    return ESP_VIDEO_RENDER_ERR_OK;
+}
+
 esp_video_render_err_t esp_video_render_proc_close(esp_video_render_proc_handle_t proc_hd)
 {
     if (proc_hd == NULL) {
@@ -490,7 +509,7 @@ esp_video_render_err_t esp_video_render_proc_set_out_worker(esp_video_render_pro
     worker_t *worker = NULL;
     do {
         if (proc->out_cfg.fb_out) {
-            ESP_LOGE(TAG, "When fb output is set, no need to set output worker");
+            ESP_LOGW(TAG, "When fb output is set, no need to set output worker");
             ret = ESP_VIDEO_RENDER_ERR_INVALID_STATE;
             break;
         }
@@ -512,6 +531,7 @@ esp_video_render_err_t esp_video_render_proc_set_out_worker(esp_video_render_pro
         proc->out_worker = worker;
         worker->on_frame = proc->out_cfg.on_frame;
         worker->ctx = proc->out_cfg.out_ctx;
+
         ret = video_render_proc_set_out_port(proc->handle, sink_acquire, sink_release, proc);
         if (ret != ESP_VIDEO_RENDER_ERR_OK) {
             ESP_LOGE(TAG, "Failed to set output port");

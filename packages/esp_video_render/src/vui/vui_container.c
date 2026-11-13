@@ -36,6 +36,31 @@ typedef struct esp_vui_container {
 esp_video_render_err_t esp_vui_overlay_get_blender(esp_vui_overlay_handle_t overlay,
                                                    esp_video_render_blend_handle_t *blender);
 esp_video_render_err_t esp_vui_overlay_get_pool(esp_vui_overlay_handle_t overlay, void **pool);
+void *esp_vui_overlay_get_stream(esp_vui_overlay_handle_t overlay);
+
+static bool container_fits_stream(esp_vui_overlay_handle_t overlay,
+                                  const esp_video_render_frame_info_t *info,
+                                  const esp_video_render_pos_t *pos)
+{
+    esp_video_render_rect_t stream_rect = {0};
+    void *stream = esp_vui_overlay_get_stream(overlay);
+    if (stream == NULL ||
+        esp_video_render_stream_get_disp_rect(stream, &stream_rect) != ESP_VIDEO_RENDER_ERR_OK ||
+        stream_rect.width == 0 || stream_rect.height == 0) {
+        return false;
+    }
+    uint32_t right = (uint32_t)pos->x + info->width;
+    uint32_t bottom = (uint32_t)pos->y + info->height;
+    uint32_t stream_right = (uint32_t)stream_rect.x + stream_rect.width;
+    uint32_t stream_bottom = (uint32_t)stream_rect.y + stream_rect.height;
+    if (pos->x < stream_rect.x || pos->y < stream_rect.y || right > stream_right || bottom > stream_bottom) {
+        ESP_LOGE(TAG, "Container %u,%u %ux%u outside stream %u,%u %ux%u",
+                 pos->x, pos->y, info->width, info->height,
+                 stream_rect.x, stream_rect.y, stream_rect.width, stream_rect.height);
+        return false;
+    }
+    return true;
+}
 
 esp_video_render_err_t esp_vui_container_redraw(esp_vui_overlay_rgn_t *rgn,
                                                 const esp_video_render_dirty_rect_t *dirty_region,
@@ -48,7 +73,10 @@ esp_video_render_err_t esp_vui_container_create(esp_vui_overlay_handle_t overlay
                                                 bool with_cache,
                                                 esp_vui_container_handle_t *container)
 {
-    if (overlay == NULL || info == NULL || pos == NULL || container == NULL) {
+    if (overlay == NULL || info == NULL || pos == NULL || container == NULL || info->width == 0 || info->height == 0) {
+        return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
+    }
+    if (container_fits_stream(overlay, info, pos) == false) {
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
     esp_vui_container_t *ctr = (esp_vui_container_t *)video_render_calloc(1, sizeof(esp_vui_container_t));
@@ -232,7 +260,8 @@ esp_video_render_err_t esp_vui_container_add_widget(esp_vui_container_handle_t c
                                                     esp_vui_widget_t *widget)
 {
     if (container == NULL || widget == NULL || widget->ops == NULL) {
-        ESP_LOGE(TAG, "add_widget: Invalid argument container:%p widget:%p ops:%p", container, widget, widget->ops);
+        ESP_LOGE(TAG, "add_widget: Invalid argument container:%p widget:%p ops:%p", container, widget,
+                 widget ? (const void *)widget->ops : NULL);
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
     esp_vui_container_t *ctr = (esp_vui_container_t *)container;
@@ -329,6 +358,73 @@ esp_video_render_err_t esp_vui_container_set_visible(esp_vui_container_handle_t 
     return ESP_VIDEO_RENDER_ERR_OK;
 }
 
+static bool screen_dirty_to_local(const esp_vui_container_t *ctr, const esp_video_render_rect_t *screen,
+                                  esp_video_render_rect_t *local)
+{
+    int x = (int)screen->x - (int)ctr->region.compose.disp_rect.x;
+    int y = (int)screen->y - (int)ctr->region.compose.disp_rect.y;
+    int right = x + (int)screen->width;
+    int bottom = y + (int)screen->height;
+    if (x < 0) {
+        x = 0;
+    }
+    if (y < 0) {
+        y = 0;
+    }
+    if (right > (int)ctr->region.frame.width) {
+        right = (int)ctr->region.frame.width;
+    }
+    if (bottom > (int)ctr->region.frame.height) {
+        bottom = (int)ctr->region.frame.height;
+    }
+    if (right <= x || bottom <= y) {
+        return false;
+    }
+    local->x = (uint16_t)x;
+    local->y = (uint16_t)y;
+    local->width = (uint16_t)(right - x);
+    local->height = (uint16_t)(bottom - y);
+    return true;
+}
+
+static void repaint_non_opaque_cache(esp_vui_container_t *ctr, esp_video_render_fb_t *dst_fb,
+                                     esp_video_render_blend_handle_t blender)
+{
+    video_render_compose_t *compose = &ctr->region.compose;
+    for (int i = 0; i < compose->dirty_count; i++) {
+        if (compose->dirty_area[i].opaque) {
+            continue;
+        }
+        esp_video_render_rect_t local;
+        if (screen_dirty_to_local(ctr, &compose->dirty_area[i].rect, &local) == false) {
+            continue;
+        }
+        esp_video_render_clr_t clr = {0};
+        if (ctr->is_bg_set) {
+            clr = ctr->bg_color;
+        }
+        video_render_printf(ESP_VIDEO_RENDER_LOG_LEVEL_DEBUG, "non-opaque cache fill %d-%d %dx%d\n",
+                            local.x, local.y, local.width, local.height);
+        esp_video_render_blend_fill(blender, dst_fb, &local, &clr);
+        for (widget_node_t *node = ctr->widgets_head; node; node = node->next) {
+            if (node->widget->visible == false || node->widget->ops == NULL || node->widget->ops->redraw == NULL) {
+                continue;
+            }
+            esp_video_render_rect_t hit;
+            if (rect_intersect(&node->widget->rect, &local, &hit, NULL) == false) {
+                continue;
+            }
+            esp_video_render_rect_t src = {
+                .x = (uint16_t)(hit.x - node->widget->rect.x),
+                .y = (uint16_t)(hit.y - node->widget->rect.y),
+                .width = hit.width,
+                .height = hit.height,
+            };
+            node->widget->ops->redraw(node->widget, dst_fb, &hit, &src);
+        }
+    }
+}
+
 esp_video_render_err_t redraw_to_cache(esp_vui_container_t *ctr)
 {
     if (ctr->region.frame.data == NULL) {
@@ -352,6 +448,7 @@ esp_video_render_err_t redraw_to_cache(esp_vui_container_t *ctr)
     // First loop try to fill background
     esp_video_render_blend_handle_t blender = NULL;
     esp_vui_container_get_blender(ctr, &blender);
+    repaint_non_opaque_cache(ctr, &dst_fb, blender);
     for (widget_node_t *node = ctr->widgets_head; node; node = node->next) {
         if (node->widget->visible) {
             continue;
@@ -505,15 +602,13 @@ esp_video_render_err_t esp_vui_container_notify_compose_changed(esp_vui_containe
         rect.height = dirty_region->height;
     }
 
-    bool parent_opaque = (ctr->region.frame.data != NULL) && ctr->region.compose.alpha == 255 && ctr->region.compose.is_trans_color == false;
-    bool opaque = is_opaque || parent_opaque;  // When container has buffer always opaque
     for (int i = 0; i < compose->dirty_count; i++) {
         esp_video_render_rect_t *prev_rect = &compose->dirty_area[i].rect;
         video_render_printf(ESP_VIDEO_RENDER_LOG_LEVEL_DEBUG, "  %d:%p Before %d-%d %dx%d opaque=%d\n",
                             i, compose, prev_rect->x, prev_rect->y, prev_rect->width, prev_rect->height,
                             compose->dirty_area[i].opaque);
     }
-    compose->dirty_count = merge_compose_dirty_rect(compose, &rect, opaque);
+    compose->dirty_count = merge_compose_dirty_rect(compose, &rect, is_opaque);
     // Ask widgets to redraw just the dirty region on next refresh callback
     ctr->has_dirty_from_widgets = true;
     for (int i = 0; i < compose->dirty_count; i++) {

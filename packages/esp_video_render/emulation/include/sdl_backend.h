@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
 #include "esp_video_render_backend.h"
 #include "esp_video_render_types.h"
 
@@ -46,6 +48,20 @@ const esp_video_render_backend_ops_t *esp_video_render_get_sdl_backend(void);
  *       - Others  On failure
  */
 int sdl_backend_dump_jpg(const char *jpg_path);
+
+/**
+ * @brief  Copy the current SDL shadow framebuffer (RGB565).
+ *
+ * @param[out]  dst       Destination buffer
+ * @param[in]   dst_size  Size of `dst` in bytes
+ * @param[out]  width     Frame width, optional
+ * @param[out]  height    Frame height, optional
+ *
+ * @return
+ *       - 0       On success
+ *       - Others  On failure
+ */
+int sdl_backend_copy_fb(uint8_t *dst, size_t dst_size, uint16_t *width, uint16_t *height);
 
 #ifdef __cplusplus
 }

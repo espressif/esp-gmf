@@ -1897,13 +1897,13 @@ int dual_container_no_overlap(bool with_cache, int frame_count)
             .height = 100,
         };
         esp_video_render_pos_t pos = {
-            .x = 100,
-            .y = 100,
+            .x = 10,
+            .y = 10,
         };
         ret = esp_vui_container_create(overlay, &container_info, &pos, with_cache, &container[0]);
         BREAK_ON_FAIL(ret);
-        pos.x = 200;
-        pos.y = 200;
+        pos.x = 120;
+        pos.y = 120;
         ret = esp_vui_container_create(overlay, &container_info, &pos, with_cache, &container[1]);
         BREAK_ON_FAIL(ret);
 

@@ -57,6 +57,8 @@ typedef struct {
 /**
  * @brief  Initialize the dual LCD display driver
  *
+ * @note  Calling it again while already initialized returns the existing handles
+ *
  * @param[out]  disp  Display and IO handle to store
  *
  * @return

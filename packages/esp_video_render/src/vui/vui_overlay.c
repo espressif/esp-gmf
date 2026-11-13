@@ -41,6 +41,14 @@ esp_video_render_err_t esp_vui_overlay_create(esp_vui_overlay_cfg_t *cfg, esp_vu
     return ESP_VIDEO_RENDER_ERR_OK;
 }
 
+void *esp_vui_overlay_get_stream(esp_vui_overlay_handle_t overlay)
+{
+    if (overlay == NULL) {
+        return NULL;
+    }
+    return ((esp_vui_overlay_t *)overlay)->stream;
+}
+
 esp_video_render_err_t esp_vui_overlay_compose_lock(esp_vui_overlay_handle_t overlay)
 {
     if (overlay == NULL) {
@@ -96,6 +104,13 @@ esp_video_render_err_t esp_vui_overlay_add_region(esp_vui_overlay_handle_t overl
     }
     esp_vui_overlay_compose_lock(overlay);
     esp_vui_overlay_t *ov = (esp_vui_overlay_t *)overlay;
+    for (esp_vui_overlay_rgn_t *cur = ov->head; cur; cur = cur->next) {
+        if (cur == region) {
+            ESP_LOGW(TAG, "add_region: rgn=%p already added to overlay=%p", (void *)region, (void *)ov);
+            esp_vui_overlay_compose_unlock(overlay);
+            return ESP_VIDEO_RENDER_ERR_OK;
+        }
+    }
     if (region->compose.disp_rect.width == 0) {
         region->compose.disp_rect.width = region->frame.width;
     }

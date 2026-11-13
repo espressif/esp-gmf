@@ -22,6 +22,8 @@
 #define PATH_MAX  4096
 #endif  /* PATH_MAX */
 
+#define TEST_SKIP_RETURN_CODE  77
+
 typedef struct {
     FILE    *fp;
     bool     eos;
@@ -170,7 +172,7 @@ int main(void)
             fclose(eye_info[1].fp);
         }
         esp_video_render_destroy(render);
-        return 0;  // Skip test if files not available
+        return TEST_SKIP_RETURN_CODE;  // Skip test if files not available
     }
     printf("[test] MJPEG files opened successfully\n");
 
@@ -227,6 +229,7 @@ int main(void)
     const int max_frames = 300;  // Limit to 300 frames for testing
     int frame_count = 0;
     int success_frames = 0;
+    int test_ret = 0;
 
     printf("[test] Starting to play frames (max %d frames)...\n", max_frames);
 
@@ -253,6 +256,7 @@ int main(void)
                     i = -1;
                 } else {
                     printf("[test] Error reading frame for eye %d: %d\n", i, ret);
+                    test_ret = 1;
                     goto done;
                 }
             }
@@ -264,6 +268,7 @@ int main(void)
             success_frames++;
         } else {
             printf("[test] Failed to send buffer at frame %d: %d\n", frame_count, ret);
+            test_ret = 1;
             break;
         }
         frame_count++;
@@ -272,6 +277,9 @@ int main(void)
     }
 
 done:
+    if (success_frames == 0) {
+        test_ret = 1;
+    }
     printf("[test] Playback complete: %d frames sent, %d successful\n", frame_count, success_frames);
     printf("[test] Cleaning up...\n");
     esp_video_render_dual_stream_close(eyes);
@@ -281,6 +289,10 @@ done:
         }
     }
     esp_video_render_destroy(render);
+    if (test_ret != 0) {
+        printf("[test] Test FAILED\n");
+        return test_ret;
+    }
     printf("[test] Test completed successfully!\n");
     return 0;
 }

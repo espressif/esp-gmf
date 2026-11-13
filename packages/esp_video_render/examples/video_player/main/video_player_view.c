@@ -373,33 +373,121 @@ static void video_player_view_calc_layout(video_player_view_t *pv)
     l->fps_h = clamp_i(ui_scale(pv, 26), 18, 36);
 
     int right = pv->screen_w - l->pad;
+    int min_volume = clamp_i(ui_scale(pv, 48), 36, l->volume_w);
+    int min_time = clamp_i(ui_scale(pv, 72), 56, l->time_w);
+    int min_file = clamp_i(ui_scale(pv, 48), 32, l->file_w);
+    int min_progress = clamp_i(ui_scale(pv, 48), 24, ui_scale(pv, 120));
+    int volume_w = l->volume_w;
+    int time_w = l->time_w;
+    int file_w = l->file_w;
+    int x_play = l->pad;
+    int x_progress = x_play + l->icon_btn + l->gap;
+    int x_volume = right - volume_w;
+    int x_mute = x_volume - l->gap - l->icon_btn;
+    int x_time = 0;
+    int x_file = 0;
+    int progress_w = 0;
 
-    l->x_play = l->pad;
-    l->x_volume = right - l->volume_w;
-    l->x_mute = l->x_volume - l->gap - l->icon_btn;
+    /* Shrink filename, time, then volume until the progress bar fits between the play button and the filename. */
+    for (int pass = 0; pass < 4; pass++) {
+        x_volume = right - volume_w;
+        x_mute = x_volume - l->gap - l->icon_btn;
+        int time_right = x_mute - l->gap;
+        x_time = time_right - time_w;
+        x_file = x_time - l->gap - file_w;
+        progress_w = (x_file - l->gap) - x_progress;
+        if (progress_w >= min_progress && x_file >= x_progress) {
+            break;
+        }
+        int deficit = min_progress - progress_w;
+        if (deficit < 0) {
+            deficit = 0;
+        }
+        int file_cut = file_w - min_file;
+        if (file_cut > deficit) {
+            file_cut = deficit;
+        }
+        if (file_cut < 0) {
+            file_cut = 0;
+        }
+        file_w -= file_cut;
+        deficit -= file_cut;
 
-    l->y_row = (l->status_h - l->icon_btn) / 2;
-    l->y_text = (l->status_h - l->text_h) / 2;
-    l->y_volume = (l->status_h - l->volume_h) / 2;
-    l->y_progress = (l->status_h - l->progress_h) / 2;
+        int time_cut = time_w - min_time;
+        if (time_cut > deficit) {
+            time_cut = deficit;
+        }
+        if (time_cut < 0) {
+            time_cut = 0;
+        }
+        time_w -= time_cut;
+        deficit -= time_cut;
 
-    l->x_time = l->x_mute - l->gap - l->time_w;
-    l->x_file = l->x_time - l->gap - l->file_w;
-
-    l->x_progress = l->x_play + l->icon_btn + l->gap;
-    int progress_right = l->x_file - l->gap;
-
-    l->progress_w = progress_right - l->x_progress;
-    l->progress_w = clamp_i(l->progress_w, ui_scale(pv, 90), pv->screen_w - l->pad * 2);
-
-    if (l->progress_w < ui_scale(pv, 120)) {
-        int shrink = ui_scale(pv, 120) - l->progress_w;
-        l->file_w = clamp_i(l->file_w - shrink, ui_scale(pv, 60), l->file_w);
-        l->x_file = l->x_time - l->gap - l->file_w;
-
-        progress_right = l->x_file - l->gap;
-        l->progress_w = clamp_i(progress_right - l->x_progress, ui_scale(pv, 90), pv->screen_w);
+        int vol_cut = volume_w - min_volume;
+        if (vol_cut > deficit) {
+            vol_cut = deficit;
+        }
+        if (vol_cut < 0) {
+            vol_cut = 0;
+        }
+        volume_w -= vol_cut;
+        if (file_cut + time_cut + vol_cut == 0) {
+            break;
+        }
     }
+
+    x_volume = right - volume_w;
+    x_mute = x_volume - l->gap - l->icon_btn;
+    x_time = (x_mute - l->gap) - time_w;
+    x_file = x_time - l->gap - file_w;
+    progress_w = (x_file - l->gap) - x_progress;
+    if (x_file < x_progress) {
+        x_file = x_progress;
+    }
+    if (x_time < x_file + file_w) {
+        x_time = x_file + file_w + l->gap;
+    }
+    if (progress_w < 1) {
+        progress_w = 1;
+    }
+    if (x_progress + progress_w > x_file - l->gap) {
+        progress_w = x_file - l->gap - x_progress;
+    }
+    if (progress_w < 1) {
+        progress_w = 1;
+    }
+    if (x_file + file_w > pv->screen_w) {
+        file_w = pv->screen_w - x_file;
+    }
+    if (file_w < 1) {
+        file_w = 1;
+    }
+    if (x_time + time_w > x_mute) {
+        time_w = x_mute - x_time;
+    }
+    if (time_w < 1) {
+        time_w = 1;
+    }
+
+    l->volume_w = (uint16_t)volume_w;
+    l->time_w = (uint16_t)time_w;
+    l->file_w = (uint16_t)file_w;
+    l->progress_w = progress_w;
+    l->x_play = (uint16_t)x_play;
+    l->x_progress = x_progress;
+    l->x_time = (uint16_t)x_time;
+    l->x_file = (uint16_t)x_file;
+    l->x_mute = (uint16_t)x_mute;
+    l->x_volume = (uint16_t)x_volume;
+
+    int y_row = ((int)l->status_h - (int)l->icon_btn) / 2;
+    int y_text = ((int)l->status_h - (int)l->text_h) / 2;
+    int y_volume = ((int)l->status_h - (int)l->volume_h) / 2;
+    int y_progress = ((int)l->status_h - (int)l->progress_h) / 2;
+    l->y_row = (uint16_t)(y_row > 0 ? y_row : 0);
+    l->y_text = (uint16_t)(y_text > 0 ? y_text : 0);
+    l->y_volume = (uint16_t)(y_volume > 0 ? y_volume : 0);
+    l->y_progress = y_progress > 0 ? y_progress : 0;
 }
 
 /* -------------------------------------------------------------------------- */

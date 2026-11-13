@@ -27,7 +27,8 @@ extern "C" {
  *
  * @param[in]   overlay     Overlay handle
  * @param[in]   info        Frame information
- * @param[in]   pos         Container position (absolute coords to screen)
+ * @param[in]   pos         Container position (absolute coords to screen).
+ *                          `pos` plus `info` width and height must lie inside the stream display rectangle
  * @param[in]   with_cache  Whether to use cache for rendering
  * @param[out]  container   Container handle to store
  *

@@ -90,7 +90,7 @@ static esp_video_render_err_t init_shared_freetype(void)
 }
 
 // Generate cache key from font name and size
-static void generate_cache_key(char *key, size_t key_size, const char *font_name, uint8_t font_size)
+static void generate_cache_key(char *key, size_t key_size, const char *font_name, int font_size)
 {
     if (font_name) {
         size_t max_name_len = key_size > 20 ? key_size - 20 : 0;
@@ -105,7 +105,7 @@ static void generate_cache_key(char *key, size_t key_size, const char *font_name
 }
 
 // Find font resource in cache
-static font_resource_entry_t *find_font_resource(const char *font_name, uint8_t font_size)
+static font_resource_entry_t *find_font_resource(const char *font_name, int font_size)
 {
     char cache_key[64];
     generate_cache_key(cache_key, sizeof(cache_key), font_name, font_size);

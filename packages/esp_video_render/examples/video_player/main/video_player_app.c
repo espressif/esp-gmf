@@ -277,8 +277,11 @@ static esp_video_render_format_t map_format(esp_extractor_format_t f)
 static void close_media(player_ctx_t *ctx)
 {
     uint8_t wait_bits = 0;
+    esp_video_render_proc_handle_t dec_proc = ctx->dec_proc;
     if (xSemaphoreTake(ctx->media_lock, pdMS_TO_TICKS(500)) == pdTRUE) {
         ctx->worker_should_exit = true;
+        dec_proc = ctx->dec_proc;
+        ctx->dec_proc = NULL;
         if (ctx->extract_task) {
             wait_bits |= PLAYER_EVT_EXTRACT_EXITED;
         }
@@ -287,10 +290,9 @@ static void close_media(player_ctx_t *ctx)
         }
         xSemaphoreGive(ctx->media_lock);
     }
-    if (ctx->dec_proc) {
+    if (dec_proc) {
         // Close proc so that can let reader and writer quit
-        esp_video_render_proc_close(ctx->dec_proc);
-        ctx->dec_proc = NULL;
+        esp_video_render_proc_close(dec_proc);
     }
     if (ctx->worker_events && wait_bits) {
         (void)xEventGroupWaitBits(ctx->worker_events, wait_bits, pdFALSE, pdTRUE, pdMS_TO_TICKS(1500));
@@ -730,7 +732,11 @@ static void video_extract_task(void *arg)
         if (ret == ESP_EXTRACTOR_ERR_EOS) {
             player_cmd_t cmd = {.id = PLAYER_CMD_NEXT};
             xSemaphoreGive(ctx->media_lock);
-            xQueueSend(ctx->cmd_q, &cmd, 0);
+            // Request next file only once per EOS, retry only when command queue is full
+            if (xQueueSend(ctx->cmd_q, &cmd, 0) == pdTRUE) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
         if (ret == ESP_EXTRACTOR_ERR_WAITING_OUTPUT || ret == ESP_EXTRACTOR_ERR_SKIPPED) {
@@ -779,30 +785,54 @@ static void video_decode_task(void *arg)
         if (ctx->worker_should_exit) {
             break;
         }
-        if (!ctx->running || (ctx->stream == NULL && ctx->dec_proc == NULL)) {
+        if (xSemaphoreTake(ctx->media_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        if (ctx->worker_should_exit || !ctx->running) {
+            xSemaphoreGive(ctx->media_lock);
+            break;
+        }
+        esp_video_render_proc_handle_t dec_proc = ctx->dec_proc;
+        esp_video_render_stream_handle_t stream = ctx->stream;
+        uint8_t full_speed = ctx->full_speed_decode;
+        esp_video_render_format_t format = ctx->stream_info.info.format;
+        uint16_t width = ctx->stream_info.info.width;
+        uint16_t height = ctx->stream_info.info.height;
+        bool async_ref = full_speed && dec_proc;
+        if (async_ref) {
+            esp_video_render_proc_acquire(dec_proc);
+        }
+        xSemaphoreGive(ctx->media_lock);
+        if (stream == NULL && dec_proc == NULL) {
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
         frame_msg_t msg = {};
         if (xQueueReceive(ctx->frame_q, &msg, pdMS_TO_TICKS(20)) != pdTRUE) {
+            if (async_ref) {
+                esp_video_render_proc_release(dec_proc);
+            }
             continue;
         }
         if (msg.extractor == ctx->extractor) {
             esp_video_render_frame_t vr_frame = {
-                .format = ctx->stream_info.info.format,
-                .width = ctx->stream_info.info.width,
-                .height = ctx->stream_info.info.height,
+                .format = format,
+                .width = width,
+                .height = height,
                 .data = msg.frame.frame_buffer,
                 .size = msg.frame.frame_size,
             };
-            if (ctx->full_speed_decode) {
-                if (esp_video_render_proc_write(ctx->dec_proc, &vr_frame) != ESP_VIDEO_RENDER_ERR_OK) {
+            if (async_ref) {
+                if (esp_video_render_proc_write(dec_proc, &vr_frame) != ESP_VIDEO_RENDER_ERR_OK) {
                     ESP_LOGE(TAG, "Failed to write frame to decoder proc");
                     (void)esp_extractor_release_frame(msg.extractor, &msg.frame);
+                    esp_video_render_proc_release(dec_proc);
+                    async_ref = false;
                     break;
                 }
-            } else {
-                (void)esp_video_render_stream_write(ctx->stream, &vr_frame);
+            } else if (stream) {
+                (void)esp_video_render_stream_write(stream, &vr_frame);
             }
             decode_frames++;
             uint32_t current_time = esp_timer_get_time() / 1000;
@@ -815,6 +845,9 @@ static void video_decode_task(void *arg)
             ctx->pos_ms = (int)msg.frame.pts;
         }
         (void)esp_extractor_release_frame(msg.extractor, &msg.frame);
+        if (async_ref) {
+            esp_video_render_proc_release(dec_proc);
+        }
     }
     if (ctx->worker_events) {
         xEventGroupSetBits(ctx->worker_events, PLAYER_EVT_DECODE_EXITED);
@@ -920,7 +953,11 @@ static void destroy_player_ctx(player_ctx_t *ctx)
         vQueueDelete(ctx->frame_q);
     }
     if (ctx->cmd_q) {
+        if (s_console_cmd_q == ctx->cmd_q) {
+            s_console_cmd_q = NULL;
+        }
         vQueueDelete(ctx->cmd_q);
+        ctx->cmd_q = NULL;
     }
     esp_extractor_unregister_default();
     video_render_sys_destroy();

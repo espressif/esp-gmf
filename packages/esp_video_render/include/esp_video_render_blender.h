@@ -41,6 +41,8 @@ esp_video_render_err_t esp_video_render_blend_open(esp_video_render_blend_cfg_t 
  * @param[in]  blender       Blender handle
  * @param[in]  dst           Destination framebuffer
  * @param[in]  src           Source framebuffer
+ * @param[in]  dst_rect      Destination rectangle (must not be NULL and must be inside `dst`)
+ * @param[in]  src_rect      Source rectangle (must not be NULL and must be inside `src`)
  * @param[in]  global_alpha  Global alpha value (0-255)
  *
  * @return
@@ -126,6 +128,8 @@ esp_video_render_err_t esp_video_render_blend_close(esp_video_render_blend_handl
  *
  * @param[in]  dst           Destination framebuffer
  * @param[in]  src           Source framebuffer
+ * @param[in]  dst_rect      Destination rectangle (required, non-empty and inside `dst`)
+ * @param[in]  src_rect      Source rectangle (required, non-empty and inside `src`, same size as `dst_rect`)
  * @param[in]  global_alpha  Global alpha value (0-255)
  *
  * @return
@@ -144,6 +148,8 @@ esp_video_render_err_t esp_video_render_blend_sw(esp_video_render_fb_t *dst, esp
  *
  * @param[in]  dst          Destination framebuffer
  * @param[in]  src          Source framebuffer
+ * @param[in]  dst_rect     Destination rectangle (required, non-empty and inside `dst`)
+ * @param[in]  src_rect     Source rectangle (required, non-empty and inside `src`, same size as `dst_rect`)
  * @param[in]  trans_color  When source pixel color equals to trans_color, the pixel will be transparent
  *
  * @return
@@ -159,8 +165,9 @@ esp_video_render_err_t esp_video_render_blend_transparent_color_sw(esp_video_ren
 /**
  * @brief  Software fill framebuffer with color
  *
- * @param[in]  dst    Destination framebuffer
- * @param[in]  color  Fill color
+ * @param[in]  dst       Destination framebuffer
+ * @param[in]  dst_rect  Rectangle to fill (required, non-empty and inside `dst`)
+ * @param[in]  color     Fill color
  *
  * @return
  *       - ESP_VIDEO_RENDER_ERR_OK           On success

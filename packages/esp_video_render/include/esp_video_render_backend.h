@@ -34,7 +34,8 @@ typedef enum {
  */
 typedef struct {
     esp_video_render_lcd_type_t  lcd_type;    /*!< LCD type */
-    uint8_t                      fb_num;      /*!< Number of framebuffers */
+    uint8_t                      fb_num;      /*!< Number of framebuffers (0 for default, maximum 2, larger value
+                                                   is rejected by backend init with `ESP_VIDEO_RENDER_ERR_INVALID_ARG`) */
     esp_video_render_format_t    out_format;  /*!< Output pixel format */
     uint16_t                     width;       /*!< Display width */
     uint16_t                     height;      /*!< Display height */

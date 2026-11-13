@@ -568,7 +568,8 @@ static int run_case_h264_decode_generated(out_ctx_t *out)
     uint8_t *data = NULL;
     size_t sz = 0;
     if (generate_h264_annexb_one_frame(&data, &sz) != 0) {
-        return -1;
+        // No H264 input could be generated (no usable encoder), let caller skip
+        return 1;
     }
 
     video_render_proc_handle_t proc = NULL;
@@ -631,11 +632,15 @@ int main(void)
         h264_ok = run_case_h264_decode_generated(&out);
     }
     if (h264_ok != 0) {
-        fprintf(stderr, "[proc] H264 case skipped/failed (set EMU_TEST_H264_PATH or install an H264 encoder plugin; set EMU_TEST_REQUIRE_H264=1 to fail)\n");
-        if (require_h264 && strcmp(require_h264, "1") == 0) {
-            free(out.buf);
-            return 1;
+        bool required = require_h264 && strcmp(require_h264, "1") == 0;
+        free(out.buf);
+        if (h264_ok > 0 && !required) {
+            // Exit code 77 is registered as SKIP_RETURN_CODE in CMake
+            fprintf(stderr, "[proc] H264 case skipped: no H264 input (set EMU_TEST_H264_PATH or install an H264 encoder plugin; set EMU_TEST_REQUIRE_H264=1 to fail)\n");
+            return 77;
         }
+        fprintf(stderr, "[proc] H264 case failed\n");
+        return 1;
     }
 
     free(out.buf);
