@@ -38,7 +38,7 @@ static esp_gmf_job_err_t gmf_vid_rate_cvt_open(esp_gmf_element_handle_t self, vo
     esp_gmf_oal_mutex_lock(((esp_gmf_video_element_t *)self)->lock);
     esp_gmf_info_video_t *src_info = &rate_cvt->parent.src_info;
     if (rate_cvt->dst_fps == 0 || rate_cvt->dst_fps > src_info->fps) {
-        ESP_LOGE(TAG, "dst fps %d > src fps %d", rate_cvt->dst_fps, src_info->fps);
+        ESP_LOGE(TAG, "Dst fps invalid %d src fps %d", rate_cvt->dst_fps, src_info->fps);
         ret = ESP_GMF_JOB_ERR_FAIL;
         goto __fps_cvt_open_exit;
     }
@@ -65,7 +65,7 @@ static bool rate_control_need_drop(gmf_vid_rate_cvt_t *rate_cvt, esp_gmf_payload
         rate_cvt->frame_num++;
         return false;
     }
-    uint64_t expected_pts = rate_cvt->start_pts + (rate_cvt->frame_num) * 1000 / rate_cvt->dst_fps;
+    uint64_t expected_pts = rate_cvt->start_pts + (uint64_t)rate_cvt->frame_num * 1000 / rate_cvt->dst_fps;
     if (in_load->pts >= expected_pts) {
         rate_cvt->frame_num++;
         return false;
@@ -110,7 +110,12 @@ static esp_gmf_job_err_t gmf_vid_rate_cvt_close(esp_gmf_element_handle_t self, v
 static esp_gmf_err_t set_dst_fps(esp_gmf_element_handle_t self, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
     gmf_vid_rate_cvt_t *rate_cvt = (gmf_vid_rate_cvt_t *)self;
-    rate_cvt->dst_fps = *(uint16_t *)buf;
+    uint16_t fps = *(uint16_t *)buf;
+    if (fps == 0) {
+        ESP_LOGE(TAG, "Invalid dst fps 0");
+        return ESP_GMF_ERR_INVALID_ARG;
+    }
+    rate_cvt->dst_fps = fps;
     // After change fps reset frame number
     rate_cvt->frame_num = 0;
     return ESP_OK;
@@ -175,7 +180,7 @@ esp_gmf_err_t esp_gmf_video_fps_cvt_init(void *config, esp_gmf_element_handle_t 
     obj->del_obj = gmf_vid_rate_cvt_destroy;
 
     esp_gmf_err_t ret = esp_gmf_obj_set_tag(obj, "vid_fps_cvt");
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto _cvt_init_fail, "Failed set OBJ tag");
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto _cvt_init_fail_early, "Failed set OBJ tag");
 
     uint8_t align = esp_gmf_oal_get_spiram_cache_align();
     esp_gmf_element_cfg_t el_cfg = {
@@ -197,6 +202,14 @@ esp_gmf_err_t esp_gmf_video_fps_cvt_init(void *config, esp_gmf_element_handle_t 
 
     *handle = obj;
     return ESP_GMF_ERR_OK;
+
+_cvt_init_fail_early:
+    if (obj->tag) {
+        esp_gmf_oal_free((void *)obj->tag);
+        obj->tag = NULL;
+    }
+    esp_gmf_oal_free(vid_rate_cvt);
+    return ret;
 
 _cvt_init_fail:
     esp_gmf_obj_delete(obj);

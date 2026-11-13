@@ -60,6 +60,7 @@ typedef struct {
     esp_gmf_overlay_rgn_info_t *overlay_rgn;
     uint8_t                     rgn_count;
     uint8_t                     window_alpha;
+    bool                        has_window_alpha;
     bool                        is_open;
 #if CONFIG_SOC_PPA_SUPPORTED
     ppa_client_handle_t         ppa_blend;
@@ -192,6 +193,12 @@ static inline uint32_t overlay_dst_frame_size(const esp_gmf_info_video_t *info, 
         return info->width * info->height * desc->pixel_bytes;
     }
     return 0;
+}
+
+static inline bool overlay_window_in_frame(const esp_gmf_info_video_t *info, const esp_gmf_video_rgn_t *window)
+{
+    return ((uint32_t)window->x + window->width <= info->width)
+           && ((uint32_t)window->y + window->height <= info->height);
 }
 
 static inline uint16_t overlay_read_dst_rgb565(uint16_t raw, bool dst_byte_swap)
@@ -357,7 +364,8 @@ static esp_gmf_err_t sw_mixer_rgb565(gmf_vid_overlay_t *mixer, uint8_t alpha, es
     esp_gmf_info_video_t *src_info = &mixer->parent.src_info;
     uint32_t dst_size = overlay_dst_frame_size(src_info, desc);
     int window_size = window->width * window->height * 2;
-    if (dst->size < dst_size || window_data->size < window_size) {
+    if (dst->size < dst_size || window_data->size < window_size
+        || !overlay_window_in_frame(src_info, window)) {
         return ESP_GMF_ERR_INVALID_ARG;
     }
     uint16_t *dst_pixel = ((uint16_t *)dst->data) + window->y * src_info->width + window->x;
@@ -391,7 +399,8 @@ static esp_gmf_err_t sw_mixer_rgb565_trans(gmf_vid_overlay_t *mixer, const uint8
     esp_gmf_info_video_t *src_info = &mixer->parent.src_info;
     uint32_t dst_size = overlay_dst_frame_size(src_info, desc);
     int window_size = window->width * window->height * 2;
-    if (dst->size < dst_size || window_data->size < window_size) {
+    if (dst->size < dst_size || window_data->size < window_size
+        || !overlay_window_in_frame(src_info, window)) {
         return ESP_GMF_ERR_INVALID_ARG;
     }
     uint16_t *dst_pixel = ((uint16_t *)dst->data) + window->y * src_info->width + window->x;
@@ -428,7 +437,8 @@ static esp_gmf_err_t sw_mixer_ouyy_evyy(gmf_vid_overlay_t *mixer, uint8_t alpha,
     overlay_dst_desc_t desc = overlay_get_dst_desc(ESP_FOURCC_OUYY_EVYY);
     uint32_t dst_size = overlay_dst_frame_size(src_info, &desc);
     int window_size = window->width * window->height * 2;
-    if (dst->size < dst_size || window_data->size < window_size) {
+    if (dst->size < dst_size || window_data->size < window_size
+        || !overlay_window_in_frame(src_info, window)) {
         return ESP_GMF_ERR_INVALID_ARG;
     }
     ouyy_blend_rgb565_window(dst->data, src_info->width, window, (uint16_t *)window_data->data, alpha, NULL);
@@ -444,7 +454,8 @@ static esp_gmf_err_t sw_mixer_ouyy_evyy_trans(gmf_vid_overlay_t *mixer, const ui
     overlay_dst_desc_t desc = overlay_get_dst_desc(ESP_FOURCC_OUYY_EVYY);
     uint32_t dst_size = overlay_dst_frame_size(src_info, &desc);
     int window_size = window->width * window->height * 2;
-    if (dst->size < dst_size || window_data->size < window_size) {
+    if (dst->size < dst_size || window_data->size < window_size
+        || !overlay_window_in_frame(src_info, window)) {
         return ESP_GMF_ERR_INVALID_ARG;
     }
     ouyy_blend_rgb565_window(dst->data, src_info->width, window, (uint16_t *)window_data->data, 255, trans_color);
@@ -661,7 +672,7 @@ static bool overlay_hw_path_usable(overlay_dst_desc_t *desc, esp_gmf_video_rgn_t
     ppa_blend_fmt_cfg_t fg_cfg = {0};
     ppa_blend_fmt_cfg_t bg_cfg = {0};
 
-    if (!desc->hw_blend || !hw_mixer_can_use(window)) {
+    if (!desc->hw_blend || !hw_mixer_can_use(window) || !overlay_window_in_frame(src_info, window)) {
         return false;
     }
     if (!get_ppa_blend_clr_mode(OVERLAY_WINDOW_FMT, true, &fg_cfg) ||
@@ -855,11 +866,32 @@ bool esp_gmf_video_overlay_hw_blend_supported(uint32_t dst_fmt)
            get_ppa_blend_clr_mode(dst_fmt, false, &bg_cfg);
 }
 
+static bool ppa_blend_tx_mode_ok(ppa_blend_color_mode_t cm)
+{
+    /* YVYU/YUYV/VYUY are background inputs only. ppa_ll_blend_set_tx_color_mode aborts on them. */
+    switch (cm) {
+        case PPA_BLEND_COLOR_MODE_ARGB8888:
+        case PPA_BLEND_COLOR_MODE_RGB888:
+        case PPA_BLEND_COLOR_MODE_RGB565:
+        case PPA_BLEND_COLOR_MODE_YUV420:
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3)
+        case PPA_BLEND_COLOR_MODE_YUV422_UYVY:
+        case PPA_BLEND_COLOR_MODE_GRAY8:
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3) */
+            return true;
+        default:
+            return false;
+    }
+}
+
 esp_gmf_err_t gmf_video_ppa_blend_probe(uint32_t src_fmt, uint32_t dst_fmt, uint32_t width, uint32_t height)
 {
     ppa_blend_fmt_cfg_t fg_cfg = {0};
     ppa_blend_fmt_cfg_t bg_cfg = {0};
     if (!get_ppa_blend_clr_mode(src_fmt, true, &fg_cfg) || !get_ppa_blend_clr_mode(dst_fmt, false, &bg_cfg)) {
+        return ESP_GMF_ERR_NOT_SUPPORT;
+    }
+    if (!ppa_blend_tx_mode_ok(bg_cfg.blend_cm)) {
         return ESP_GMF_ERR_NOT_SUPPORT;
     }
     if (width < 100 || height < 100) {
@@ -1019,7 +1051,9 @@ static esp_gmf_job_err_t gmf_vid_overlay_open(esp_gmf_element_handle_t self, voi
 {
     gmf_vid_overlay_t *overlay_mixer = (gmf_vid_overlay_t *)self;
     overlay_mixer->is_open = true;
+    esp_gmf_oal_mutex_lock(overlay_mixer->parent.lock);
     esp_gmf_err_t ret = overlay_enable(overlay_mixer);
+    esp_gmf_oal_mutex_unlock(overlay_mixer->parent.lock);
     if (ret != ESP_GMF_ERR_OK) {
         return ESP_GMF_JOB_ERR_FAIL;
     }
@@ -1038,27 +1072,48 @@ static esp_gmf_job_err_t gmf_vid_overlay_process(esp_gmf_element_handle_t self, 
     ret = esp_gmf_port_acquire_in(in_port, &in_load, ESP_GMF_ELEMENT_GET(self)->in_attr.data_size, ESP_GMF_MAX_DELAY);
     ESP_GMF_PORT_ACQUIRE_IN_CHECK(TAG, ret, ret, return ret);
     out_load = in_load;
-    if (in_load->valid_size > 0 && overlay_mixer->overlay_enabled && overlay_mixer->overlay_port) {
-        for (int i = 0; i < overlay_mixer->rgn_count; i++) {
-            esp_gmf_overlay_rgn_info_t *overlay_rgn = &overlay_mixer->overlay_rgn[i];
+    /* Snapshot region count under the lock, then drop it across overlay acquire/release.
+     * set/enable may run there: region count only grows, or enable is cleared before the list is freed. */
+    esp_gmf_oal_mutex_lock(overlay_mixer->parent.lock);
+    int rgn_count = overlay_mixer->rgn_count;
+    esp_gmf_port_handle_t overlay_port = overlay_mixer->overlay_port;
+    bool mix_frame = in_load->valid_size > 0 && overlay_mixer->overlay_enabled && overlay_port && rgn_count > 0;
+    esp_gmf_oal_mutex_unlock(overlay_mixer->parent.lock);
+    if (mix_frame) {
+        for (int i = 0; i < rgn_count; i++) {
             esp_gmf_payload_t *overlay_load = NULL;
-            ret = esp_gmf_port_acquire_in(overlay_mixer->overlay_port, &overlay_load,
+            ret = esp_gmf_port_acquire_in(overlay_port, &overlay_load,
                                           ESP_GMF_ELEMENT_GET(self)->in_attr.data_size, ESP_GMF_MAX_DELAY);
             if (ret < 0) {
-                ESP_LOGE(TAG, "Fail to fetch overlay data ret %d", ret);
-                break;
+                if (ret == ESP_GMF_IO_ABORT) {
+                    ret = ESP_GMF_JOB_ERR_ABORT;
+                } else {
+                    ESP_LOGE(TAG, "Fail to fetch overlay data ret %d", ret);
+                    ret = ESP_GMF_JOB_ERR_FAIL;
+                }
+                esp_gmf_port_release_in(in_port, in_load, ESP_GMF_MAX_DELAY);
+                return ret;
             }
-            uint8_t alpha = (uint8_t)overlay_load->pts;
-            esp_gmf_video_pixel_data_t dst_frame = {
-                .data = in_load->buf,
-                .size = in_load->valid_size,
-            };
-            esp_gmf_video_pixel_data_t overlay_frame = {
-                .data = overlay_load->buf,
-                .size = overlay_load->valid_size,
-            };
-            esp_gmf_err_t mix_ret = mixer_process(overlay_mixer, alpha, overlay_rgn, &dst_frame, &overlay_frame);
-            esp_gmf_port_release_in(overlay_mixer->overlay_port, overlay_load, ESP_GMF_MAX_DELAY);
+            esp_gmf_oal_mutex_lock(overlay_mixer->parent.lock);
+            esp_gmf_err_t mix_ret = ESP_GMF_ERR_OK;
+            if (overlay_mixer->overlay_enabled && overlay_mixer->overlay_rgn && i < overlay_mixer->rgn_count) {
+                esp_gmf_overlay_rgn_info_t overlay_rgn = overlay_mixer->overlay_rgn[i];
+                uint8_t alpha = (uint8_t)overlay_load->pts;
+                if (overlay_mixer->has_window_alpha && overlay_mixer->rgn_count == 1) {
+                    alpha = overlay_mixer->window_alpha;
+                }
+                esp_gmf_video_pixel_data_t dst_frame = {
+                    .data = in_load->buf,
+                    .size = in_load->valid_size,
+                };
+                esp_gmf_video_pixel_data_t overlay_frame = {
+                    .data = overlay_load->buf,
+                    .size = overlay_load->valid_size,
+                };
+                mix_ret = mixer_process(overlay_mixer, alpha, &overlay_rgn, &dst_frame, &overlay_frame);
+            }
+            esp_gmf_oal_mutex_unlock(overlay_mixer->parent.lock);
+            esp_gmf_port_release_in(overlay_port, overlay_load, ESP_GMF_MAX_DELAY);
             if (mix_ret != ESP_GMF_ERR_OK) {
                 ESP_LOGE(TAG, "Mixer region %d failed ret %d", i, mix_ret);
                 ret = mix_ret;
@@ -1079,11 +1134,13 @@ static esp_gmf_job_err_t gmf_vid_overlay_process(esp_gmf_element_handle_t self, 
 static esp_gmf_job_err_t gmf_vid_overlay_close(esp_gmf_element_handle_t self, void *para)
 {
     gmf_vid_overlay_t *overlay_mixer = (gmf_vid_overlay_t *)self;
+    esp_gmf_oal_mutex_lock(overlay_mixer->parent.lock);
     overlay_disable(overlay_mixer);
 #if CONFIG_SOC_PPA_SUPPORTED
     hw_mixer_close(overlay_mixer);
 #endif  /* CONFIG_SOC_PPA_SUPPORTED */
     overlay_mixer->is_open = false;
+    esp_gmf_oal_mutex_unlock(overlay_mixer->parent.lock);
     return ESP_GMF_JOB_ERR_OK;
 }
 
@@ -1164,6 +1221,7 @@ static esp_gmf_err_t set_mixer_enable(esp_gmf_element_handle_t handle, esp_gmf_a
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, arg_desc, return ESP_GMF_ERR_INVALID_ARG);
     gmf_vid_overlay_t *overlay_mixer = (gmf_vid_overlay_t *)handle;
+    esp_gmf_oal_mutex_lock(overlay_mixer->parent.lock);
     overlay_mixer->enable = *(bool *)buf;
     esp_gmf_err_t ret = overlay_mixer->enable ? overlay_enable(overlay_mixer) : overlay_disable(overlay_mixer);
     if (overlay_mixer->enable == false) {
@@ -1173,6 +1231,7 @@ static esp_gmf_err_t set_mixer_enable(esp_gmf_element_handle_t handle, esp_gmf_a
         }
         overlay_mixer->rgn_count = 0;
     }
+    esp_gmf_oal_mutex_unlock(overlay_mixer->parent.lock);
     return ret;
 }
 
@@ -1183,6 +1242,7 @@ static esp_gmf_err_t set_mixer_rgn(esp_gmf_element_handle_t handle, esp_gmf_args
     ESP_GMF_NULL_CHECK(TAG, arg_desc, return ESP_GMF_ERR_INVALID_ARG);
     gmf_vid_overlay_t *overlay_mixer = (gmf_vid_overlay_t *)handle;
     esp_gmf_overlay_rgn_info_t overlay_rgn = {0};
+    esp_gmf_oal_mutex_lock(overlay_mixer->parent.lock);
     overlay_rgn.format_id = *(uint32_t *)buf;
     buf += sizeof(uint32_t);
     overlay_rgn.dst_rgn.x = *(uint16_t *)(buf);
@@ -1194,17 +1254,31 @@ static esp_gmf_err_t set_mixer_rgn(esp_gmf_element_handle_t handle, esp_gmf_args
     overlay_rgn.trans_color[0] = *(uint8_t *)(buf + 10);
     overlay_rgn.trans_color[1] = *(uint8_t *)(buf + 11);
     overlay_rgn.trans_color[2] = *(uint8_t *)(buf + 12);
+    if (overlay_mixer->overlay_enabled) {
+        /* Regions are validated in overlay_enable, re-check here since enable is already done */
+        esp_gmf_info_video_t *src_info = &overlay_mixer->parent.src_info;
+        esp_gmf_video_rgn_t *dst = &overlay_rgn.dst_rgn;
+        if (!overlay_rgn_format_valid(src_info->format_id, overlay_rgn.format_id)
+            || dst->x + dst->width > src_info->width || dst->y + dst->height > src_info->height) {
+            ESP_LOGE(TAG, "Wrong overlay region %d", overlay_rgn.rgn_index);
+            esp_gmf_oal_mutex_unlock(overlay_mixer->parent.lock);
+            return ESP_GMF_ERR_INVALID_ARG;
+        }
+    }
     if (overlay_rgn.rgn_index + 1 > overlay_mixer->rgn_count) {
         int size = sizeof(esp_gmf_overlay_rgn_info_t) * (overlay_rgn.rgn_index + 1);
         esp_gmf_overlay_rgn_info_t *new_rgn = (esp_gmf_overlay_rgn_info_t *)esp_gmf_oal_realloc(overlay_mixer->overlay_rgn, size);
         if (new_rgn == NULL) {
+            esp_gmf_oal_mutex_unlock(overlay_mixer->parent.lock);
             return ESP_GMF_ERR_MEMORY_LACK;
         }
-        memset(&new_rgn[overlay_mixer->rgn_count], 0, overlay_rgn.rgn_index + 1 - overlay_mixer->rgn_count);
+        memset(&new_rgn[overlay_mixer->rgn_count], 0,
+               (overlay_rgn.rgn_index + 1 - overlay_mixer->rgn_count) * sizeof(esp_gmf_overlay_rgn_info_t));
         overlay_mixer->overlay_rgn = new_rgn;
         overlay_mixer->rgn_count = overlay_rgn.rgn_index + 1;
     }
     memcpy(&overlay_mixer->overlay_rgn[overlay_rgn.rgn_index], &overlay_rgn, sizeof(esp_gmf_overlay_rgn_info_t));
+    esp_gmf_oal_mutex_unlock(overlay_mixer->parent.lock);
     return ESP_GMF_ERR_OK;
 }
 
@@ -1214,7 +1288,9 @@ static esp_gmf_err_t set_mixer_port(esp_gmf_element_handle_t handle, esp_gmf_arg
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, arg_desc, return ESP_GMF_ERR_INVALID_ARG);
     gmf_vid_overlay_t *overlay_mixer = (gmf_vid_overlay_t *)handle;
+    esp_gmf_oal_mutex_lock(overlay_mixer->parent.lock);
     overlay_mixer->overlay_port = *(esp_gmf_port_handle_t *)buf;
+    esp_gmf_oal_mutex_unlock(overlay_mixer->parent.lock);
     return ESP_GMF_ERR_OK;
 }
 
@@ -1224,7 +1300,10 @@ static esp_gmf_err_t set_mixer_alpha(esp_gmf_element_handle_t handle, esp_gmf_ar
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, arg_desc, return ESP_GMF_ERR_INVALID_ARG);
     gmf_vid_overlay_t *overlay_mixer = (gmf_vid_overlay_t *)handle;
+    esp_gmf_oal_mutex_lock(overlay_mixer->parent.lock);
     overlay_mixer->window_alpha = *(uint8_t *)buf;
+    overlay_mixer->has_window_alpha = true;
+    esp_gmf_oal_mutex_unlock(overlay_mixer->parent.lock);
     return ESP_GMF_ERR_OK;
 }
 
@@ -1319,7 +1398,7 @@ esp_gmf_err_t esp_gmf_video_overlay_init(void *config, esp_gmf_element_handle_t 
     obj->del_obj = gmf_vid_overlay_destroy;
 
     int ret = esp_gmf_obj_set_tag(obj, "vid_overlay");
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto _overlay_init_fail, "Failed set OBJ tag");
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto _overlay_init_fail_early, "Failed set OBJ tag");
 
     uint8_t align = esp_gmf_oal_get_spiram_cache_align();
     esp_gmf_element_cfg_t el_cfg = {
@@ -1342,6 +1421,14 @@ esp_gmf_err_t esp_gmf_video_overlay_init(void *config, esp_gmf_element_handle_t 
     *handle = obj;
     ESP_LOGI(TAG, "Create video overlay, %s-%p", OBJ_GET_TAG(obj), obj);
     return ESP_GMF_ERR_OK;
+
+_overlay_init_fail_early:
+    if (obj->tag) {
+        esp_gmf_oal_free((void *)obj->tag);
+        obj->tag = NULL;
+    }
+    esp_gmf_oal_free(overlay_mixer);
+    return ret;
 
 _overlay_init_fail:
     esp_gmf_obj_delete(obj);

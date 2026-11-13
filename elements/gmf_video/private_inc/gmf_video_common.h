@@ -31,13 +31,13 @@ extern "C" {
 
 #define GMF_VIDEO_ALIGN_UP(size, align) (((size) + ((align) - 1)) & ~((align) - 1))
 
-#define GMF_VIDEO_UPDATE_CONFIG(config, info, need_recfg) do {    \
-    (need_recfg) = ((config)->in_pixel_fmt != (info)->format_id)  \
-        || ((config)->in_res.width != (info)->width)              \
-        || ((config)->in_res.height != (info)->height);           \
-    (config)->in_res.width  = (info)->width;                      \
-    (config)->in_res.height = (info)->height;                     \
-    (config)->in_pixel_fmt  = (info)->format_id;                  \
+#define GMF_VIDEO_UPDATE_CONFIG(config, info, need_recfg)  do {      \
+    (need_recfg) |= ((config)->in_pixel_fmt != (info)->format_id)    \
+                    || ((config)->in_res.width != (info)->width)     \
+                    || ((config)->in_res.height != (info)->height);  \
+    (config)->in_res.width  = (info)->width;                         \
+    (config)->in_res.height = (info)->height;                        \
+    (config)->in_pixel_fmt  = (info)->format_id;                     \
 } while (0);
 
 /**
@@ -102,8 +102,9 @@ static inline void gmf_video_update_info(esp_gmf_video_element_handle_t self, ui
  *                               or allow data modification (false)
  *
  * @return
- *       - ESP_GMF_JOB_ERR_OK    On success
- *       - ESP_GMF_JOB_ERR_FAIL  On failure
+ *       - ESP_GMF_JOB_ERR_OK     On success
+ *       - ESP_GMF_JOB_ERR_ABORT  Input or output port returned ESP_GMF_IO_ABORT
+ *       - ESP_GMF_JOB_ERR_FAIL   On failure
  *
  */
 static inline esp_gmf_job_err_t video_el_acquire_payload(esp_gmf_port_handle_t in_port, esp_gmf_port_handle_t out_port, esp_gmf_payload_t **in_load,
@@ -131,7 +132,7 @@ static inline esp_gmf_job_err_t video_el_acquire_payload(esp_gmf_port_handle_t i
     load_ret = esp_gmf_port_acquire_out(out_port, out_load, out_wanted_size, ESP_GMF_MAX_DELAY);
     if (load_ret < ESP_GMF_IO_OK) {
         if (load_ret == ESP_GMF_IO_ABORT) {
-            return ESP_GMF_JOB_ERR_OK;
+            return ESP_GMF_JOB_ERR_ABORT;
         }
         ESP_LOGE("Imgfx_el", "Acquire size: %ld on out port, ret: %d", out_wanted_size, load_ret);
         return ESP_GMF_JOB_ERR_FAIL;

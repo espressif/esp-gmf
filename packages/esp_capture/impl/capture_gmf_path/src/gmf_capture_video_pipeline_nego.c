@@ -38,7 +38,9 @@ static esp_capture_err_t capture_path_apply_setting(esp_gmf_element_handle_t ele
             ret = esp_gmf_video_param_set_dst_format(element, sink_info->format_id);
             dst_info->format_id = sink_info->format_id;
         } else if (caps->cap_eightcc == ESP_GMF_CAPS_VIDEO_FPS_CVT) {
-            ret = esp_gmf_video_param_set_fps(element, sink_info->fps);
+            if (sink_info->fps) {
+                ret = esp_gmf_video_param_set_fps(element, sink_info->fps);
+            }
             dst_info->fps = sink_info->fps;
         } else if (caps->cap_eightcc == ESP_GMF_CAPS_VIDEO_SCALE) {
             esp_gmf_video_resolution_t res = {

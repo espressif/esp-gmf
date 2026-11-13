@@ -48,6 +48,13 @@ static const char *TAG = "PPA_EL";
 #define PPA_FS_ACQUIRE_TIMEOUT  pdMS_TO_TICKS(50)
 
 /**
+ * @brief  Destination fields filled from source info at open (not set by user)
+ */
+#define PPA_DST_AUTO_WIDTH   (1 << 0)
+#define PPA_DST_AUTO_HEIGHT  (1 << 1)
+#define PPA_DST_AUTO_FORMAT  (1 << 2)
+
+/**
  * @brief  Per-frame header stored in full-speed data queue slot
  */
 typedef struct {
@@ -111,6 +118,7 @@ typedef struct {
     uint16_t                 dst_height;      /*!< Scale destination height */
     uint16_t                 rotate_degree;   /*!< Rotation angle setting */
     esp_gmf_video_rgn_t      crop_rgn;        /*!< Cropped region setting */
+    uint8_t                  dst_auto;        /*!< Destination fields defaulted from source at open (PPA_DST_AUTO_*) */
     uint32_t                 out_frame_size;  /*!< Output frame size of PPA */
     bool                     bypass;          /*!< Whether PPA is bypassed or not */
     bool                     full_speed;      /*!< User request for full-speed async convert */
@@ -141,7 +149,7 @@ typedef struct {
     uint32_t                          sw_ppa_out_fmt;     /*!< PPA output pixel format before optional post-imgfx */
     bool                              sw_both_reuse_out;  /*!< both-path: first imgfx into acquired out (same res + same byte size as dst) */
     bool                              sw_imgfx_only;      /*!< Same geometry: single imgfx src→dst, no PPA/2D-DMA */
-#endif  /* CONFIG_SOC_PPA_SUPPORTED */
+#endif                                                    /* CONFIG_SOC_PPA_SUPPORTED */
 } gmf_video_ppa_t;
 
 #if CONFIG_SOC_PPA_SUPPORTED
@@ -213,12 +221,12 @@ static ppa_srm_color_mode_t get_ppa_clr_mode(uint32_t codec)
         case ESP_FOURCC_YUYV:
             return PPA_SRM_COLOR_MODE_YUV422_YUYV;
         case ESP_FOURCC_YVYU:
-            return PPA_SRM_COLOR_MODE_YUV422_YUYV;
+            return PPA_SRM_COLOR_MODE_YUV422_YVYU;
         case ESP_FOURCC_UYVY:
             return PPA_SRM_COLOR_MODE_YUV422_UYVY;
         case ESP_FOURCC_VYUY:
             return PPA_SRM_COLOR_MODE_YUV422_VYUY;
-#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0) */
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3) */
         default:
             return (ppa_srm_color_mode_t)0;
     }
@@ -640,6 +648,18 @@ static inline int vid_ppa_imgfx_sw(esp_imgfx_color_convert_handle_t h, void *in_
     return esp_imgfx_color_convert_process(h, &im_in, &im_out) == ESP_IMGFX_ERR_OK ? 0 : ESP_GMF_ERR_FAIL;
 }
 
+/* soft_tmp is sized in alloc_sw_scratch() from the geometry seen at open. A mid-stream
+ * report (src_info) or a runtime destination change (dst_width/dst_height) can make the
+ * live bridge sizes larger than the region that was allocated; refuse the frame then. */
+static inline bool ppa_bridge_fits(uint32_t need, uint32_t cap)
+{
+    if (need == 0 || need > cap) {
+        ESP_LOGE(TAG, "Bridge scratch %u B cannot hold %u B", (unsigned)cap, (unsigned)need);
+        return false;
+    }
+    return true;
+}
+
 static int video_ppa_run_convert(gmf_video_ppa_t *v, esp_gmf_payload_t *in_load, esp_gmf_payload_t *out_load)
 {
     if (v->supported == false) {
@@ -673,6 +693,9 @@ static int video_ppa_run_convert(gmf_video_ppa_t *v, esp_gmf_payload_t *in_load,
         if (out_load->buf_length < sz_in_br) {
             return ESP_GMF_ERR_FAIL;
         }
+        if (!ppa_bridge_fits(sz_out_br, v->soft_tmp_len)) {
+            return ESP_GMF_ERR_NOT_SUPPORT;
+        }
         err = vid_ppa_imgfx_sw(v->sw_imgfx_in, in_load->buf, in_load->valid_size, out_load->buf, sz_in_br);
         if (err != 0) {
             return err;
@@ -697,6 +720,9 @@ static int video_ppa_run_convert(gmf_video_ppa_t *v, esp_gmf_payload_t *in_load,
 
     /* Pre-imgfx -> PPA -> out. */
     if (pre && !post) {
+        if (!ppa_bridge_fits(sz_in_br, v->soft_tmp_len)) {
+            return ESP_GMF_ERR_NOT_SUPPORT;
+        }
         err = vid_ppa_imgfx_sw(v->sw_imgfx_in, in_load->buf, in_load->valid_size, v->soft_tmp, sz_in_br);
         if (err != 0) {
             return err;
@@ -712,6 +738,9 @@ static int video_ppa_run_convert(gmf_video_ppa_t *v, esp_gmf_payload_t *in_load,
 
     /* PPA -> scratch -> post-imgfx. */
     if (!pre && post) {
+        if (!ppa_bridge_fits(sz_out_br, v->soft_tmp_len)) {
+            return ESP_GMF_ERR_NOT_SUPPORT;
+        }
         mid_out = (esp_gmf_payload_t) {
             .buf = v->soft_tmp, .buf_length = sz_out_br, .valid_size = sz_out_br,
         };
@@ -724,6 +753,10 @@ static int video_ppa_run_convert(gmf_video_ppa_t *v, esp_gmf_payload_t *in_load,
     }
 
     /* Pre-imgfx -> PPA (two scratch regions) -> post-imgfx. */
+    if (!ppa_bridge_fits(sz_in_br, v->soft_rgb_dst_offs) ||
+        !ppa_bridge_fits(sz_out_br, v->soft_tmp_len - v->soft_rgb_dst_offs)) {
+        return ESP_GMF_ERR_NOT_SUPPORT;
+    }
     err = vid_ppa_imgfx_sw(v->sw_imgfx_in, in_load->buf, in_load->valid_size, v->soft_tmp, sz_in_br);
     if (err != 0) {
         return err;
@@ -1290,6 +1323,21 @@ static esp_gmf_err_t ppa_fs_start(gmf_video_ppa_t *vid_cvt)
     return ret;
 }
 
+static void ppa_clear_auto_dst(gmf_video_ppa_t *vid_cvt)
+{
+    // Drop destination values defaulted from a previous source so next open re-derives them
+    if (vid_cvt->dst_auto & PPA_DST_AUTO_WIDTH) {
+        vid_cvt->dst_width = 0;
+    }
+    if (vid_cvt->dst_auto & PPA_DST_AUTO_HEIGHT) {
+        vid_cvt->dst_height = 0;
+    }
+    if (vid_cvt->dst_auto & PPA_DST_AUTO_FORMAT) {
+        vid_cvt->dst_format = 0;
+    }
+    vid_cvt->dst_auto = 0;
+}
+
 static esp_gmf_job_err_t gmf_video_ppa_open(esp_gmf_element_handle_t self, void *para)
 {
     gmf_video_ppa_t *vid_cvt = (gmf_video_ppa_t *)self;
@@ -1297,21 +1345,25 @@ static esp_gmf_job_err_t gmf_video_ppa_open(esp_gmf_element_handle_t self, void 
     esp_gmf_oal_mutex_lock(((esp_gmf_video_element_t *)self)->lock);
     esp_gmf_info_video_t *src_info = &vid_cvt->parent.src_info;
     esp_gmf_info_video_t vid_info = vid_cvt->parent.src_info;
+    ppa_clear_auto_dst(vid_cvt);
     // Set Default info
     if (vid_cvt->dst_width == 0) {
         vid_cvt->dst_width = src_info->width;
         if (vid_cvt->rotate_degree != 0 && vid_cvt->rotate_degree != 180) {
             vid_cvt->dst_width = src_info->height;
         }
+        vid_cvt->dst_auto |= PPA_DST_AUTO_WIDTH;
     }
     if (vid_cvt->dst_height == 0) {
         vid_cvt->dst_height = src_info->height;
         if (vid_cvt->rotate_degree != 0 && vid_cvt->rotate_degree != 180) {
             vid_cvt->dst_height = src_info->width;
         }
+        vid_cvt->dst_auto |= PPA_DST_AUTO_HEIGHT;
     }
     if (vid_cvt->dst_format == 0) {
         vid_cvt->dst_format = src_info->format_id;
+        vid_cvt->dst_auto |= PPA_DST_AUTO_FORMAT;
     }
     if (vid_cvt->crop_rgn.width) {
         if ((vid_cvt->crop_rgn.x + vid_cvt->crop_rgn.width > src_info->width) || (vid_cvt->crop_rgn.y + vid_cvt->crop_rgn.height > src_info->height)) {
@@ -1323,8 +1375,9 @@ static esp_gmf_job_err_t gmf_video_ppa_open(esp_gmf_element_handle_t self, void 
         }
     }
     vid_cvt->bypass = false;
+    bool crop_full_frame = (vid_cvt->crop_rgn.width == 0) || (vid_cvt->crop_rgn.x == 0 && vid_cvt->crop_rgn.y == 0 && vid_cvt->crop_rgn.width == src_info->width && vid_cvt->crop_rgn.height == src_info->height);
     if (vid_cvt->dst_width == src_info->width && vid_cvt->dst_height == src_info->height &&
-        vid_cvt->dst_format == src_info->format_id && vid_cvt->rotate_degree == 0) {
+        vid_cvt->dst_format == src_info->format_id && vid_cvt->rotate_degree == 0 && crop_full_frame) {
         vid_cvt->bypass = true;
     }
     if (vid_cvt->bypass == false) {
@@ -1503,7 +1556,10 @@ static esp_gmf_err_t set_dst_format(esp_gmf_element_handle_t handle, esp_gmf_arg
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, arg_desc, return ESP_GMF_ERR_INVALID_ARG);
     gmf_video_ppa_t *vid_cvt = (gmf_video_ppa_t *)handle;
+    esp_gmf_oal_mutex_lock(((esp_gmf_video_element_t *)handle)->lock);
     vid_cvt->dst_format = *(uint32_t *)buf;
+    vid_cvt->dst_auto &= ~PPA_DST_AUTO_FORMAT;
+    esp_gmf_oal_mutex_unlock(((esp_gmf_video_element_t *)handle)->lock);
     return ESP_GMF_ERR_OK;
 }
 
@@ -1514,8 +1570,11 @@ static esp_gmf_err_t set_dst_resolution(esp_gmf_element_handle_t handle, esp_gmf
     ESP_GMF_NULL_CHECK(TAG, arg_desc, return ESP_GMF_ERR_INVALID_ARG);
     gmf_video_ppa_t *vid_cvt = (gmf_video_ppa_t *)handle;
     uint16_t *v = (uint16_t *)buf;
+    esp_gmf_oal_mutex_lock(((esp_gmf_video_element_t *)handle)->lock);
     vid_cvt->dst_width = *(v++);
     vid_cvt->dst_height = *v;
+    vid_cvt->dst_auto &= ~(PPA_DST_AUTO_WIDTH | PPA_DST_AUTO_HEIGHT);
+    esp_gmf_oal_mutex_unlock(((esp_gmf_video_element_t *)handle)->lock);
     return ESP_GMF_ERR_OK;
 }
 
@@ -1663,7 +1722,7 @@ esp_gmf_err_t esp_gmf_video_ppa_init(void *config, esp_gmf_element_handle_t *han
     obj->new_obj = gmf_video_ppa_new;
     obj->del_obj = gmf_video_ppa_destroy;
     esp_gmf_err_t ret = esp_gmf_obj_set_tag(obj, "vid_ppa");
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto _cvt_init_fail, "Failed set OBJ tag");
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto _cvt_init_fail_early, "Failed set OBJ tag");
 
     uint8_t align = esp_gmf_oal_get_spiram_cache_align();
     esp_gmf_element_cfg_t el_cfg = {
@@ -1688,6 +1747,14 @@ esp_gmf_err_t esp_gmf_video_ppa_init(void *config, esp_gmf_element_handle_t *han
     *handle = (esp_gmf_element_handle_t)rate_cvt;
     return ESP_GMF_ERR_OK;
 
+_cvt_init_fail_early:
+    if (obj->tag) {
+        esp_gmf_oal_free((void *)obj->tag);
+        obj->tag = NULL;
+    }
+    esp_gmf_oal_free(video_cvt);
+    return ret;
+
 _cvt_init_fail:
     esp_gmf_obj_delete(obj);
     return ret;
@@ -1696,20 +1763,15 @@ _cvt_init_fail:
 esp_gmf_err_t esp_gmf_video_ppa_set_dst_format(esp_gmf_element_handle_t handle, uint32_t codec)
 {
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
-    esp_gmf_err_t ret = ESP_GMF_ERR_OK;
-    esp_gmf_oal_mutex_lock(((esp_gmf_video_element_t *)handle)->lock);
     const esp_gmf_method_t *method_head = NULL;
     const esp_gmf_method_t *method = NULL;
     esp_gmf_element_get_method((esp_gmf_element_handle_t)handle, &method_head);
     esp_gmf_method_found(method_head, VMETHOD(CLR_CVT, SET_DST_FMT), &method);
-    ESP_GMF_NULL_CHECK(TAG, method_head, {ret = ESP_GMF_ERR_NOT_SUPPORT; goto __video_ppa_set_fmt_exit;});
-    ESP_GMF_NULL_CHECK(TAG, method, {ret = ESP_GMF_ERR_NOT_SUPPORT; goto __video_ppa_set_fmt_exit;});
+    ESP_GMF_NULL_CHECK(TAG, method_head, return ESP_GMF_ERR_NOT_SUPPORT);
+    ESP_GMF_NULL_CHECK(TAG, method, return ESP_GMF_ERR_NOT_SUPPORT);
     uint8_t buf[4] = {0};
     esp_gmf_args_set_value(method->args_desc, VMETHOD_ARG(CLR_CVT, SET_DST_FMT, FMT), buf, (uint8_t *)&codec, sizeof(uint32_t));
-    ret = esp_gmf_element_exe_method((esp_gmf_element_handle_t)handle, VMETHOD(CLR_CVT, SET_DST_FMT), buf, sizeof(buf));
-__video_ppa_set_fmt_exit:
-    esp_gmf_oal_mutex_unlock(((esp_gmf_video_element_t *)handle)->lock);
-    return ret;
+    return esp_gmf_element_exe_method((esp_gmf_element_handle_t)handle, VMETHOD(CLR_CVT, SET_DST_FMT), buf, sizeof(buf));
 }
 
 esp_gmf_err_t esp_gmf_video_ppa_set_cropped_rgn(esp_gmf_element_handle_t handle, esp_gmf_video_rgn_t *rgn)
@@ -1758,23 +1820,18 @@ esp_gmf_err_t esp_gmf_video_ppa_set_dst_resolution(esp_gmf_element_handle_t hand
 {
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, res, return ESP_GMF_ERR_INVALID_ARG);
-    esp_gmf_err_t ret = ESP_GMF_ERR_OK;
-    esp_gmf_oal_mutex_lock(((esp_gmf_video_element_t *)handle)->lock);
     const esp_gmf_method_t *method_head = NULL;
     const esp_gmf_method_t *method = NULL;
     esp_gmf_element_get_method((esp_gmf_element_handle_t)handle, &method_head);
     esp_gmf_method_found(method_head, VMETHOD(SCALER, SET_DST_RES), &method);
-    ESP_GMF_NULL_CHECK(TAG, method_head, {ret = ESP_GMF_ERR_NOT_SUPPORT; goto __video_ppa_set_res_exit;});
-    ESP_GMF_NULL_CHECK(TAG, method, {ret = ESP_GMF_ERR_NOT_SUPPORT; goto __video_ppa_set_res_exit;});
+    ESP_GMF_NULL_CHECK(TAG, method_head, return ESP_GMF_ERR_NOT_SUPPORT);
+    ESP_GMF_NULL_CHECK(TAG, method, return ESP_GMF_ERR_NOT_SUPPORT);
     uint8_t buf[4] = {0};
     esp_gmf_args_set_value(method->args_desc, VMETHOD_ARG(SCALER, SET_DST_RES, WIDTH), buf,
                            (uint8_t *)&res->width, sizeof(uint16_t));
     esp_gmf_args_set_value(method->args_desc, VMETHOD_ARG(SCALER, SET_DST_RES, HEIGHT),
                            buf, (uint8_t *)&res->height, sizeof(uint16_t));
-    ret = esp_gmf_element_exe_method((esp_gmf_element_handle_t)handle, VMETHOD(SCALER, SET_DST_RES), buf, sizeof(buf));
-__video_ppa_set_res_exit:
-    esp_gmf_oal_mutex_unlock(((esp_gmf_video_element_t *)handle)->lock);
-    return ret;
+    return esp_gmf_element_exe_method((esp_gmf_element_handle_t)handle, VMETHOD(SCALER, SET_DST_RES), buf, sizeof(buf));
 }
 
 esp_gmf_err_t esp_gmf_video_ppa_set_full_speed(esp_gmf_element_handle_t handle, bool enable)

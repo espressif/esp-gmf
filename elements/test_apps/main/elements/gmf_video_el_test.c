@@ -23,6 +23,10 @@
 #include "esp_gmf_video_param.h"
 #include "esp_gmf_caps_def.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "esp_gmf_oal_thread.h"
+#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -248,6 +252,11 @@ static int allocate_src_pattern(uint32_t src_codec, bool copy)
         .height = video_el_inst.src_res.height,
     };
     video_el_inst.src_size = esp_video_codec_get_image_size((esp_video_codec_pixel_fmt_t)src_codec, &res);
+    if (video_el_inst.src_size == 0 &&
+        (src_codec == ESP_FOURCC_YVYU || src_codec == ESP_FOURCC_VYUY)) {
+        /* Codec helper has no YVYU/VYUY entry; both are packed 4:2:2, 2 bytes per pixel. */
+        video_el_inst.src_size = (uint32_t)res.width * res.height * 2;
+    }
     video_el_inst.src_pixel = esp_gmf_oal_malloc_align(TEST_VIDEO_ALIGNMENT, video_el_inst.src_size);
     if (video_el_inst.src_pixel == NULL) {
         return -1;
@@ -1158,6 +1167,10 @@ TEST_CASE("PPA blend TEST", "[ESP_GMF_VIDEO][leaks=1400]")
          "PPA blend RGB565 LE dst (native PPA_BLEND_COLOR_MODE_RGB565)"},
         {ESP_FOURCC_RGB16_BE, true, true,
          "PPA blend RGB565 BE dst (RGB565 + bg_byte_swap)"},
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3)
+        {ESP_FOURCC_YVYU, false, false,
+         "PPA blend YVYU is background input only; blend output aborts in the driver"},
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3) */
     };
 
     for (size_t i = 0; i < ELEMS(blend_cases); i++) {
@@ -1204,6 +1217,10 @@ TEST_CASE("vid_ppa soft color convert integration", "[ESP_GMF_VIDEO][leaks=1400]
          "2D-DMA only: RGB565_BE -> BGR888 same resolution (check_2ddma_supported, use_ppa=0)", false},
         {ESP_FOURCC_YUYV, ESP_FOURCC_RGB16,
          "PPA native: YUYV -> RGB565 (hw_native via PPA, use_ppa=1, soft_in=0 soft_out=0)", false},
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3)
+        {ESP_FOURCC_YVYU, ESP_FOURCC_RGB16,
+         "PPA native: YVYU -> RGB565 (YVYU src and RGB565 dst are both PPA modes)", false},
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3) */
         {ESP_FOURCC_YUV420P, ESP_FOURCC_RGB16,
          "PPA + software pre-color: YUV420P -> RGB565 (soft_in=1, bridge to PPA src fmt)", false},
         {ESP_FOURCC_RGB16, ESP_FOURCC_YUYV,
@@ -1316,6 +1333,74 @@ TEST_CASE("vid_ppa scale/rotate performance", "[ESP_GMF_VIDEO][leaks=1400]")
         esp_gmf_pipeline_reset(res.pipe);
         esp_gmf_pipeline_loading_jobs(res.pipe);
     }
+    release_convert_pipeline(&res);
+}
+
+static void vid_ppa_reopen_once(convert_res_t *res, uint16_t src_w, uint16_t src_h,
+                                bool expect_bypass, uint16_t out_w, uint16_t out_h, const char *desc)
+{
+    ESP_LOGI(TAG, "vid_ppa reopen: %s", desc);
+    video_el_inst.src_res.width = src_w;
+    video_el_inst.src_res.height = src_h;
+    video_el_inst.out_res.width = out_w;
+    video_el_inst.out_res.height = out_h;
+    video_el_inst.out_codec = ESP_FOURCC_RGB16;
+    video_el_inst.rotate_degree = 0;
+    TEST_ASSERT_EQUAL(0, allocate_src_pattern(ESP_FOURCC_RGB16, false));
+
+    esp_gmf_info_video_t info = {
+        .format_id = ESP_FOURCC_RGB16,
+        .width = src_w,
+        .height = src_h,
+    };
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_report_info(res->pipe, ESP_GMF_INFO_VIDEO, &info, sizeof(info)));
+    TEST_ASSERT_EQUAL_MESSAGE(ESP_GMF_ERR_OK, esp_gmf_pipeline_run(res->pipe), desc);
+    vTaskDelay(100 / portTICK_RATE_MS);
+    TEST_ASSERT_EQUAL_MESSAGE(ESP_GMF_ERR_OK, esp_gmf_pipeline_stop(res->pipe), desc);
+
+    verify_raw_frame_output();
+    if (expect_bypass) {
+        /* Bypass shares the source payload, so the output is the source frame, not a scaled buffer. */
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(video_el_inst.src_size, video_el_inst.out_size, desc);
+        TEST_ASSERT_TRUE_MESSAGE(video_el_inst.out_pixel == video_el_inst.src_pixel, desc);
+    } else {
+        TEST_ASSERT_TRUE_MESSAGE(video_el_inst.out_pixel != video_el_inst.src_pixel, desc);
+        verify_color_bars(NULL, VERIFY_BAR_ROTATE_NONE, TEST_COLOR_BAR_TOLERANCE);
+    }
+
+    free_video_el_inst();
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_reset(res->pipe));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_loading_jobs(res->pipe));
+}
+
+TEST_CASE("vid_ppa reopen keeps bypass or explicit dst", "[ESP_GMF_VIDEO][leaks=1400]")
+{
+    esp_log_level_set("*", ESP_LOG_INFO);
+    convert_res_t res;
+    memset(&video_el_inst, 0, sizeof(video_el_test_t));
+    TEST_ASSERT_EQUAL(0, prepare_pool(&res));
+    const char *name[] = {"vid_ppa", NULL};
+    TEST_ASSERT_EQUAL(0, prepare_convert_pipeline(&res, name));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_param_set_dst_format(res.convert_hd, ESP_FOURCC_RGB16));
+
+    /* No destination size: open derives it from the source and bypasses.
+     * After close, that derived 640x480 must not stick and scale the next 320x240 source up. */
+    vid_ppa_reopen_once(&res, 640, 480, true, 640, 480,
+                        "open 640x480 with auto dst bypasses");
+    vid_ppa_reopen_once(&res, 320, 240, true, 320, 240,
+                        "reopen 320x240 still bypasses instead of scaling up to 640x480");
+
+    /* An explicit destination is not auto, so close/reopen must keep it and scale. */
+    esp_gmf_video_resolution_t kept_dst = {
+        .width = 640,
+        .height = 480,
+    };
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_param_set_dst_resolution(res.convert_hd, &kept_dst));
+    vid_ppa_reopen_once(&res, 640, 480, true, 640, 480,
+                        "explicit 640x480 matches source and bypasses");
+    vid_ppa_reopen_once(&res, 320, 240, false, 640, 480,
+                        "reopen 320x240 keeps explicit 640x480 and scales up");
+
     release_convert_pipeline(&res);
 }
 
@@ -1934,6 +2019,102 @@ TEST_CASE("FPS convert only", "[ESP_GMF_VIDEO][leaks=1400]")
     ESP_GMF_MEM_SHOW(TAG);
 }
 
+#define OVERLAY_MID_WIN_W    (32)
+#define OVERLAY_MID_WIN_H    (24)
+#define OVERLAY_MID_FRAME_W  (320)
+#define OVERLAY_MID_FRAME_H  (240)
+
+typedef struct {
+    volatile bool      stall;
+    volatile bool      waiting;
+    int                acquire_count;
+    SemaphoreHandle_t  sem;
+} overlay_stall_ctx_t;
+
+typedef struct {
+    esp_gmf_element_handle_t    hd;
+    esp_gmf_overlay_rgn_info_t  added;
+    esp_gmf_overlay_rgn_info_t  restored;
+    esp_gmf_err_t               ret;
+    volatile bool               done;
+    esp_gmf_oal_thread_t        thread;
+} overlay_mid_job_t;
+
+static esp_gmf_overlay_rgn_info_t overlay_small_rgn(uint8_t index, uint16_t x, uint16_t y)
+{
+    esp_gmf_overlay_rgn_info_t rgn = {
+        .format_id = ESP_FOURCC_RGB16,
+        .dst_rgn = {
+            .x = x,
+            .y = y,
+            .width = OVERLAY_MID_WIN_W,
+            .height = OVERLAY_MID_WIN_H,
+        },
+        .rgn_index = index,
+    };
+    return rgn;
+}
+
+static bool overlay_wait_flag(volatile bool *flag, bool expect, int timeout_ms)
+{
+    int left = timeout_ms;
+    while (*flag != expect && left > 0) {
+        vTaskDelay(10 / portTICK_RATE_MS);
+        left -= 10;
+    }
+    return *flag == expect;
+}
+
+static esp_gmf_err_io_t overlay_stall_acquire(void *handle, esp_gmf_payload_t *load, uint32_t wanted_size, int wait_ticks)
+{
+    overlay_stall_ctx_t *ctx = (overlay_stall_ctx_t *)handle;
+    if (ctx->stall) {
+        ctx->waiting = true;
+        BaseType_t taken = xSemaphoreTake(ctx->sem, pdMS_TO_TICKS(3000));
+        ctx->waiting = false;
+        if (taken != pdTRUE) {
+            return ESP_GMF_IO_FAIL;
+        }
+    }
+    load->pts = 200;
+    load->buf = video_el_inst.overlay_data;
+    load->valid_size = video_el_inst.overlay_size;
+    load->buf_length = video_el_inst.overlay_size;
+    ctx->acquire_count++;
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t overlay_stall_release(void *handle, esp_gmf_payload_t *load, uint32_t wanted_size, int wait_ticks)
+{
+    (void)handle;
+    (void)load;
+    (void)wanted_size;
+    (void)wait_ticks;
+    return ESP_GMF_IO_OK;
+}
+
+static void overlay_mid_job_func(void *arg)
+{
+    overlay_mid_job_t *job = (overlay_mid_job_t *)arg;
+    job->ret = esp_gmf_video_param_set_overlay_rgn(job->hd, &job->added);
+    if (job->ret == ESP_GMF_ERR_OK) {
+        job->ret = esp_gmf_video_param_overlay_enable(job->hd, false);
+    }
+    if (job->ret == ESP_GMF_ERR_OK) {
+        job->ret = esp_gmf_video_param_set_overlay_rgn(job->hd, &job->restored);
+    }
+    if (job->ret == ESP_GMF_ERR_OK) {
+        job->ret = esp_gmf_video_param_overlay_enable(job->hd, true);
+    }
+    esp_gmf_oal_thread_t self = job->thread;
+    while (self == NULL) {
+        vTaskDelay(1);
+        self = job->thread;
+    }
+    job->done = true;
+    esp_gmf_oal_thread_delete(self);
+}
+
 TEST_CASE("Overlay mixer SW", "[ESP_GMF_VIDEO][leaks=1400]")
 {
     esp_log_level_set("*", ESP_LOG_INFO);
@@ -1941,6 +2122,93 @@ TEST_CASE("Overlay mixer SW", "[ESP_GMF_VIDEO][leaks=1400]")
     media_lib_add_default_adapter();
 #endif  /* MEDIA_LIB_MEM_TEST */
     overlay_run_suite("SW", OVERLAY_SW_FRAME_WIDTH, OVERLAY_SW_FRAME_HEIGHT, false);
+}
+
+TEST_CASE("Overlay disable and add region while running", "[ESP_GMF_VIDEO][leaks=1400]")
+{
+    esp_log_level_set("*", ESP_LOG_INFO);
+    convert_res_t res;
+    memset(&video_el_inst, 0, sizeof(video_el_test_t));
+    video_el_inst.src_res.width = OVERLAY_MID_FRAME_W;
+    video_el_inst.src_res.height = OVERLAY_MID_FRAME_H;
+    TEST_ASSERT_EQUAL(0, prepare_pool(&res));
+    const char *name[] = {"vid_overlay", NULL};
+    TEST_ASSERT_EQUAL(0, prepare_convert_pipeline(&res, name));
+    TEST_ASSERT_EQUAL(0, allocate_src_pattern(ESP_FOURCC_RGB16, false));
+
+    video_el_inst.overlay_res.width = OVERLAY_MID_WIN_W;
+    video_el_inst.overlay_res.height = OVERLAY_MID_WIN_H;
+    esp_video_codec_resolution_t overlay_res = {
+        .width = OVERLAY_MID_WIN_W,
+        .height = OVERLAY_MID_WIN_H,
+    };
+    video_el_inst.overlay_size = esp_video_codec_get_image_size((esp_video_codec_pixel_fmt_t)ESP_FOURCC_RGB16, &overlay_res);
+    video_el_inst.overlay_data = esp_gmf_oal_malloc_align(TEST_VIDEO_ALIGNMENT, video_el_inst.overlay_size);
+    TEST_ASSERT_NOT_NULL(video_el_inst.overlay_data);
+    fill_overlay_color_bar();
+    video_el_inst.out_res = video_el_inst.src_res;
+    video_el_inst.out_codec = ESP_FOURCC_RGB16;
+
+    esp_gmf_overlay_rgn_info_t first = overlay_small_rgn(0, 8, 8);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_param_set_overlay_rgn(res.overlay_hd, &first));
+
+    overlay_stall_ctx_t stall = {
+        .sem = xSemaphoreCreateBinary(),
+    };
+    TEST_ASSERT_NOT_NULL(stall.sem);
+    esp_gmf_port_handle_t overlay_port = NEW_ESP_GMF_PORT_IN_BLOCK(overlay_stall_acquire, overlay_stall_release,
+                                                                   NULL, &stall, 0, ESP_GMF_MAX_DELAY);
+    esp_gmf_video_param_set_overlay_port(res.overlay_hd, overlay_port);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_param_overlay_enable(res.overlay_hd, true));
+
+    esp_gmf_info_video_t info = {
+        .format_id = ESP_FOURCC_RGB16,
+        .width = OVERLAY_MID_FRAME_W,
+        .height = OVERLAY_MID_FRAME_H,
+        .fps = 10,
+    };
+    esp_gmf_pipeline_report_info(res.pipe, ESP_GMF_INFO_VIDEO, &info, sizeof(info));
+    esp_gmf_pipeline_reset(res.pipe);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_loading_jobs(res.pipe));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_run(res.pipe));
+    vTaskDelay(80 / portTICK_RATE_MS);
+    uint32_t frames_before = video_el_inst.out_frame_count;
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(0, frames_before, "overlay produced no frame before reconfigure");
+
+    stall.stall = true;
+    TEST_ASSERT_TRUE_MESSAGE(overlay_wait_flag(&stall.waiting, true, 1000),
+                             "overlay acquire did not block");
+
+    overlay_mid_job_t job = {
+        .hd = res.overlay_hd,
+        .added = overlay_small_rgn(1, 48, 8),
+        .restored = overlay_small_rgn(0, 8, 8),
+        .ret = ESP_GMF_ERR_FAIL,
+    };
+    int core_id = (int)xTaskGetCoreID(NULL);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_oal_thread_create(&job.thread, "ov_cfg", overlay_mid_job_func, &job,
+                                                                4096, 4, false, core_id));
+    bool finished = overlay_wait_flag(&job.done, true, 1000);
+    if (finished == false) {
+        stall.stall = false;
+        xSemaphoreGive(stall.sem);
+        overlay_wait_flag(&job.done, true, 1000);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(finished, "disable/set_rgn/enable deadlocked while overlay acquire blocked");
+    TEST_ASSERT_EQUAL_MESSAGE(ESP_GMF_ERR_OK, job.ret, "mid-run overlay reconfigure failed");
+
+    stall.stall = false;
+    xSemaphoreGive(stall.sem);
+    vTaskDelay(150 / portTICK_RATE_MS);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_stop(res.pipe));
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(frames_before, video_el_inst.out_frame_count,
+                                            "pipeline stopped producing frames after reconfigure");
+    TEST_ASSERT_GREATER_THAN_MESSAGE(0, stall.acquire_count, "overlay port was never acquired");
+
+    vSemaphoreDelete(stall.sem);
+    free_video_el_inst();
+    release_convert_pipeline(&res);
+    esp_gmf_port_deinit(overlay_port);
 }
 
 #if CONFIG_SOC_PPA_SUPPORTED
