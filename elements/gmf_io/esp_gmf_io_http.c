@@ -19,7 +19,8 @@
 #include "esp_gmf_io_http.h"
 #include "esp_gmf_oal_mem.h"
 
-#define HTTP_MAX_CONNECT_TIMES  (5)
+#define HTTP_MAX_CONNECT_TIMES   (5)
+#define HTTP_MAX_REDIRECT_TIMES  (10)  /*!< Same as the esp_http_client default max_redirection_count */
 
 /**
  * @brief  Http io context in GMF
@@ -38,6 +39,12 @@ typedef struct http_io {
 
 static const char *TAG = "ESP_GMF_HTTP";
 
+#define HTTP_IO_IS_ABORTED(http)                                    \
+    ((http)->base.seek_pos != UINT64_MAX                            \
+     || __atomic_load_n(&(http)->base._is_abort, __ATOMIC_ACQUIRE)  \
+     || __atomic_load_n(&(http)->base._is_hold, __ATOMIC_ACQUIRE))
+
+static esp_gmf_err_t _http_close(esp_gmf_io_handle_t self);
 static esp_gmf_err_t _http_destroy(esp_gmf_io_handle_t self);
 
 static int _gzip_read_data(uint8_t *data, int size, void *ctx)
@@ -53,6 +60,9 @@ static esp_gmf_err_t _http_event_handle(esp_http_client_event_t *evt)
         return ESP_GMF_ERR_OK;
     }
     if (strcasecmp(evt->header_key, "Content-Encoding") == 0) {
+        if (strcasecmp(evt->header_value, "identity") == 0) {
+            return ESP_GMF_ERR_OK;
+        }
         http->gzip_encoding = true;
         if (strcasecmp(evt->header_value, "gzip") == 0) {
             gzip_miniz_cfg_t cfg = {
@@ -98,12 +108,15 @@ static int _http_read_data(http_stream_t *http, char *buffer, int len)
 static esp_gmf_err_io_t _http_skip_bytes(http_stream_t *http, char *buffer, uint32_t buffer_size)
 {
     while (http->skip_bytes > 0) {
-        if (http->base.seek_pos != UINT64_MAX) {
+        if (HTTP_IO_IS_ABORTED(http)) {
             return ESP_GMF_IO_ABORT;
         }
         uint32_t want = (http->skip_bytes > buffer_size) ? buffer_size : (uint32_t)http->skip_bytes;
         int rlen = _http_read_data(http, buffer, (int)want);
         if (rlen <= 0) {
+            if (HTTP_IO_IS_ABORTED(http)) {
+                return ESP_GMF_IO_ABORT;
+            }
             ESP_LOGE(TAG, "Failed to skip HTTP body to the seek position, ret: %d", rlen);
             return ESP_GMF_IO_FAIL;
         }
@@ -183,20 +196,27 @@ static esp_gmf_err_t _http_open(esp_gmf_io_handle_t self)
 
     if (dispatch_hook(self, HTTP_STREAM_PRE_REQUEST, NULL, 0) != ESP_GMF_ERR_OK) {
         ESP_LOGE(TAG, "Failed to process user callback:%d", __LINE__);
-        return ESP_GMF_ERR_FAIL;
+        err = ESP_GMF_ERR_FAIL;
+        goto _open_fail;
     }
 
     if (http_io_cfg->dir == ESP_GMF_IO_DIR_WRITER) {
         err = esp_http_client_open(http->client, -1);
         if (err == ESP_GMF_ERR_OK) {
             http->is_open = true;
+            return ESP_GMF_ERR_OK;
         }
-        return err;
+        goto _open_fail;
     }
 
     char *buffer = NULL;
     int post_len = esp_http_client_get_post_field(http->client, &buffer);
+    int redirect_times = 0;
 _stream_redirect:
+    if (__atomic_load_n(&http->base._is_abort, __ATOMIC_ACQUIRE)) {
+        err = ESP_GMF_ERR_ABORT;
+        goto _open_fail;
+    }
     if (http->gzip_encoding) {
         gzip_miniz_deinit(http->gzip);
         http->gzip = NULL;
@@ -204,25 +224,31 @@ _stream_redirect:
     }
     if ((err = esp_http_client_open(http->client, post_len)) != ESP_GMF_ERR_OK) {
         ESP_LOGE(TAG, "Failed to open http stream");
-        return err;
+        goto _open_fail;
+    }
+    if (__atomic_load_n(&http->base._is_abort, __ATOMIC_ACQUIRE)) {
+        err = ESP_GMF_ERR_ABORT;
+        goto _open_fail;
     }
 
     int wrlen = dispatch_hook(self, HTTP_STREAM_ON_REQUEST, buffer, post_len);
     if (wrlen < 0) {
         ESP_LOGE(TAG, "Failed to process user callback:%d", __LINE__);
-        return ESP_GMF_ERR_FAIL;
+        err = ESP_GMF_ERR_FAIL;
+        goto _open_fail;
     }
     if (post_len && buffer && wrlen == 0) {
         if (esp_http_client_write(http->client, buffer, post_len) <= 0) {
             ESP_LOGE(TAG, "Failed to write data to http stream");
-            return ESP_GMF_ERR_FAIL;
+            err = ESP_GMF_ERR_FAIL;
+            goto _open_fail;
         }
         ESP_LOGD(TAG, "len=%d, data=%s", post_len, buffer);
     }
 
     if (dispatch_hook(self, HTTP_STREAM_POST_REQUEST, NULL, 0) < 0) {
-        esp_http_client_close(http->client);
-        return ESP_GMF_ERR_FAIL;
+        err = ESP_GMF_ERR_FAIL;
+        goto _open_fail;
     }
     /**
      * Due to the total byte of content has been changed after seek, set info.total_bytes at beginning only.
@@ -236,12 +262,27 @@ _stream_redirect:
     ESP_LOGI(TAG, "The total size is %d bytes", (int)info.size);
     int status_code = esp_http_client_get_status_code(http->client);
     if (status_code == 301 || status_code == 302) {
-        esp_http_client_set_redirection(http->client);
+        if (++redirect_times > HTTP_MAX_REDIRECT_TIMES) {
+            ESP_LOGE(TAG, "Redirect times more than %d, status code = %d", HTTP_MAX_REDIRECT_TIMES, status_code);
+            err = ESP_GMF_ERR_FAIL;
+            goto _open_fail;
+        }
+        if (esp_http_client_set_redirection(http->client) != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to set redirection, status code = %d", status_code);
+            err = ESP_GMF_ERR_FAIL;
+            goto _open_fail;
+        }
         goto _stream_redirect;
     }
     if (status_code != 200 && status_code != 206) {
         ESP_LOGE(TAG, "Invalid HTTP stream, status code = %d", status_code);
-        return ESP_GMF_ERR_FAIL;
+        err = ESP_GMF_ERR_FAIL;
+        goto _open_fail;
+    }
+    if (http->gzip_encoding && http->gzip == NULL) {
+        ESP_LOGE(TAG, "Unsupported Content-Encoding, no decoder available");
+        err = ESP_GMF_ERR_FAIL;
+        goto _open_fail;
     }
     if (info.pos > 0 && status_code == 200) {
         http->range_not_supported = true;
@@ -253,6 +294,10 @@ _stream_redirect:
     http->is_open = true;
 
     return ESP_GMF_ERR_OK;
+
+_open_fail:
+    _http_close(self);
+    return err;
 }
 
 static esp_gmf_err_t _http_prev_close(esp_gmf_io_handle_t self)
@@ -274,7 +319,7 @@ static esp_gmf_err_t _http_prev_close(esp_gmf_io_handle_t self)
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3)
     if (http->client) {
         int fd = esp_http_client_get_socket(http->client);
-        if (fd) {
+        if (fd >= 0) {
             shutdown(fd, SHUT_RDWR);
         }
     }
@@ -291,6 +336,7 @@ static esp_gmf_err_t _http_close(esp_gmf_io_handle_t self)
         gzip_miniz_deinit(http->gzip);
         http->gzip = NULL;
     }
+    http->gzip_encoding = false;
     if (http->client) {
         esp_http_client_close(http->client);
         esp_http_client_cleanup(http->client);
@@ -349,6 +395,7 @@ static esp_gmf_err_t _http_destroy(esp_gmf_io_handle_t self)
 {
     http_stream_t *http = (http_stream_t *)self;
     ESP_LOGD(TAG, "%s-%p", __FUNCTION__, http);
+    _http_close(self);
     void *cfg = OBJ_GET_CFG(self);
     if (cfg) {
         esp_gmf_oal_free(cfg);
@@ -388,7 +435,7 @@ static esp_gmf_err_io_t _http_acquire_read(esp_gmf_io_handle_t handle, void *pay
         ESP_LOGI(TAG, "No more data, ret: %d", rlen);
     } else {
         pload->valid_size = 0;
-        if (http->base.seek_pos != UINT64_MAX) {
+        if (HTTP_IO_IS_ABORTED(http)) {
             return ESP_GMF_IO_ABORT;
         }
         ESP_LOGE(TAG, "The error is happened in reading data, return value: %d, error msg: %s", rlen, strerror(http->_errno));
@@ -422,7 +469,7 @@ static esp_gmf_err_io_t _http_release_write(esp_gmf_io_handle_t handle, void *pa
 {
     http_stream_t *http = (http_stream_t *)handle;
     esp_gmf_payload_t *pload = (esp_gmf_payload_t *)payload;
-    size_t wlen_total = _http_write(handle, (char *)pload->buf, pload->valid_size, block_ticks, NULL);
+    int wlen_total = _http_write(handle, (char *)pload->buf, pload->valid_size, block_ticks, NULL);
     if (wlen_total <= 0) {
         ESP_LOGE(TAG, "The error is happened in writing data, error msg:%s", strerror(http->_errno));
         return ESP_GMF_IO_FAIL;

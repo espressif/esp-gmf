@@ -49,8 +49,12 @@ static esp_gmf_err_t _i2s_pdm_open(esp_gmf_io_handle_t io)
         return ESP_GMF_ERR_FAIL;
     }
     if (cfg->dir == ESP_GMF_IO_DIR_WRITER) {
-        i2s_pdm_io->pdm_event = xEventGroupCreate();
-        ESP_GMF_CHECK(TAG, i2s_pdm_io->pdm_event, return ESP_GMF_ERR_MEMORY_LACK, "Failed to create i2s pdm event");
+        if (i2s_pdm_io->pdm_event == NULL) {
+            i2s_pdm_io->pdm_event = xEventGroupCreate();
+            ESP_GMF_CHECK(TAG, i2s_pdm_io->pdm_event, return ESP_GMF_ERR_MEMORY_LACK, "Failed to create i2s pdm event");
+        } else {
+            xEventGroupClearBits(i2s_pdm_io->pdm_event, PDM_TX_DONE_BIT);
+        }
         i2s_event_callbacks_t cbs = {
             .on_recv = NULL,
             .on_recv_q_ovf = NULL,
@@ -135,6 +139,11 @@ static esp_gmf_err_t _i2s_pdm_close(esp_gmf_io_handle_t io)
     }
     esp_gmf_io_set_pos((esp_gmf_io_handle_t)io, 0);
     i2s_channel_disable(cfg->pdm_chan);
+    if (cfg->dir == ESP_GMF_IO_DIR_WRITER) {
+        // Deregister the callback registered in open, it must not keep referring to pdm_event after close
+        i2s_event_callbacks_t cbs = {0};
+        i2s_channel_register_event_callback(cfg->pdm_chan, &cbs, NULL);
+    }
     return ESP_GMF_ERR_OK;
 }
 

@@ -149,8 +149,8 @@ static const char *test_enc_format[] = {
 };
 
 static const char *mp3_http_path[] = {
-    "https://dl.espressif.com/dl/audio/gs-16b-2c-44100hz.mp3",
-    "https://dl.espressif.com/dl/audio/gs-16b-1c-44100hz.mp3",
+    "http://192.168.8.31:8008/gs-16b-2c-44100hz.mp3",
+    "http://192.168.8.31:8008/gs-16b-1c-44100hz.mp3",
 };
 
 static esp_gmf_err_t pipeline_strategy_finish_func1(esp_gmf_task_handle_t handle, uint8_t strategy_type, void *ctx, uint8_t *out_action)

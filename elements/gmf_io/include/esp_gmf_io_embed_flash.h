@@ -17,7 +17,7 @@ extern "C" {
  * @brief  Espressif embed flash configurations, if any entry is zero then the configuration will be set to default values
  */
 typedef struct {
-    int               max_files;  /*!< IO direction, reader or writer */
+    int               max_files;  /*!< Maximum number of embedded files, replaced by `max_num` of `esp_gmf_io_embed_flash_set_context` */
     const char       *name;       /*!< Name for this instance */
     esp_gmf_io_cfg_t  io_cfg;     /*!< IO configuration for task and buffer */
 } embed_flash_io_cfg_t;

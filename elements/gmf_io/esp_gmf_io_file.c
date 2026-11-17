@@ -102,6 +102,8 @@ static esp_gmf_err_t _file_open(esp_gmf_io_handle_t io)
         if (info.pos > 0) {
             if (fseek(file_io->file, info.pos, SEEK_SET) != 0) {
                 ESP_LOGE(TAG, "Seek failed, err: %s, pos: %lld", strerror(errno), info.pos);
+                fclose(file_io->file);
+                file_io->file = NULL;
                 return ESP_GMF_ERR_FAIL;
             }
         }
@@ -117,7 +119,7 @@ static esp_gmf_err_t _file_open(esp_gmf_io_handle_t io)
     }
     if (file_io->cache_size > 0) {
         file_io->cache = heap_caps_malloc(file_io->cache_size, file_io->cache_caps);
-        ESP_GMF_MEM_VERIFY(TAG, file_io->cache, { fclose(file_io->file); return ESP_GMF_ERR_MEMORY_LACK;}, "file stream cache", file_io->cache_size);
+        ESP_GMF_MEM_VERIFY(TAG, file_io->cache, { fclose(file_io->file); file_io->file = NULL; return ESP_GMF_ERR_MEMORY_LACK;}, "file stream cache", file_io->cache_size);
         setvbuf(file_io->file, (char *)file_io->cache, _IOFBF, file_io->cache_size);
         ESP_LOGD(TAG, "File_io cache: %p, size: %d, caps: 0x%x", file_io->cache, file_io->cache_size, file_io->cache_caps);
     }

@@ -103,10 +103,9 @@ typedef struct {
 esp_gmf_err_t esp_gmf_io_http_init(http_io_cfg_t *config, esp_gmf_io_handle_t *io);
 
 /**
- * @brief  Reset http information.
+ * @brief  Reset HTTP I/O state
  *
- *         This function can be used in event_handler of http IO.
- *         User can call this function to connect to next track in playlist when he/she gets `HTTP_STREAM_FINISH_TRACK` event
+ * @note  Reserved reset hook for HTTP I/O, currently a no-op that only validates the handle
  *
  * @param  handle  The http IO handle
  *

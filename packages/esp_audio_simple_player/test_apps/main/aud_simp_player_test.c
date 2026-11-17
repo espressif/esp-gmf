@@ -57,10 +57,10 @@ static const char *dec_file_path[] = {
     "file://sdcard/test.m4a",
     "file://sdcard/test.aac",
     "file://sdcard/test.amr",
-    "https://dl.espressif.com/dl/audio/gs-16b-2c-44100hz.mp3",
+    "http://192.168.8.31:8008/gs-16b-2c-44100hz.mp3",
     "file://sdcard/test.flac",
     "file://sdcard/test.wav",
-    "https://dl.espressif.com/dl/audio/gs-16b-2c-44100hz.ts",
+    "http://192.168.8.31:8008/gs-16b-2c-44100hz.ts",
     "file://sdcard/test.ts",
     "file://sdcard/test.unknown",
 };

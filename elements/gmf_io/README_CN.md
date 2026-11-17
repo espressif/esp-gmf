@@ -31,6 +31,6 @@ idf.py create-project-from-example "espressif/gmf_examples=0.7.0:pipeline_play_e
 
 ```shell
 cd pipeline_play_embed_music
-idf.py set-target esp32s3`
+idf.py set-target esp32s3
 idf.py -p YOUR_PORT flash monitor
 ```

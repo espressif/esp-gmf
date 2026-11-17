@@ -56,16 +56,17 @@ static esp_gmf_err_t _embed_flash_open(esp_gmf_io_handle_t io)
         ESP_LOGE(TAG, "No _ in file name, %s", uri);
         return ESP_GMF_ERR_FAIL;
     }
-    *temp = 0;
-    temp = strrchr(uri, '/');
-    if (temp == NULL) {
+    // Locate the last '/' before the '_' without modifying the stored URI
+    while (temp > uri && *(temp - 1) != '/') {
+        temp--;
+    }
+    if (temp == uri) {
         ESP_LOGE(TAG, "The file name is incorrect!, %s", uri);
         return ESP_GMF_ERR_FAIL;
     }
-    temp++;
     int file_index = strtoul(temp, 0, 10);
     ESP_LOGI(TAG, "The read item is %d, %s", file_index, uri);
-    if (embed_flash->max_files < file_index) {
+    if (file_index < 0 || file_index >= embed_flash->max_files) {
         ESP_LOGE(TAG, "The file index is out of range, %d", file_index);
         return ESP_GMF_ERR_FAIL;
     }
