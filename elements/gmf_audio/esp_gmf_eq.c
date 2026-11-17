@@ -506,7 +506,8 @@ esp_gmf_err_t esp_gmf_eq_get_para(esp_gmf_element_handle_t handle, uint8_t idx, 
     esp_gmf_eq_t *eq = (esp_gmf_eq_t *)handle;
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);
-    if (eq->eq_hd) {
+    /* Pending reopen means cfg holds the latest values (set_para only updates cfg then) */
+    if (eq->eq_hd && !eq->need_reopen) {
         esp_ae_err_t ae_ret = esp_ae_eq_get_filter_para(eq->eq_hd, idx, para);
         ESP_GMF_RET_ON_ERROR(TAG, ae_ret, {ret = eq_map_ae_error(ae_ret); goto __eq_get_para_exit;},
                              "Equalize get error %d", ae_ret);

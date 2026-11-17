@@ -416,12 +416,14 @@ __fail:
     return ret;
 }
 
-static esp_gmf_err_t reverb_set_float_param(esp_gmf_element_handle_t handle, esp_ae_reverb_handle_t reverb_hd,
+static esp_gmf_err_t reverb_set_float_param(esp_gmf_element_handle_t handle,
                                             esp_ae_err_t (*set_fn)(esp_ae_reverb_handle_t, float),
                                             float value, float *cfg_field)
 {
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);
+    // Read the AE handle under the lock so close/reopen cannot free or replace it meanwhile
+    esp_ae_reverb_handle_t reverb_hd = ((esp_gmf_reverb_t *)handle)->reverb_hd;
     if (reverb_hd) {
         esp_ae_err_t ae_ret = set_fn(reverb_hd, value);
         if (ae_ret != ESP_AE_ERR_OK) {
@@ -435,19 +437,21 @@ __exit:
     return ret;
 }
 
-static esp_gmf_err_t reverb_get_float_param(esp_gmf_element_handle_t handle, esp_ae_reverb_handle_t reverb_hd,
+static esp_gmf_err_t reverb_get_float_param(esp_gmf_element_handle_t handle,
                                             esp_ae_err_t (*get_fn)(esp_ae_reverb_handle_t, float *),
-                                            float cfg_value, float *out)
+                                            const float *cfg_value, float *out)
 {
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);
+    // Read the AE handle and the configuration value under the lock to avoid racing close/reopen
+    esp_ae_reverb_handle_t reverb_hd = ((esp_gmf_reverb_t *)handle)->reverb_hd;
     if (reverb_hd) {
         esp_ae_err_t ae_ret = get_fn(reverb_hd, out);
         if (ae_ret != ESP_AE_ERR_OK) {
             ret = ESP_GMF_ERR_FAIL;
         }
     } else {
-        *out = cfg_value;
+        *out = *cfg_value;
     }
     esp_gmf_oal_mutex_unlock(ESP_GMF_ELEMENT_GET(handle)->lock);
     return ret;
@@ -458,8 +462,7 @@ esp_gmf_err_t esp_gmf_reverb_set_room_size(esp_gmf_element_handle_t handle, floa
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_ae_reverb_cfg_t *cfg = (esp_ae_reverb_cfg_t *)OBJ_GET_CFG(handle);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_FAIL);
-    return reverb_set_float_param(handle, ((esp_gmf_reverb_t *)handle)->reverb_hd,
-                                  esp_ae_reverb_set_room_size, room_size, &cfg->reverb_para.room_size);
+    return reverb_set_float_param(handle, esp_ae_reverb_set_room_size, room_size, &cfg->reverb_para.room_size);
 }
 
 esp_gmf_err_t esp_gmf_reverb_get_room_size(esp_gmf_element_handle_t handle, float *room_size)
@@ -469,8 +472,7 @@ esp_gmf_err_t esp_gmf_reverb_get_room_size(esp_gmf_element_handle_t handle, floa
     ESP_GMF_NULL_CHECK(TAG, room_size, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_ae_reverb_cfg_t *cfg = (esp_ae_reverb_cfg_t *)OBJ_GET_CFG(handle);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_FAIL);
-    return reverb_get_float_param(handle, ((esp_gmf_reverb_t *)handle)->reverb_hd,
-                                  esp_ae_reverb_get_room_size, cfg->reverb_para.room_size, room_size);
+    return reverb_get_float_param(handle, esp_ae_reverb_get_room_size, &cfg->reverb_para.room_size, room_size);
 }
 
 esp_gmf_err_t esp_gmf_reverb_set_damping(esp_gmf_element_handle_t handle, float damping)
@@ -478,8 +480,7 @@ esp_gmf_err_t esp_gmf_reverb_set_damping(esp_gmf_element_handle_t handle, float 
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_ae_reverb_cfg_t *cfg = (esp_ae_reverb_cfg_t *)OBJ_GET_CFG(handle);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_FAIL);
-    return reverb_set_float_param(handle, ((esp_gmf_reverb_t *)handle)->reverb_hd,
-                                  esp_ae_reverb_set_damping, damping, &cfg->reverb_para.damping);
+    return reverb_set_float_param(handle, esp_ae_reverb_set_damping, damping, &cfg->reverb_para.damping);
 }
 
 esp_gmf_err_t esp_gmf_reverb_get_damping(esp_gmf_element_handle_t handle, float *damping)
@@ -489,8 +490,7 @@ esp_gmf_err_t esp_gmf_reverb_get_damping(esp_gmf_element_handle_t handle, float 
     ESP_GMF_NULL_CHECK(TAG, damping, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_ae_reverb_cfg_t *cfg = (esp_ae_reverb_cfg_t *)OBJ_GET_CFG(handle);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_FAIL);
-    return reverb_get_float_param(handle, ((esp_gmf_reverb_t *)handle)->reverb_hd,
-                                  esp_ae_reverb_get_damping, cfg->reverb_para.damping, damping);
+    return reverb_get_float_param(handle, esp_ae_reverb_get_damping, &cfg->reverb_para.damping, damping);
 }
 
 esp_gmf_err_t esp_gmf_reverb_set_wet_level(esp_gmf_element_handle_t handle, float wet_level)
@@ -498,8 +498,7 @@ esp_gmf_err_t esp_gmf_reverb_set_wet_level(esp_gmf_element_handle_t handle, floa
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_ae_reverb_cfg_t *cfg = (esp_ae_reverb_cfg_t *)OBJ_GET_CFG(handle);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_FAIL);
-    return reverb_set_float_param(handle, ((esp_gmf_reverb_t *)handle)->reverb_hd,
-                                  esp_ae_reverb_set_wet_level, wet_level, &cfg->reverb_para.wet_level);
+    return reverb_set_float_param(handle, esp_ae_reverb_set_wet_level, wet_level, &cfg->reverb_para.wet_level);
 }
 
 esp_gmf_err_t esp_gmf_reverb_get_wet_level(esp_gmf_element_handle_t handle, float *wet_level)
@@ -509,8 +508,7 @@ esp_gmf_err_t esp_gmf_reverb_get_wet_level(esp_gmf_element_handle_t handle, floa
     ESP_GMF_NULL_CHECK(TAG, wet_level, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_ae_reverb_cfg_t *cfg = (esp_ae_reverb_cfg_t *)OBJ_GET_CFG(handle);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_FAIL);
-    return reverb_get_float_param(handle, ((esp_gmf_reverb_t *)handle)->reverb_hd,
-                                  esp_ae_reverb_get_wet_level, cfg->reverb_para.wet_level, wet_level);
+    return reverb_get_float_param(handle, esp_ae_reverb_get_wet_level, &cfg->reverb_para.wet_level, wet_level);
 }
 
 esp_gmf_err_t esp_gmf_reverb_set_dry_level(esp_gmf_element_handle_t handle, float dry_level)
@@ -518,8 +516,7 @@ esp_gmf_err_t esp_gmf_reverb_set_dry_level(esp_gmf_element_handle_t handle, floa
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_ae_reverb_cfg_t *cfg = (esp_ae_reverb_cfg_t *)OBJ_GET_CFG(handle);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_FAIL);
-    return reverb_set_float_param(handle, ((esp_gmf_reverb_t *)handle)->reverb_hd,
-                                  esp_ae_reverb_set_dry_level, dry_level, &cfg->reverb_para.dry_level);
+    return reverb_set_float_param(handle, esp_ae_reverb_set_dry_level, dry_level, &cfg->reverb_para.dry_level);
 }
 
 esp_gmf_err_t esp_gmf_reverb_get_dry_level(esp_gmf_element_handle_t handle, float *dry_level)
@@ -529,8 +526,7 @@ esp_gmf_err_t esp_gmf_reverb_get_dry_level(esp_gmf_element_handle_t handle, floa
     ESP_GMF_NULL_CHECK(TAG, dry_level, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_ae_reverb_cfg_t *cfg = (esp_ae_reverb_cfg_t *)OBJ_GET_CFG(handle);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_FAIL);
-    return reverb_get_float_param(handle, ((esp_gmf_reverb_t *)handle)->reverb_hd,
-                                  esp_ae_reverb_get_dry_level, cfg->reverb_para.dry_level, dry_level);
+    return reverb_get_float_param(handle, esp_ae_reverb_get_dry_level, &cfg->reverb_para.dry_level, dry_level);
 }
 
 esp_gmf_err_t esp_gmf_reverb_set_pre_delay_ms(esp_gmf_element_handle_t handle, uint16_t pre_delay_ms)

@@ -231,8 +231,8 @@ esp_gmf_err_t esp_gmf_audio_param_get_fade(esp_gmf_element_handle_t self, bool *
 /**
  * @brief  Helper wrapper for fade in and fade out setting
  */
-#define esp_gmf_audio_param_set_fade_in(self)   esp_gmf_audio_param_set_fade(self, true);
-#define esp_gmf_audio_param_set_fade_out(self)  esp_gmf_audio_param_set_fade(self, false);
+#define esp_gmf_audio_param_set_fade_in(self)   esp_gmf_audio_param_set_fade(self, true)
+#define esp_gmf_audio_param_set_fade_out(self)  esp_gmf_audio_param_set_fade(self, false)
 
 #ifdef __cplusplus
 }

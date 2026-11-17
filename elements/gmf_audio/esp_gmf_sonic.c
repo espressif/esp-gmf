@@ -125,6 +125,10 @@ static esp_gmf_job_err_t esp_gmf_sonic_close(esp_gmf_element_handle_t self, void
         sonic->sonic_hd = NULL;
     }
     esp_gmf_oal_mutex_unlock(ESP_GMF_ELEMENT_GET(self)->lock);
+    // Drop the stream state so that the next open starts a fresh stream
+    memset(&sonic->in_data_hd, 0, sizeof(esp_ae_sonic_in_data_t));
+    memset(&sonic->out_data_hd, 0, sizeof(esp_ae_sonic_out_data_t));
+    sonic->is_done = false;
     sonic->cur_pts = 0;
     return ESP_GMF_ERR_OK;
 }
@@ -334,38 +338,49 @@ static esp_gmf_err_t _load_sonic_methods_func(esp_gmf_element_handle_t handle)
     esp_gmf_err_t ret = esp_gmf_args_desc_append_with_constraint(
         &set_args, AMETHOD_ARG(SONIC, SET_SPEED, SPEED), ESP_GMF_ARGS_TYPE_FLOAT,
         sizeof(float), 0, &s_sonic_scale_constraint);
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, {return ret;}, "Failed to append argument");
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, {goto __fail;}, "Failed to append argument");
     ret = esp_gmf_method_append_with_info(&method, AMETHOD(SONIC, SET_SPEED),
                                           __sonic_set_speed, set_args,
                                           AMETHOD(SONIC, GET_SPEED), true);
-    ESP_GMF_RET_ON_ERROR(TAG, ret, {return ret;}, "Failed to register %s method", AMETHOD(SONIC, SET_SPEED));
+    ESP_GMF_RET_ON_ERROR(TAG, ret, {goto __fail;}, "Failed to register %s method", AMETHOD(SONIC, SET_SPEED));
 
     ret = esp_gmf_args_desc_copy(set_args, &get_args);
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, {return ret;}, "Failed to copy argument");
+    set_args = NULL;
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, {goto __fail;}, "Failed to copy argument");
     ret = esp_gmf_method_append_with_info(&method, AMETHOD(SONIC, GET_SPEED),
                                           __sonic_get_speed, get_args, NULL, true);
-    ESP_GMF_RET_ON_ERROR(TAG, ret, {return ret;}, "Failed to register %s method", AMETHOD(SONIC, GET_SPEED));
-
-    set_args = NULL;
+    ESP_GMF_RET_ON_ERROR(TAG, ret, {goto __fail;}, "Failed to register %s method", AMETHOD(SONIC, GET_SPEED));
     get_args = NULL;
+
     ret = esp_gmf_args_desc_append_with_constraint(
         &set_args, AMETHOD_ARG(SONIC, SET_PITCH, PITCH), ESP_GMF_ARGS_TYPE_FLOAT,
         sizeof(float), 0, &s_sonic_scale_constraint);
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, {return ret;}, "Failed to append argument");
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, {goto __fail;}, "Failed to append argument");
     ret = esp_gmf_method_append_with_info(&method, AMETHOD(SONIC, SET_PITCH),
                                           __sonic_set_pitch, set_args,
                                           AMETHOD(SONIC, GET_PITCH), true);
-    ESP_GMF_RET_ON_ERROR(TAG, ret, {return ret;}, "Failed to register %s method", AMETHOD(SONIC, SET_PITCH));
+    ESP_GMF_RET_ON_ERROR(TAG, ret, {goto __fail;}, "Failed to register %s method", AMETHOD(SONIC, SET_PITCH));
 
     ret = esp_gmf_args_desc_copy(set_args, &get_args);
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, {return ret;}, "Failed to copy argument");
+    set_args = NULL;
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, {goto __fail;}, "Failed to copy argument");
     ret = esp_gmf_method_append_with_info(&method, AMETHOD(SONIC, GET_PITCH),
                                           __sonic_get_pitch, get_args, NULL, true);
-    ESP_GMF_RET_ON_ERROR(TAG, ret, {return ret;}, "Failed to register %s method", AMETHOD(SONIC, GET_PITCH));
+    ESP_GMF_RET_ON_ERROR(TAG, ret, {goto __fail;}, "Failed to register %s method", AMETHOD(SONIC, GET_PITCH));
+    get_args = NULL;
 
     esp_gmf_element_t *el = (esp_gmf_element_t *)handle;
     el->method = method;
     return ESP_GMF_ERR_OK;
+__fail:
+    esp_gmf_method_destroy(method);
+    if (set_args) {
+        esp_gmf_args_desc_destroy(set_args);
+    }
+    if (get_args) {
+        esp_gmf_args_desc_destroy(get_args);
+    }
+    return ret;
 }
 
 esp_gmf_err_t esp_gmf_sonic_set_speed(esp_gmf_element_handle_t handle, float speed)
@@ -452,11 +467,12 @@ static esp_gmf_job_err_t esp_gmf_sonic_reset(esp_gmf_element_handle_t handle, vo
             ret = ESP_GMF_ERR_FAIL;
             goto __sonic_reset_exit;
         }
-        memset(&sonic->in_data_hd, 0, sizeof(esp_ae_sonic_in_data_t));
-        memset(&sonic->out_data_hd, 0, sizeof(esp_ae_sonic_out_data_t));
-        sonic->is_done = false;
-        sonic->cur_pts = 0;
     }
+    // The stream state is kept outside the AE handle, so clear it even when the handle is not open
+    memset(&sonic->in_data_hd, 0, sizeof(esp_ae_sonic_in_data_t));
+    memset(&sonic->out_data_hd, 0, sizeof(esp_ae_sonic_out_data_t));
+    sonic->is_done = false;
+    sonic->cur_pts = 0;
 __sonic_reset_exit:
     esp_gmf_oal_mutex_unlock(ESP_GMF_ELEMENT_GET(handle)->lock);
     ESP_LOGD(TAG, "Sonic reset");

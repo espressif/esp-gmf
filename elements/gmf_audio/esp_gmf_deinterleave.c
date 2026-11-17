@@ -109,6 +109,16 @@ static esp_gmf_job_err_t esp_gmf_deinterleave_process(esp_gmf_element_handle_t s
     esp_gmf_port_handle_t in_port = ESP_GMF_ELEMENT_GET(self)->in;
     esp_gmf_port_handle_t out = ESP_GMF_ELEMENT_GET(self)->out;
     esp_gmf_port_handle_t out_port = out;
+    // The out_load and out_arr arrays hold one entry per channel, so one out port is required per channel
+    for (i = 0; out_port != NULL; out_port = out_port->next) {
+        i++;
+    }
+    if (i != deinterleave->channel) {
+        ESP_LOGE(TAG, "Out port count %d mismatch with channel %d", i, deinterleave->channel);
+        return ESP_GMF_JOB_ERR_FAIL;
+    }
+    out_port = out;
+    i = 0;
     deinterleave->in_load = NULL;
     memset(deinterleave->out_load, 0, sizeof(esp_gmf_payload_t *) * deinterleave->channel);
     int samples_num = ESP_GMF_ELEMENT_GET(deinterleave)->in_attr.data_size / (deinterleave->bytes_per_sample * deinterleave->channel);

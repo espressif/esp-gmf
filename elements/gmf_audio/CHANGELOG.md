@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+- Deinterleave and interleave process now fail when the linked port count does not match the opened channel or source count
+- `esp_gmf_eq_get_para` returns pending configuration when a reopen is queued
+- Mixer process errors now release acquired in and out payloads
+- Reverb set/get helpers read the AE handle after taking the element lock
+- Sonic method loading now cleans up a partial method list on failure
+- Sonic close and reset clear stream state so a later open or rerun starts a fresh stream
+- Removed trailing semicolons from `esp_gmf_audio_param_set_fade_in` / `esp_gmf_audio_param_set_fade_out`
+
 ## v1.1.0
 
 ### Break Change
