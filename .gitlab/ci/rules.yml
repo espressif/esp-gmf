@@ -197,3 +197,17 @@
     matrix:
       - IDF_VERSION_TAG: ['release/v6.1']
         parallel: [ '1/2', '2/2' ]
+
+# Four-shard variants for heavy example builds (~22 apps) so each shard finishes
+# in ~30 min even on slower build runners.
+.matrix_template_4shard:
+  parallel:
+    matrix:
+      - IDF_VERSION_TAG: ['v5.5.3', 'release/v6.1']
+        parallel: [ '1/4', '2/4', '3/4', '4/4' ]
+
+.matrix_template_v6_1_4shard:
+  parallel:
+    matrix:
+      - IDF_VERSION_TAG: ['release/v6.1']
+        parallel: [ '1/4', '2/4', '3/4', '4/4' ]
