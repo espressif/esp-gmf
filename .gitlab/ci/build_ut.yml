@@ -149,7 +149,7 @@ build_ut_gmf_packages_esp32:
 build_ut_gmf_packages_esp32s3:
   extends:
     - .build_ut_gmf_packages
-    - .matrix_template
+    - .matrix_template_2shard
   variables:
     IDF_TARGET: esp32s3
     AUDIO_BOARD: esp32_s3_korvo_2_3
@@ -165,7 +165,7 @@ build_ut_gmf_packages_esp32p4:
 build_ut_gmf_packages_esp32s31:
   extends:
     - .build_ut_gmf_packages
-    - .matrix_template_v6_1
+    - .matrix_template_v6_1_2shard
   variables:
     IDF_TARGET: esp32s31
     AUDIO_BOARD: esp32_s31_korvo_1

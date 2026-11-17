@@ -82,10 +82,9 @@ build_examples_esp32s3_korvo_v2:
   extends:
     - .rules:build:protected-merge-requests-pipeline
     - .build_cmake_template
-    # Use 2-shard matrix: esp32s3 example set (~22 apps) was hitting the 2h
-    # CI cap with single-shard sequential builds; splitting into 2 parallel
-    # runners brings each shard to ~1h.
-    - .matrix_template_2shard
+    # Use 4-shard matrix: esp32s3 example set (~22 apps) takes ~66 min per shard
+    # with 2 shards on audio1; 4 shards cuts build wall time to ~33 min.
+    - .matrix_template_4shard
   variables:
     IDF_TARGET: esp32s3
     AUDIO_BOARD: esp32_s3_korvo_2_3
@@ -105,9 +104,9 @@ build_examples_esp32s31:
   extends:
     - .rules:build:protected-merge-requests-pipeline
     - .build_cmake_template
-    # 2-shard, release/v6.1-only matrix: 22 s31 example apps were hitting the 2h CI
-    # cap on release/v6.1 IDF; splitting halves wall time to ~1h per shard.
-    - .matrix_template_v6_1_2shard
+    # 4-shard, release/v6.1-only matrix: 22 s31 example apps take ~55 min per
+    # shard with 2 shards on audio1; 4 shards cuts build wall time to ~28 min.
+    - .matrix_template_v6_1_4shard
   variables:
     IDF_TARGET: esp32s31
     AUDIO_BOARD: esp32_s31_korvo_1
