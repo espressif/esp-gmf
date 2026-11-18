@@ -40,7 +40,7 @@ Before building this example, ensure that the ESP-IDF environment is configured.
 ### Enter Project Directory
 
 ```bash
-cd $YOUR_ESP_ASRC_PATH/example/asrc_demo
+cd $YOUR_ESP_ASRC_PATH/examples/asrc_demo
 ```
 
 ### Set Target Chip
