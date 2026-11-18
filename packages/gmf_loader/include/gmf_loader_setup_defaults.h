@@ -150,6 +150,8 @@ esp_gmf_err_t gmf_loader_setup_ai_audio_default(esp_gmf_pool_handle_t pool);
  * @note  This function will register the muxer for the selected container type (TS, MP4, FLV, WAV, CAF, OGG)
  *        and initialize the GMF audio muxer element with the configured audio stream information.
  *        The muxer can operate in streaming mode (using databus callback) or file mode (using file writer).
+ *        The default muxer interface is registered on the first setup and released when
+ *        `gmf_loader_teardown_audio_muxer_default()` brings the setup count back to 0.
  *
  * @param[in]  pool  Handle to the GMF pool
  *
@@ -173,14 +175,16 @@ esp_gmf_err_t gmf_loader_setup_audio_muxer_default(esp_gmf_pool_handle_t pool);
  * @return
  *       - ESP_GMF_ERR_OK             Success
  *       - ESP_GMF_ERR_INVALID_ARG    Invalid argument
- *       - ESP_GMF_ERR_INVALID_STATE  AI audio context is NULL
+ *       - ESP_GMF_ERR_INVALID_STATE  AI audio is not initialized
  */
 esp_gmf_err_t gmf_loader_teardown_ai_audio_default(esp_gmf_pool_handle_t pool);
 
 /**
  * @brief  Cleans up and releases resources used by audio muxer elements
  *
- * @note  Currently does nothing. Actual cleanup is handled by `esp_gmf_pool_deinit()`
+ * @note  Unregisters the default muxer interface when the setup count reaches 0.
+ *        A teardown with nothing registered logs a warning and returns success.
+ *        Element resources are destroyed by `esp_gmf_pool_deinit()`.
  *
  * @param[in]  pool  Handle to the GMF pool
  *
@@ -293,6 +297,10 @@ esp_gmf_err_t gmf_loader_teardown_misc_default(esp_gmf_pool_handle_t pool);
  *
  * @param[in]  pool  Handle to the GMF pool where elements will be registered
  *
+ * @note  If a module fails, modules already set up by this call are torn down
+ *        before the error is returned. Elements already registered in the pool
+ *        stay there until `esp_gmf_pool_deinit()`.
+ *
  * @return
  *       - ESP_GMF_ERR_OK           Success
  *       - ESP_GMF_ERR_MEMORY_LACK  Memory allocation failed
@@ -304,11 +312,16 @@ esp_gmf_err_t gmf_loader_setup_all_defaults(esp_gmf_pool_handle_t pool);
  * @brief  Calls each module's teardown function to clean up and release resources from the underlying libraries
  *         The element resources are still destroyed by esp_gmf_pool_deinit
  *
+ * @note  Teardown continues when one module fails. `ESP_GMF_ERR_INVALID_STATE` from a
+ *        module that was not initialized is ignored. Any other error is logged, and
+ *        the first one is returned.
+ *
  * @param[in]  pool  Handle to the GMF pool
  *
  * @return
  *       - ESP_GMF_ERR_OK           Success
  *       - ESP_GMF_ERR_INVALID_ARG  Invalid argument
+ *       - Others                   First teardown error from a module
  */
 esp_gmf_err_t gmf_loader_teardown_all_defaults(esp_gmf_pool_handle_t pool);
 

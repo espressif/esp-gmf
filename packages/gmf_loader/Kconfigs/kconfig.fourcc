@@ -8,27 +8,27 @@
 #####################################################################
 config FOURCC_H263
     hex
-    default 0x48323633     # H263: H263
+    default 0x33363248     # H263: H263
 
 config FOURCC_H264
     hex
-    default 0x48323634     # H264: H264 with start code
+    default 0x34363248     # H264: H264 with start code
 
 config FOURCC_AVC1
     hex
-    default 0x41564331     # AVC1: H264 without start code
+    default 0x31435641     # AVC1: H264 without start code
 
 config FOURCC_H265
     hex
-    default 0x48323635     # H265: HEVC
+    default 0x35363248     # H265: HEVC
 
 config FOURCC_VP8
     hex
-    default 0x56503820     # VP8: VP8
+    default 0x20385056     # VP8: VP8
 
 config FOURCC_MJPG
     hex
-    default 0x4D4A5047     # MJPG: Motion-JPEG
+    default 0x47504A4D     # MJPG: Motion-JPEG
 
 #####################################################################
 #                         RGB Pixel Formats                           #

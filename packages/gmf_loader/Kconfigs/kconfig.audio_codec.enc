@@ -159,7 +159,7 @@ config GMF_AUDIO_CODEC_INIT_ENCODER
         config GMF_AUDIO_CODEC_ENC_AAC_BITRATE
             int "AAC Encoder Bitrate (bps)"
             default 90000
-            range 12000 160000
+            range 12000 320000
             help
                 Support bitrate (bps) range for mono stream:
                 | Sample Rate (Hz) | Bitrate Range (bps) |
@@ -247,7 +247,7 @@ config GMF_AUDIO_CODEC_INIT_ENCODER
         config GMF_AUDIO_CODEC_ENC_OPUS_BITRATE
             int "OPUS Encoder Bitrate (bps)"
             default 90000
-            range 60000 510000
+            range 6000 510000
             help
                 Suggest bitrate(Kbps) range on mono stream:
                 | frame_duration(ms)|    2.5    |     5     |    10    |    20    |    40    |    60    |    80    |   100    |   120    |

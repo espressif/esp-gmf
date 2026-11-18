@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+- Fixed the AAC encoder bitrate maximum (320000 bps) and the Opus encoder bitrate minimum (6000 bps)
+- Fixed H263, H264, AVC1, H265, VP8, and MJPG FOURCC defaults to little-endian packing
+- Fixed AI audio setup so a failed first call releases its context and a later call can retry
+- Fixed audio and video codec setup so a failed registration is rolled back, and teardown is skipped when nothing is registered
+- Roll back modules already set up by `gmf_loader_setup_all_defaults` when a later module fails
+- Release the audio encoder if decoder setup fails, and keep an audio muxer setup count so a failed setup drops only that registration
+- Continue `gmf_loader_teardown_all_defaults` after a module error, and ignore AI audio that was never initialized
+
 ## v1.1.1
 
 ### Features

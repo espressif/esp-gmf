@@ -644,7 +644,10 @@ class IdfPytestEmbedded:
                 return _item.callspec.params.get('config', DEFAULT_SDKCONFIG)  # type: ignore
             return DEFAULT_SDKCONFIG
 
-        items.sort(key=lambda x: (os.path.dirname(x.path), _get_param_config(x)))
+        # Reverse alphabetical order keeps configs of the same app adjacent while
+        # placing `gmf_*` packages alongside `esp_player` in shard 1 (~27m) and
+        # the remaining `esp_*` packages in shard 2 (~33m), avoiding a 51m vs 9m split.
+        items.sort(key=lambda x: (os.path.dirname(x.path), _get_param_config(x)), reverse=True)
 
         # set default timeout 10 minutes for each case
         for item in items:

@@ -3,8 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-import os
-
 from pytest_embedded import Dut
 
 # Upper bounds from the component README worst-case round-trip errors at N=512
@@ -13,8 +11,14 @@ ROUNDTRIP_MAX_ERR = 183
 HP_ROUNDTRIP_MAX_ERR = 39
 
 
-@pytest.mark.esp32s3
-@pytest.mark.esp32p4
+@pytest.mark.parametrize('target', ['esp32s3', 'esp32p4', 'esp32s31'], indirect=True)
+@pytest.mark.parametrize(
+    'config',
+    [
+        'default',
+    ],
+    indirect=True,
+)
 def test_fft_spectrum_print(dut: Dut) -> None:
     res = dut.expect(r'Round-trip peak error after scaling by N/4: (\d+)', timeout=120)
     err = int(res.group(1).decode())
