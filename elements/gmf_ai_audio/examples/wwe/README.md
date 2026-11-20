@@ -5,7 +5,7 @@
 
 ## Example Brief
 
-This example demonstrates how to use the `AFE element` for wake word detection, voice activity detection (VAD), and command word recognition. Features are configured via macro definitions in [main.c](./main/main.c) to achieve different application combinations.
+This example demonstrates how to use the `AFE element` for wake word detection, voice activity detection (VAD), and command word recognition. Features are configured via Kconfig options (menuconfig), from which [main.c](./main/main.c) derives its feature macros, to achieve different application combinations.
 
 ### Typical Scenarios
 
@@ -39,7 +39,7 @@ This example supports IDF release/v5.4 (>= v5.4.3) and release/v5.5 (>= v5.5.2).
 
 ### Software Requirements
 
-- When `VOICE2FILE` is enabled, ensure the SD card is correctly installed; when `WAKENET_ENABLE` is enabled, say the wake word first then the command word
+- When `VOICE2FILE` is enabled, ensure the SD card is correctly installed; when wake word recognition is enabled, say the wake word first then the command word
 
 ## Build and Flash
 
@@ -111,7 +111,7 @@ idf.py bmgr -b 10
 idf.py bmgr -b esp32_s3_korvo_2_3
 ```
 
-  On first invocation, the component is downloaded automatically based on the `espressif/esp_board_manager` dependency declared in `main/idf_component.yml`.
+  On first invocation, the component is downloaded automatically. `espressif/esp_board_manager` is not listed in `main/idf_component.yml`; it is pulled in as a public dependency of `espressif/gmf_app_utils`.
 
 > [!NOTE]
 > To switch to a different board supported by `esp_board_manager`, repeat the same steps with the new board name or index.
@@ -138,12 +138,13 @@ Exit the monitor with `Ctrl-]`.
 
 ### Functionality and Usage
 
-- **Macros**: In `main.c`, enable or disable features via the following macros to choose the application scenario:
-  - `VOICE2FILE`: Save audio between VAD start and VAD end as a file
-  - `WAKENET_ENABLE`: Enable wake word recognition
-  - `VAD_ENABLE`: Enable voice activity detection
-  - `VCMD_ENABLE`: Enable command word recognition
-- **Run requirements**: When `VOICE2FILE` is enabled ensure the SD card is correctly installed; when `WAKENET_ENABLE` is enabled say the wake word first then the command word, or disable wake word to use commands directly
+- **Configuration**: Features are selected with the `gmf_loader` Kconfig options in menuconfig; `main.c` derives `WAKENET_ENABLE`, `VCMD_ENABLE` and `WITH_AFE` from them, so do not edit those macros directly:
+  - `CONFIG_GMF_AI_AUDIO_INIT_AFE`: Use the `ai_afe` element (wake word, VAD and command word). When disabled, the standalone `ai_wn` element (`CONFIG_GMF_AI_AUDIO_INIT_WN`) is used for wake word detection only
+  - `CONFIG_GMF_AI_AUDIO_WAKEUP_ENABLE` (AFE) or `CONFIG_GMF_AI_AUDIO_INIT_WN` (standalone WakeNet): Enable wake word recognition (`WAKENET_ENABLE`)
+  - `CONFIG_GMF_AI_AUDIO_AFE_VAD_ENABLE`: Enable voice activity detection in the AFE
+  - `CONFIG_GMF_AI_AUDIO_VOICE_COMMAND_ENABLE`: Enable command word recognition (`VCMD_ENABLE`)
+  - `VOICE2FILE`: The only feature macro edited in `main.c` (default `false`, available on chips with an SDMMC host and with AFE enabled); saves audio between VAD start and VAD end as a file
+- **Run requirements**: When `VOICE2FILE` is enabled ensure the SD card is correctly installed; when wake word recognition is enabled say the wake word first then the command word, or disable wake word to use commands directly
 - **Results**: The serial console prints detected events; when `VOICE2FILE` is enabled, recordings are saved to the SD card with filenames `16k_16bit_1ch_{idx}.pcm`
 
 ### Log Output
@@ -201,7 +202,7 @@ I (10118) AI_AUDIO_WWE: WAKEUP_END
 
 ### Wake Word Not Detected
 
-- Ensure `WAKENET_ENABLE` is set to `true`
+- Ensure wake word recognition is enabled in menuconfig (`CONFIG_GMF_AI_AUDIO_WAKEUP_ENABLE`, or `CONFIG_GMF_AI_AUDIO_INIT_WN` for the standalone WakeNet element)
 - Verify that the model files are correctly loaded
 - Check if the channel configuration matches the hardware
 
@@ -213,7 +214,7 @@ I (10118) AI_AUDIO_WWE: WAKEUP_END
 
 ### Task Watchdog Timeout
 
-- Ensure `esp_afe_manager_cfg_t.feed_task_setting.core` and `esp_afe_manager_cfg_t.fetch_task_setting.core` are set to different CPU cores
+- Ensure `CONFIG_GMF_AI_AUDIO_FEED_TASK_CORE_ID` and `CONFIG_GMF_AI_AUDIO_FETCH_TASK_CORE_ID` are set to different CPU cores
 - Allocate tasks on the core where the timeout occurs appropriately
 
 ## Technical Support

@@ -11,6 +11,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "esp_err.h"
@@ -58,12 +59,15 @@ static const char *TAG = "AI_AUDIO_WWE";
 
 #if WITH_AFE == true
 static bool speeching = false;
-static bool wakeup    = false;
+static bool wakeup = false;
 #endif  /* WITH_AFE == true */
 static EventGroupHandle_t g_event_group = NULL;
 #if WITH_AFE == true
-static esp_gmf_element_handle_t g_afe   = NULL;
+static esp_gmf_element_handle_t g_afe = NULL;
 #endif  /* WITH_AFE == true */
+/* Guards g_afe/g_event_group against app_main's teardown: a plain NULL check races the free */
+static StaticSemaphore_t g_cmd_lock_buf;
+static SemaphoreHandle_t g_cmd_lock = NULL;
 
 static uint8_t count_codec_label_channels(const char *label)
 {
@@ -308,12 +312,14 @@ static int keep_awake(int argc, char **argv)
         arg_print_errors(stderr, keep_args.end, argv[0]);
         return ESP_FAIL;
     }
+    xSemaphoreTake(g_cmd_lock, portMAX_DELAY);
     if (g_afe) {
         esp_gmf_afe_keep_awake(g_afe, keep_args.keep->ival[0]);
         printf("Keep awake: %d\n", keep_args.keep->ival[0]);
     } else {
         ESP_LOGE(TAG, "AFE not found");
     }
+    xSemaphoreGive(g_cmd_lock);
     return ESP_OK;
 }
 
@@ -329,20 +335,31 @@ static int trigger(int argc, char **argv)
         arg_print_errors(stderr, trigger_args.end, argv[0]);
         return ESP_FAIL;
     }
+    xSemaphoreTake(g_cmd_lock, portMAX_DELAY);
     if (g_afe) {
         if (strcmp(trigger_args.cmd->sval[0], "wakeup") == 0) {
             esp_gmf_afe_trigger_wakeup(g_afe);
         } else if (strcmp(trigger_args.cmd->sval[0], "sleep") == 0) {
             esp_gmf_afe_trigger_sleep(g_afe);
         }
+    } else {
+        ESP_LOGE(TAG, "AFE not found");
     }
+    xSemaphoreGive(g_cmd_lock);
     return 0;
 }
 #endif  /* WITH_AFE == true */
 
 static int quit(int argc, char **argv)
 {
-    xEventGroupSetBits(g_event_group, QUIT_CMD_FOUND);
+    /* Console commands stay registered after the demo tears down and deletes the event group */
+    xSemaphoreTake(g_cmd_lock, portMAX_DELAY);
+    if (g_event_group == NULL) {
+        ESP_LOGW(TAG, "Demo already finished");
+    } else {
+        xEventGroupSetBits(g_event_group, QUIT_CMD_FOUND);
+    }
+    xSemaphoreGive(g_cmd_lock);
     return 0;
 }
 
@@ -400,6 +417,7 @@ void app_main(void)
     }
 #endif  /* VOICE2FILE == true && WITH_AFE == true */
     g_event_group = xEventGroupCreate();
+    g_cmd_lock = xSemaphoreCreateMutexStatic(&g_cmd_lock_buf);
 
     esp_gmf_pool_handle_t pool = NULL;
     esp_gmf_pool_init(&pool);
@@ -464,6 +482,11 @@ void app_main(void)
     }
 
 __quit:
+    xSemaphoreTake(g_cmd_lock, portMAX_DELAY);
+#if WITH_AFE == true
+    /* Console commands stay registered after teardown, stop them from using the AFE element before it is freed */
+    g_afe = NULL;
+#endif  /* WITH_AFE == true */
     if (pipe) {
         esp_gmf_pipeline_stop(pipe);
         esp_gmf_pipeline_destroy(pipe);
@@ -493,5 +516,6 @@ __quit:
         vEventGroupDelete(g_event_group);
         g_event_group = NULL;
     }
+    xSemaphoreGive(g_cmd_lock);
     ESP_LOGW(TAG, "Wake word engine demo finished");
 }

@@ -5,7 +5,7 @@
 
 ## 例程简介
 
-本例程介绍使用 `AFE element` 进行唤醒词、人声检测和命令词检测的方法，并通过 [main.c](./main/main.c) 中的宏定义配置功能，实现不同的应用组合。
+本例程介绍使用 `AFE element` 进行唤醒词、人声检测和命令词检测的方法，并通过 Kconfig（menuconfig）选项配置功能（[main.c](./main/main.c) 中的功能宏由这些选项派生），实现不同的应用组合。
 
 ### 典型场景
 
@@ -39,7 +39,7 @@ graph
 
 ### 软件要求
 
-- 若启用 `VOICE2FILE`，请确保 SD 卡已正确安装；若启用 `WAKENET_ENABLE`，需先说出唤醒词再说命令词
+- 若启用 `VOICE2FILE`，请确保 SD 卡已正确安装；若启用唤醒词识别，需先说出唤醒词再说命令词
 
 ## 编译和下载
 
@@ -111,7 +111,7 @@ idf.py bmgr -b 10
 idf.py bmgr -b esp32_s3_korvo_2_3
 ```
 
-  首次执行 `idf.py bmgr` 时，组件会根据本工程 `main/idf_component.yml` 中声明的 `espressif/esp_board_manager` 依赖自动下载。
+  首次执行 `idf.py bmgr` 时，组件会自动下载。`espressif/esp_board_manager` 并未在本工程 `main/idf_component.yml` 中直接声明，而是作为 `espressif/gmf_app_utils` 的公共依赖被引入。
 
 > [!NOTE]
 > 如果切换为其他 `esp_board_manager` 支持的开发板，请按相同步骤执行并替换板型名称/索引。
@@ -138,12 +138,13 @@ idf.py -p PORT flash monitor
 
 ### 功能和用法
 
-- **宏定义**：在 `main.c` 中通过以下宏启用或禁用功能，选择对应应用场景：
-  - `VOICE2FILE`：将 VAD 开始到 VAD 结束之间的音频保存为文件
-  - `WAKENET_ENABLE`：唤醒词识别使能
-  - `VAD_ENABLE`：人声检测使能
-  - `VCMD_ENABLE`：命令词检测使能
-- **运行要求**：若启用 `VOICE2FILE` 请确保 SD 卡已正确安装；若启用 `WAKENET_ENABLE` 需先说出唤醒词再说命令词，关闭唤醒则可直接说命令词
+- **功能配置**：通过 menuconfig 中 `gmf_loader` 的 Kconfig 选项选择功能；`main.c` 中的 `WAKENET_ENABLE`、`VCMD_ENABLE` 和 `WITH_AFE` 由这些选项派生，请勿直接修改：
+  - `CONFIG_GMF_AI_AUDIO_INIT_AFE`：使用 `ai_afe` 元素（唤醒词、人声检测和命令词）。关闭时使用独立的 `ai_wn` 元素（`CONFIG_GMF_AI_AUDIO_INIT_WN`），仅做唤醒词检测
+  - `CONFIG_GMF_AI_AUDIO_WAKEUP_ENABLE`（AFE）或 `CONFIG_GMF_AI_AUDIO_INIT_WN`（独立 WakeNet）：唤醒词识别使能（`WAKENET_ENABLE`）
+  - `CONFIG_GMF_AI_AUDIO_AFE_VAD_ENABLE`：AFE 人声检测使能
+  - `CONFIG_GMF_AI_AUDIO_VOICE_COMMAND_ENABLE`：命令词检测使能（`VCMD_ENABLE`）
+  - `VOICE2FILE`：唯一需要在 `main.c` 中修改的功能宏（默认 `false`，仅在支持 SDMMC host 的芯片且启用 AFE 时可用），将 VAD 开始到 VAD 结束之间的音频保存为文件
+- **运行要求**：若启用 `VOICE2FILE` 请确保 SD 卡已正确安装；若启用唤醒词识别需先说出唤醒词再说命令词，关闭唤醒则可直接说命令词
 - **查看结果**：串口会打印检测到的事件日志；若启用 `VOICE2FILE`，录音文件将保存到 SD 卡，文件名格式为 `16k_16bit_1ch_{idx}.pcm`
 
 ### 日志输出
@@ -201,7 +202,7 @@ I (10118) AI_AUDIO_WWE: WAKEUP_END
 
 ### 无法检测唤醒词
 
-- 确保 `WAKENET_ENABLE` 设置为 `true`
+- 确保已在 menuconfig 中启用唤醒词识别（`CONFIG_GMF_AI_AUDIO_WAKEUP_ENABLE`，或独立 WakeNet 元素的 `CONFIG_GMF_AI_AUDIO_INIT_WN`）
 - 检查模型文件是否正确加载
 - 确认配置的通道顺序是否符合硬件实际
 
@@ -213,7 +214,7 @@ I (10118) AI_AUDIO_WWE: WAKEUP_END
 
 ### Task Watch Dog
 
-- 确保 `esp_afe_manager_cfg_t.feed_task_setting.core` 和 `esp_afe_manager_cfg_t.fetch_task_setting.core` 配置在不同的 CPU 核心上
+- 确保 `CONFIG_GMF_AI_AUDIO_FEED_TASK_CORE_ID` 和 `CONFIG_GMF_AI_AUDIO_FETCH_TASK_CORE_ID` 配置在不同的 CPU 核心上
 - 将出现 `task wdt` 的核上任务合理分配
 
 ## 技术支持

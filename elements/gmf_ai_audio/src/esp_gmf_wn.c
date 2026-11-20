@@ -151,7 +151,7 @@ static esp_gmf_job_err_t gmf_wn_process(esp_gmf_audio_element_handle_t self, voi
     esp_gmf_cache_ready_for_load(gmf_wn->cache, &need_load);
     if (need_load) {
         load_ret = esp_gmf_port_acquire_in(in_port, &gmf_wn->in_load, gmf_wn->frame_len, in_port->wait_ticks);
-        ESP_GMF_PORT_ACQUIRE_IN_CHECK(TAG, load_ret, ret, { goto __quit; });
+        ESP_GMF_PORT_ACQUIRE_IN_CHECK(TAG, load_ret, ret, {goto __quit;});
         esp_gmf_cache_load(gmf_wn->cache, gmf_wn->in_load);
     }
     esp_gmf_cache_acquire(gmf_wn->cache, gmf_wn->frame_len, &cache_load);
@@ -165,8 +165,8 @@ static esp_gmf_job_err_t gmf_wn_process(esp_gmf_audio_element_handle_t self, voi
         goto __quit;
     }
     load_ret = esp_gmf_port_acquire_out(out_port, &out_load, gmf_wn->frame_len, ESP_GMF_MAX_DELAY);
+    ESP_GMF_PORT_ACQUIRE_OUT_CHECK(TAG, load_ret, ret, {goto __quit;});
     out_load->is_done = cache_load->is_done;
-    ESP_GMF_PORT_ACQUIRE_OUT_CHECK(TAG, load_ret, ret, { goto __quit; });
     if (out_load->buf_length < gmf_wn->frame_len) {
         ret = ESP_GMF_JOB_ERR_FAIL;
         ESP_LOGE(TAG, "Output buffer is not enough");

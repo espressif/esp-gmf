@@ -5,7 +5,7 @@
 
 ## 例程简介
 
-本例程使用两路 pipeline 演示 AEC 录制音频的效果。一路 pipeline 使用 File IO 读取存储在 SDCard 中的 MP3 文件，经 decoder 元素解码后进行音频效果处理，再通过 CODEC_DEV_TX IO 输出音乐；另一路 pipeline 使用 CODEC_DEV_RX IO 从 I2S 设备读取 PCM 数据，经 AEC 处理后进行音频编码，最终通过 File IO 保存为文件。
+本例程使用两路 pipeline 演示 AEC 录制音频的效果。一路 pipeline 使用 File IO 读取存储在 SDCard 中的 MP3 文件，经 decoder 元素解码后进行音频效果处理，再通过 CODEC_DEV_TX IO 输出音乐；另一路 pipeline 使用 CODEC_DEV_RX IO 从 I2S 设备读取 PCM 数据，经 AEC 处理（可选音频编码）后，通过自定义输出端口写入 PSRAM 缓冲区。录音 pipeline 不使用 File IO：20 秒录音结束、pipeline 停止后，缓冲区内容一次性写入 SDCard 文件。缓冲区按录音时长分配，超出容量的数据会被丢弃并在日志中提示。
 
 本例程支持将 AEC 处理后的音频压缩为 `AAC` 格式，通过 [main.c](./main/main.c) 中的宏 `ENCODER_ENABLE` 使能：
 
@@ -14,6 +14,7 @@
 ```
 
 - `ENCODER_ENABLE`：使能后将在录音 pipeline 中启用 `AAC` 编码器，并保存为 `aec.aac`
+- 例程自带的 `sdkconfig.defaults` 未注册编码器。使能 `ENCODER_ENABLE` 前，需在 menuconfig 中打开 `CONFIG_GMF_AUDIO_CODEC_INIT_ENCODER` 和 `CONFIG_AUDIO_ENCODER_AAC_SUPPORT`，并将默认 GMF 编码器类型选为 `CONFIG_GMF_AUDIO_CODEC_ENCODER_TYPE_AAC`，否则编译会报错
 
 ### 典型场景
 
@@ -34,8 +35,9 @@ graph TD
         A[File IO] --> B[Decoder: MP3] --> C[Audio Effects] --> D[CODEC_DEV_TX]
     end
     subgraph Path2 [AEC Recorder]
-        E[CODEC_DEV_RX] --> F[Rate_cvt] --> G[AEC] --> H[Encoder: AAC] --> I[File IO]
+        E[CODEC_DEV_RX] --> F[Rate_cvt] --> G[AEC] --> H[Encoder: AAC, optional] --> I[PSRAM buffer]
     end
+    I -.->|after stop| J[SDCard file]
 ```
 
 ### AEC 元素初始化参数说明
@@ -150,7 +152,7 @@ idf.py bmgr -b 10
 idf.py bmgr -b esp32_s3_korvo_2_3
 ```
 
-  首次执行 `idf.py bmgr` 时，组件会根据本工程 `main/idf_component.yml` 中声明的 `espressif/esp_board_manager` 依赖自动下载。
+  首次执行 `idf.py bmgr` 时，组件会自动下载。`espressif/esp_board_manager` 并未在本工程 `main/idf_component.yml` 中直接声明，而是作为 `espressif/gmf_app_utils` 的公共依赖被引入。
 
 > [!NOTE]
 > 如果切换为其他 `esp_board_manager` 支持的开发板，请按相同步骤执行并替换板型名称/索引。
@@ -178,7 +180,7 @@ idf.py -p PORT flash monitor
 ### 功能和用法
 
 - 本例程需要 SDCard 和 MP3 文件，用户需准备一份 MP3 文件并存入 SDCard 根目录（默认 `test.mp3`）
-- 编译前可通过 `main.c` 中 `ENCODER_ENABLE` 的值决定是否启用 `AAC` 编码
+- 编译前可通过 `main.c` 中 `ENCODER_ENABLE` 的值决定是否启用 `AAC` 编码（启用时还需按例程简介中的说明打开对应 menuconfig 选项）
 - 运行前请确保 SDCard 已正确安装到开发板上
 - 运行时可对开发板说话，以便后续验证 AEC 效果
 - 运行结束后可将 SDCard 中的文件导出并用软件查看录音内容：

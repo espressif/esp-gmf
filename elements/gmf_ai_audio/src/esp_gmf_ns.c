@@ -390,7 +390,7 @@ esp_gmf_err_t esp_gmf_ns_init(esp_gmf_ns_cfg_t *config, esp_gmf_obj_handle_t *ha
     obj->del_obj = gmf_ns_destroy;
 
     esp_gmf_ns_cfg_t *obj_cfg = esp_gmf_oal_calloc(1, sizeof(esp_gmf_ns_cfg_t));
-    ESP_GMF_NULL_CHECK(TAG, obj_cfg, { ret = ESP_GMF_ERR_MEMORY_LACK; goto __failed; });
+    ESP_GMF_NULL_CHECK(TAG, obj_cfg, { ret = ESP_GMF_ERR_MEMORY_LACK; goto __failed;});
     memcpy(obj_cfg, config, sizeof(esp_gmf_ns_cfg_t));
     ret = esp_gmf_obj_set_config(obj, obj_cfg, sizeof(esp_gmf_ns_cfg_t));
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto __failed, "Failed set OBJ configuration");
@@ -403,9 +403,7 @@ esp_gmf_err_t esp_gmf_ns_init(esp_gmf_ns_cfg_t *config, esp_gmf_obj_handle_t *ha
                                       ESP_GMF_PORT_TYPE_BLOCK | ESP_GMF_PORT_TYPE_BYTE, 1024);
     el_cfg.dependency = true;
     ret = esp_gmf_audio_el_init(gmf_ns, &el_cfg);
-    if (ret != ESP_GMF_ERR_OK) {
-        return ret;
-    }
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto __failed, "Failed to initialize audio element");
 
     ESP_GMF_ELEMENT_GET(gmf_ns)->ops.open = gmf_ns_open;
     ESP_GMF_ELEMENT_GET(gmf_ns)->ops.process = gmf_ns_process;

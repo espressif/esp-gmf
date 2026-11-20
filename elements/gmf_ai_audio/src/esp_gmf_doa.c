@@ -336,9 +336,7 @@ esp_gmf_err_t esp_gmf_doa_init(esp_gmf_doa_cfg_t *config, esp_gmf_obj_handle_t *
                                      ESP_GMF_PORT_TYPE_BLOCK | ESP_GMF_PORT_TYPE_BYTE, 1024);
     el_cfg.dependency = true;
     ret = esp_gmf_audio_el_init(gmf_doa, &el_cfg);
-    if (ret != ESP_GMF_ERR_OK) {
-        return ret;
-    }
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto __failed, "Failed to initialize audio element");
 
     ESP_GMF_ELEMENT_GET(gmf_doa)->ops.open = gmf_doa_open;
     ESP_GMF_ELEMENT_GET(gmf_doa)->ops.process = gmf_doa_process;
