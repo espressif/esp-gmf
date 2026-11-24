@@ -9,4 +9,7 @@ from pytest_embedded import Dut
 
 @pytest.mark.parametrize('target', ['esp32', 'esp32s3', 'esp32p4', 'esp32s31'], indirect=True)
 def test_pipeline_record_sdcard_str_detect(dut: Dut)-> None:
-    dut.expect(r'ESP_GMF_TASK: One times job is complete, del', timeout=20)
+    # STOPPED is reported only when the requested stop ends a run without a failed job and all close jobs succeed;
+    # an io_file/encoder open or write failure ends in ERROR instead
+    dut.expect(r'REC_SDCARD: CB: RECV Pipeline EVT: .*sub:ESP_GMF_EVENT_STATE_STOPPED', timeout=30)
+    dut.expect(r'REC_SDCARD: \[ 6 \] Destroy all the resources', timeout=10)

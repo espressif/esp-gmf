@@ -164,6 +164,18 @@ void app_main(void)
 
     esp_codec_dev_handle_t playback_handle = NULL;
     esp_codec_dev_handle_t record_handle = NULL;
+    esp_gmf_pipeline_handle_t pipe_music = NULL;
+    esp_gmf_pipeline_handle_t pipe_mic = NULL;
+    esp_gmf_pipeline_handle_t pipe_mix = NULL;
+    esp_gmf_task_handle_t task_music = NULL;
+    esp_gmf_task_handle_t task_mic = NULL;
+    esp_gmf_task_handle_t task_mix = NULL;
+    EventGroupHandle_t evt_music = NULL;
+    EventGroupHandle_t evt_mic = NULL;
+    EventGroupHandle_t evt_mix = NULL;
+    EventBits_t bits = 0;
+    bool demo_ok = false;
+    esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     ESP_LOGI(TAG, "[ 1 ] Init peripherals");
     playback_peripheral_init(&playback_handle);
     record_peripheral_init(&record_handle);
@@ -177,18 +189,18 @@ void app_main(void)
     ESP_GMF_POOL_SHOW_ITEMS(pool);
 
     ESP_LOGI(TAG, "[ 3 ] Build pipelines");
-    esp_gmf_pipeline_handle_t pipe_music = NULL;
-    esp_gmf_pipeline_handle_t pipe_mic = NULL;
-    esp_gmf_pipeline_handle_t pipe_mix = NULL;
     const char *music_chain[] = {"aud_dec", "aud_rate_cvt", "aud_bit_cvt", "aud_ch_cvt"};
     const char *mic_chain[] = {"aud_howl"};
     const char *mix_chain[] = {"aud_mixer"};
-    esp_gmf_pool_new_pipeline(pool, "io_file", music_chain, sizeof(music_chain) / sizeof(music_chain[0]),
-                              NULL, &pipe_music);
-    esp_gmf_pool_new_pipeline(pool, "io_codec_dev", mic_chain, sizeof(mic_chain) / sizeof(mic_chain[0]),
-                              NULL, &pipe_mic);
-    esp_gmf_pool_new_pipeline(pool, NULL, mix_chain, sizeof(mix_chain) / sizeof(mix_chain[0]),
-                              "io_codec_dev", &pipe_mix);
+    ret = esp_gmf_pool_new_pipeline(pool, "io_file", music_chain, sizeof(music_chain) / sizeof(music_chain[0]),
+                                    NULL, &pipe_music);
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto cleanup, "Failed to create music pipeline");
+    ret = esp_gmf_pool_new_pipeline(pool, "io_codec_dev", mic_chain, sizeof(mic_chain) / sizeof(mic_chain[0]),
+                                    NULL, &pipe_mic);
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto cleanup, "Failed to create mic pipeline");
+    ret = esp_gmf_pool_new_pipeline(pool, NULL, mix_chain, sizeof(mix_chain) / sizeof(mix_chain[0]),
+                                    "io_codec_dev", &pipe_mix);
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto cleanup, "Failed to create mixer pipeline");
 
     esp_gmf_io_codec_dev_set_dev(ESP_GMF_PIPELINE_GET_IN_INSTANCE(pipe_mic), record_handle);
     esp_gmf_io_codec_dev_set_dev(ESP_GMF_PIPELINE_GET_OUT_INSTANCE(pipe_mix), playback_handle);
@@ -213,10 +225,10 @@ void app_main(void)
     esp_gmf_pipeline_get_el_by_name(pipe_mic, "aud_howl", &howl_el);
     esp_ae_howl_cfg_t *howl_cfg = (esp_ae_howl_cfg_t *)OBJ_GET_CFG(howl_el);
     ESP_GMF_NULL_CHECK(TAG, howl_cfg, return);
-    howl_cfg->papr_th = (float)(CONFIG_GMF_AUDIO_EFFECT_HOWL_PAPR_X10 / 10);
-    howl_cfg->phpr_th = (float)(CONFIG_GMF_AUDIO_EFFECT_HOWL_PHPR_X10 / 10);
-    howl_cfg->pnpr_th = (float)(CONFIG_GMF_AUDIO_EFFECT_HOWL_PNPR_X10 / 10);
-    howl_cfg->imsd_th = (float)(CONFIG_GMF_AUDIO_EFFECT_HOWL_IMSD_X10 / 10);
+    howl_cfg->papr_th = (float)CONFIG_GMF_AUDIO_EFFECT_HOWL_PAPR_X10 / 10.0f;
+    howl_cfg->phpr_th = (float)CONFIG_GMF_AUDIO_EFFECT_HOWL_PHPR_X10 / 10.0f;
+    howl_cfg->pnpr_th = (float)CONFIG_GMF_AUDIO_EFFECT_HOWL_PNPR_X10 / 10.0f;
+    howl_cfg->imsd_th = (float)CONFIG_GMF_AUDIO_EFFECT_HOWL_IMSD_X10 / 10.0f;
     howl_cfg->enable_imsd = CONFIG_GMF_AUDIO_EFFECT_HOWL_ENABLE_IMSD;
 
     ESP_LOGI(TAG, "[ 3.3 ] Config mixer parameters");
@@ -230,11 +242,11 @@ void app_main(void)
         ESP_GMF_NULL_CHECK(TAG, mixer_cfg->src_info, return);
         mixer_cfg->src_num = HOWL_MIXER_SRC_NUM;
     }
-    mixer_cfg->src_info[0].weight1 = (float)(CONFIG_GMF_AUDIO_EFFECT_MIXER_SRC1_WEIGHT1 / 100);
-    mixer_cfg->src_info[0].weight2 = (float)(CONFIG_GMF_AUDIO_EFFECT_MIXER_SRC1_WEIGHT2 / 100);
+    mixer_cfg->src_info[0].weight1 = (float)CONFIG_GMF_AUDIO_EFFECT_MIXER_SRC1_WEIGHT1 / 100.0f;
+    mixer_cfg->src_info[0].weight2 = (float)CONFIG_GMF_AUDIO_EFFECT_MIXER_SRC1_WEIGHT2 / 100.0f;
     mixer_cfg->src_info[0].transit_time = CONFIG_GMF_AUDIO_EFFECT_MIXER_SRC1_TRANSIT_TIME;
-    mixer_cfg->src_info[1].weight1 = (float)(CONFIG_GMF_AUDIO_EFFECT_MIXER_SRC2_WEIGHT1 / 100);
-    mixer_cfg->src_info[1].weight2 = (float)(CONFIG_GMF_AUDIO_EFFECT_MIXER_SRC2_WEIGHT2 / 100);
+    mixer_cfg->src_info[1].weight1 = (float)CONFIG_GMF_AUDIO_EFFECT_MIXER_SRC2_WEIGHT1 / 100.0f;
+    mixer_cfg->src_info[1].weight2 = (float)CONFIG_GMF_AUDIO_EFFECT_MIXER_SRC2_WEIGHT2 / 100.0f;
     mixer_cfg->src_info[1].transit_time = CONFIG_GMF_AUDIO_EFFECT_MIXER_SRC2_TRANSIT_TIME;
     esp_gmf_mixer_set_mode(mixer_el, 0, ESP_AE_MIXER_MODE_FADE_UPWARD);
     esp_gmf_mixer_set_mode(mixer_el, 1, ESP_AE_MIXER_MODE_FADE_UPWARD);
@@ -260,9 +272,6 @@ void app_main(void)
     esp_gmf_pipeline_connect_pipe(pipe_mic, "aud_howl", out_port, pipe_mix, "aud_mixer", in_port);
 
     ESP_LOGI(TAG, "[ 4 ] Create tasks and load jobs");
-    esp_gmf_task_handle_t task_music = NULL;
-    esp_gmf_task_handle_t task_mic = NULL;
-    esp_gmf_task_handle_t task_mix = NULL;
     esp_gmf_task_cfg_t cfg_music = DEFAULT_ESP_GMF_TASK_CONFIG();
     cfg_music.name = "howl_music";
     cfg_music.thread.core = 0;
@@ -287,9 +296,13 @@ void app_main(void)
     esp_gmf_pipeline_bind_task(pipe_mix, task_mix);
     esp_gmf_pipeline_loading_jobs(pipe_mix);
 
-    EventGroupHandle_t evt_music = xEventGroupCreate();
-    EventGroupHandle_t evt_mic = xEventGroupCreate();
-    EventGroupHandle_t evt_mix = xEventGroupCreate();
+    evt_music = xEventGroupCreate();
+    evt_mic = xEventGroupCreate();
+    evt_mix = xEventGroupCreate();
+    if ((evt_music == NULL) || (evt_mic == NULL) || (evt_mix == NULL)) {
+        ESP_LOGE(TAG, "Failed to create pipeline event groups");
+        goto cleanup;
+    }
 
     esp_gmf_pipeline_set_event(pipe_music, pipeline_event_handler, evt_music);
     esp_gmf_pipeline_set_event(pipe_mic, pipeline_event_handler, evt_mic);
@@ -309,20 +322,42 @@ void app_main(void)
     esp_gmf_pipeline_run(pipe_mic);
 
     ESP_LOGI(TAG, "[ 6 ] Wait music end then stop all pipelines");
-    EventBits_t bits = xEventGroupWaitBits(evt_music, PIPELINE_FINISH_BIT | PIPELINE_ERROR_BIT,
-                                           pdTRUE, pdFALSE, portMAX_DELAY);
-    bool demo_ok = ((bits & PIPELINE_FINISH_BIT) != 0) && ((bits & PIPELINE_ERROR_BIT) == 0);
+    bits = xEventGroupWaitBits(evt_music, PIPELINE_FINISH_BIT | PIPELINE_ERROR_BIT,
+                               pdTRUE, pdFALSE, portMAX_DELAY);
+    demo_ok = ((bits & PIPELINE_FINISH_BIT) != 0) && ((bits & PIPELINE_ERROR_BIT) == 0);
     esp_gmf_pipeline_stop(pipe_music);
     esp_gmf_pipeline_stop(pipe_mic);
     esp_gmf_pipeline_stop(pipe_mix);
 
+cleanup:
     ESP_LOGI(TAG, "[ 7 ] Destroy resources");
-    esp_gmf_task_deinit(task_music);
-    esp_gmf_task_deinit(task_mic);
-    esp_gmf_task_deinit(task_mix);
-    esp_gmf_pipeline_destroy(pipe_music);
-    esp_gmf_pipeline_destroy(pipe_mic);
-    esp_gmf_pipeline_destroy(pipe_mix);
+    if (task_music) {
+        esp_gmf_task_deinit(task_music);
+    }
+    if (task_mic) {
+        esp_gmf_task_deinit(task_mic);
+    }
+    if (task_mix) {
+        esp_gmf_task_deinit(task_mix);
+    }
+    if (pipe_music) {
+        esp_gmf_pipeline_destroy(pipe_music);
+    }
+    if (pipe_mic) {
+        esp_gmf_pipeline_destroy(pipe_mic);
+    }
+    if (pipe_mix) {
+        esp_gmf_pipeline_destroy(pipe_mix);
+    }
+    if (evt_music) {
+        vEventGroupDelete(evt_music);
+    }
+    if (evt_mic) {
+        vEventGroupDelete(evt_mic);
+    }
+    if (evt_mix) {
+        vEventGroupDelete(evt_mix);
+    }
     gmf_loader_teardown_audio_effects_default(pool);
     gmf_loader_teardown_audio_codec_default(pool);
     gmf_loader_teardown_io_default(pool);

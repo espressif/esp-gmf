@@ -53,6 +53,10 @@ void app_main(void)
 {
     ESP_GMF_MEM_SHOW("APP_MAIN");
     esp_log_level_set("*", ESP_LOG_INFO);
+    esp_gmf_pool_handle_t pool = NULL;
+    esp_gmf_pipeline_handle_t pipe = NULL;
+    esp_gmf_task_handle_t work_task = NULL;
+    EventGroupHandle_t pipe_sync_evt = NULL;
 
     ESP_LOGI(TAG, "[ 1 ] Mount sdcard and connect to wifi");
     int ret = esp_board_manager_init_device_by_name(ESP_BOARD_DEVICE_NAME_FS_SDCARD);
@@ -63,14 +67,12 @@ void app_main(void)
     esp_gmf_app_wifi_connect();
 
     ESP_LOGI(TAG, "[ 2 ] Register elements and setup io");
-    esp_gmf_pool_handle_t pool = NULL;
     ESP_GMF_RET_ON_NOT_OK(TAG, esp_gmf_pool_init(&pool), goto cleanup, "Failed to init pool");
     ESP_GMF_RET_ON_NOT_OK(TAG, gmf_loader_setup_io_default(pool), goto cleanup, "Failed to setup io");
     ESP_GMF_RET_ON_NOT_OK(TAG, gmf_loader_setup_misc_default(pool), goto cleanup, "Failed to setup misc element");
     ESP_GMF_POOL_SHOW_ITEMS(pool);
 
     ESP_LOGI(TAG, "[ 3 ] Create pipeline");
-    esp_gmf_pipeline_handle_t pipe = NULL;
     const char *name[] = {"copier"};
 #if ONLY_ENABLE_HTTP
     ret = esp_gmf_pool_new_pipeline(pool, "io_http", name, sizeof(name) / sizeof(char *), NULL, &pipe);
@@ -86,7 +88,6 @@ void app_main(void)
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto cleanup, "Failed to set in uri");
 
     ESP_LOGI(TAG, "[ 3.1 ] Create gmf task, bind task to pipeline and load linked element jobs to the bind task");
-    esp_gmf_task_handle_t work_task = NULL;
     esp_gmf_task_cfg_t cfg = DEFAULT_ESP_GMF_TASK_CONFIG();
     cfg.name = "pipeline_task";
     cfg.thread.stack = 1024 * 5;
@@ -101,7 +102,7 @@ void app_main(void)
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto cleanup, "Failed to load linked element jobs");
 
     ESP_LOGI(TAG, "[ 3.2 ] Create an event group and listen for events from the pipeline");
-    EventGroupHandle_t pipe_sync_evt = xEventGroupCreate();
+    pipe_sync_evt = xEventGroupCreate();
     ESP_GMF_NULL_CHECK(TAG, pipe_sync_evt, goto cleanup);
     ret = esp_gmf_pipeline_set_event(pipe, _pipeline_event, pipe_sync_evt);
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto cleanup, "Failed to set event");
@@ -135,6 +136,9 @@ cleanup:
     ESP_LOGI(TAG, "[ 6 ] Destroy all the resources");
     esp_gmf_task_deinit(work_task);
     esp_gmf_pipeline_destroy(pipe);
+    if (pipe_sync_evt) {
+        vEventGroupDelete(pipe_sync_evt);
+    }
     gmf_loader_teardown_misc_default(pool);
     gmf_loader_teardown_io_default(pool);
     esp_gmf_pool_deinit(pool);

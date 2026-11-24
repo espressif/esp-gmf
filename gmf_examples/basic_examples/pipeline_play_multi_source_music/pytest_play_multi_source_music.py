@@ -13,7 +13,10 @@ def test_cli(dut: Dut) -> None:
     dut.expect(r'Exit the application')
 
     dut.write('tone')
-    dut.expect(r'Starting flash tone playback', timeout=30)
+    # Printed only after the flash pipeline was created, configured and started successfully
+    dut.expect(r'AUDIO_MULTI_SRC_PLAYER: Flash tone playback started', timeout=30)
+    # Printed only when the flash pipeline reports FINISHED (or STOPPED), not on ERROR
+    dut.expect(r'AUDIO_MULTI_SRC_PLAYER: Flash playback finished, restoring original playback', timeout=30)
 
     dut.write('exit')
     dut.expect(r'Application cleanup completed', timeout=10)

@@ -152,7 +152,7 @@ idf.py -p PORT flash monitor
 
 ### Functionality and Usage
 
-- After power-on the example mounts the SD card and initializes audio, then reads and plays MP3 from the Flash embedded binary; when playback finishes it stops and releases resources.
+- After power-on the example initializes the audio DAC, then reads and plays MP3 from the Flash embedded binary (no SD card is used); when playback finishes it stops and releases resources.
 
 ### Log Output
 
@@ -240,7 +240,7 @@ I (23531) main_task: Returned from app_main()
 
 ### Audio file not found or cannot play
 
-- Ensure you have run `mk_flash_embed_tone.py` to generate `esp_embed_tone.h` and `esp_embed_tone.cmake`, and that the required audio files (e.g. `ff-16b-1c-44100hz.mp3`, `alarm.mp3`) are present in the `main` directory.
+- Ensure you have run `mk_flash_embed_tone.py` to generate `esp_embed_tone.h` and `esp_embed_tone.cmake`, and that the required audio files (e.g. `ff-16b-1c-44100hz.mp3`, `alarm.mp3`) are present in the `components/music_src` directory.
 
 ## Technical Support
 

@@ -27,6 +27,8 @@ static struct {
 
 static bool g_app_keep_running = true;
 
+static void audio_commands_deregister_all(void);
+
 int audio_commands_init(void)
 {
     g_app_keep_running = true;
@@ -43,6 +45,8 @@ int audio_commands_init(void)
 int audio_commands_deinit(void)
 {
     g_app_keep_running = false;
+
+    audio_commands_deregister_all();
 
     if (switch_args.source || switch_args.end) {
         void *argtable[] = {switch_args.source, switch_args.end};
@@ -300,5 +304,12 @@ void audio_commands_register_all(void)
 {
     for (size_t i = 0; i < sizeof(s_audio_commands) / sizeof(s_audio_commands[0]); i++) {
         ESP_ERROR_CHECK(esp_console_cmd_register(&s_audio_commands[i]));
+    }
+}
+
+static void audio_commands_deregister_all(void)
+{
+    for (size_t i = 0; i < sizeof(s_audio_commands) / sizeof(s_audio_commands[0]); i++) {
+        esp_console_cmd_deregister(s_audio_commands[i].command);
     }
 }

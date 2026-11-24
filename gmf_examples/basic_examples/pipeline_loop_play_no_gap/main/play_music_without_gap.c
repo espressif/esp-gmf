@@ -74,13 +74,26 @@ static esp_gmf_err_t pipeline_strategy_finish_func(esp_gmf_task_handle_t handle,
     } else if (strategy_type == GMF_TASK_STRATEGY_TYPE_FINISH) {
         strategy_ctx->play_index++;
         if (!strategy_ctx->stop_loop) {
-            *out_action = GMF_TASK_STRATEGY_ACTION_RESET;
             const char *file_path = strategy_ctx->file_path[strategy_ctx->play_index % strategy_ctx->file_count];
             // If file is the same as the previous one, just reset the io is enough, otherwise need to close and open the io
-            esp_gmf_io_close(io);
-            esp_gmf_io_reset(io);
-            esp_gmf_io_set_uri(io, file_path);
-            esp_gmf_io_open(io);
+            esp_gmf_err_t ret = esp_gmf_io_close(io);
+            if (ret == ESP_GMF_ERR_OK) {
+                ret = esp_gmf_io_reset(io);
+            }
+            if (ret == ESP_GMF_ERR_OK) {
+                ret = esp_gmf_io_set_uri(io, file_path);
+            }
+            if (ret == ESP_GMF_ERR_OK) {
+                ret = esp_gmf_io_open(io);
+            }
+            if (ret != ESP_GMF_ERR_OK) {
+                // Do not reset the task on an io that failed to switch, end the loop playback instead
+                ESP_LOGE(TAG, "Failed to switch to file: %s, ret: %d, stop loop playback", file_path, ret);
+                strategy_ctx->stop_loop = true;
+                *out_action = GMF_TASK_STRATEGY_ACTION_DEFAULT;
+                return ret;
+            }
+            *out_action = GMF_TASK_STRATEGY_ACTION_RESET;
             ESP_LOGI(TAG, "Play file: %s", file_path);
         } else {
             *out_action = GMF_TASK_STRATEGY_ACTION_DEFAULT;
@@ -126,7 +139,13 @@ void app_main(void)
 
     ESP_LOGI(TAG, "[ 1 ] Mount sdcard and setup audio codec");
     void *playback_handle = NULL;
-    setup_peripheral(&playback_handle);
+    ret = setup_peripheral(&playback_handle);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to setup peripheral, ret: %d", ret);
+        esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_AUDIO_DAC);
+        esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_FS_SDCARD);
+        return;
+    }
 
     ESP_LOGI(TAG, "[ 2 ] Register all the elements and set audio information to play codec device");
     esp_gmf_pool_handle_t pool = NULL;
@@ -177,7 +196,8 @@ void app_main(void)
     esp_gmf_pipeline_set_event(pipe, _pipeline_event, pipe_sync_evt);
 
     ESP_LOGI(TAG, "[ 4 ] Start audio_pipeline");
-    esp_gmf_pipeline_run(pipe);
+    ret = esp_gmf_pipeline_run(pipe);
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto cleanup, "Failed to run pipeline");
 
     ESP_LOGI(TAG, "[ 4.1 ] Playing %dms before change strategy", PLAYBACK_DURATION_MS);
     vTaskDelay(PLAYBACK_DURATION_MS / portTICK_PERIOD_MS);
@@ -188,6 +208,7 @@ void app_main(void)
     xEventGroupWaitBits(pipe_sync_evt, PIPELINE_BLOCK_BIT, pdTRUE, pdFALSE, portMAX_DELAY);
     esp_gmf_pipeline_stop(pipe);
 
+cleanup:
     ESP_LOGI(TAG, "[ 6 ] Destroy all the resources");
     vEventGroupDelete(pipe_sync_evt);
     esp_gmf_task_deinit(work_task);

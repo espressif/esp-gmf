@@ -148,7 +148,7 @@ idf.py -p PORT flash monitor
 
 ### 功能和用法
 
-- 上电后例程会挂载 SD 卡并初始化音频，从 Flash 嵌入二进制中读取 MP3 进行播放，播放完成后停止并释放资源。
+- 上电后例程会初始化音频 DAC，从 Flash 嵌入二进制中读取 MP3 进行播放（不使用 SD 卡），播放完成后停止并释放资源。
 
 ### 日志输出
 
@@ -236,7 +236,7 @@ I (23531) main_task: Returned from app_main()
 
 ### 音频文件未找到或无法播放
 
-- 确认已运行 `mk_flash_embed_tone.py` 生成 `esp_embed_tone.h` 与 `esp_embed_tone.cmake`，且 `main` 目录下有所需音频文件（如 `ff-16b-1c-44100hz.mp3`、`alarm.mp3`）。
+- 确认已运行 `mk_flash_embed_tone.py` 生成 `esp_embed_tone.h` 与 `esp_embed_tone.cmake`，且 `components/music_src` 目录下有所需音频文件（如 `ff-16b-1c-44100hz.mp3`、`alarm.mp3`）。
 
 ## 技术支持
 
