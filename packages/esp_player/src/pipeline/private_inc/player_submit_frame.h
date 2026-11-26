@@ -33,6 +33,7 @@ void player_frame_queue_reset(esp_player_stream_t *stream, esp_gmf_data_queue_t 
                               player_frame_node_t **read_node);
 void player_frame_queue_drain(esp_player_stream_t *stream, esp_gmf_data_queue_t *queue,
                               player_frame_node_t **read_node);
+void player_frame_queue_abort(esp_gmf_data_queue_t *queue);
 esp_gmf_err_io_t player_frame_queue_push_ref(esp_gmf_data_queue_t *queue, const esp_gmf_payload_t *load,
                                              esp_player_dec_frame_mode_t mode, uint32_t timeout_ms);
 esp_gmf_err_io_t player_frame_queue_acquire(esp_gmf_data_queue_t *queue, player_frame_node_t **read_node,

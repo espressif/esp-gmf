@@ -44,7 +44,7 @@ typedef struct {
     bool                  seek_in_progress;     /*!< CMD_SEEK is running; drop every render frame and never update render pts */
     uint64_t              sys_anchor_pts_ms;
     uint64_t              sys_anchor_wall_ms;
-    uint64_t              last_fps_sync_wall_ms;
+    uint64_t              next_frame_deadline_us;  /*!< Absolute deadline (us) of the next FPS-paced frame; 0 = re-anchor */
     uint64_t              sys_audio_render_wall_ms;
     uint64_t              sys_audio_decode_wall_ms;
     uint64_t              sys_video_decode_wall_ms;
@@ -66,7 +66,7 @@ static inline void sync_master_clock_reset(player_sync_internal_t *sync)
 {
     sync->sys_anchor_pts_ms = 0;
     sync->sys_anchor_wall_ms = 0;
-    sync->last_fps_sync_wall_ms = 0;
+    sync->next_frame_deadline_us = 0;
     sync->sys_audio_render_wall_ms = 0;
     sync->sys_audio_decode_wall_ms = 0;
     sync->sys_video_decode_wall_ms = 0;
@@ -81,7 +81,12 @@ static bool sync_sleep_interruptible(player_sync_internal_t *sync, uint64_t tota
             return false;
         }
         uint64_t step = (remaining > SYNC_SLEEP_SLICE_MS) ? SYNC_SLEEP_SLICE_MS : remaining;
-        vTaskDelay(pdMS_TO_TICKS(step));
+        TickType_t ticks = pdMS_TO_TICKS(step);
+        if (ticks == 0 || pdTICKS_TO_MS(ticks) < step) {
+            /* Never sleep less than requested: the truncated remainder would lift the rate. */
+            ticks++;
+        }
+        vTaskDelay(ticks);
         remaining -= step;
     }
     return true;
@@ -91,6 +96,21 @@ static inline int64_t sync_master_clock_drop_late_ms(const player_sync_internal_
 {
     int64_t t = (int64_t)sync->frame_interval_ms;
     return (t < MASTER_CLOCK_DROP_LATE_MIN_MS) ? MASTER_CLOCK_DROP_LATE_MIN_MS : t;
+}
+
+static inline bool sync_use_wall_clock_pacing(const player_sync_internal_t *sync)
+{
+    if (sync->config.audio_render_stream == NULL) {
+        return false;
+    }
+    const esp_player_stream_t *stream = (const esp_player_stream_t *)sync->config.bit_ctx;
+    if (sync->fps_sync_enabled && stream != NULL
+        && !player_pipe_is_expected(stream, PLAYER_PIPE_AUDIO_RENDER)) {
+        return false;
+    }
+    return (sync->config.sync_mode == ESP_PLAYER_SYNC_MODE_SYSTEM
+            || (sync->config.sync_mode == ESP_PLAYER_SYNC_MODE_AUDIO
+                && sync->audio_render_pts_ms == 0));
 }
 
 static inline void sync_handle_audio_pause(player_sync_internal_t *sync)
@@ -154,6 +174,7 @@ static bool sync_master_clock_pace(player_sync_internal_t *sync, uint64_t pts_ms
     if (sync->sys_anchor_pts_ms == 0) {
         sync->sys_anchor_pts_ms = pts_ms;
         sync->sys_anchor_wall_ms = GET_CURRENT_TIME();
+        sync->next_frame_deadline_us = 0;
         sync->video_render_pts_ms = pts_ms;
         return true;
     }
@@ -162,6 +183,7 @@ static bool sync_master_clock_pace(player_sync_internal_t *sync, uint64_t pts_ms
         /* PTS went backwards (seek backwards, loop, new track): re-anchor silently. */
         sync->sys_anchor_pts_ms = pts_ms;
         sync->sys_anchor_wall_ms = GET_CURRENT_TIME();
+        sync->next_frame_deadline_us = 0;
         sync->video_render_pts_ms = pts_ms;
         return true;
     }
@@ -183,6 +205,7 @@ static bool sync_master_clock_pace(player_sync_internal_t *sync, uint64_t pts_ms
         sync->video_render_pts_ms = pts_ms;
         return false;
     }
+    sync->next_frame_deadline_us = 0;
     sync->video_render_pts_ms = pts_ms;
     return true;
 }
@@ -195,38 +218,67 @@ static esp_player_err_t player_sync_wait_for_next_frame(player_sync_handle_t han
     if (speed <= 0.f) {
         speed = 1.f;
     }
-    uint64_t effective_interval_ms = (uint64_t)((double)sync->frame_interval_ms / (double)speed);
-    if (effective_interval_ms == 0) {
-        effective_interval_ms = sync->frame_interval_ms;
+
+    /* Pace against an absolute deadline, not against "time since the last wait returned":
+     * vTaskDelay() only sleeps whole ticks, so measuring each frame from the previous return
+     * discards the sub-tick remainder on every frame and lifts the frame rate (30 fps becomes
+     * 33.3 fps when one tick is 10 ms). With a deadline the next frame absorbs the overshoot. */
+    uint64_t base_interval_us = (sync->video_fps > 0.0f)
+                                    ? (uint64_t)(1000000.0 / (double)sync->video_fps)
+                                    : (sync->frame_interval_ms * 1000ULL);
+    uint64_t interval_us = (uint64_t)((double)base_interval_us / (double)speed);
+    if (interval_us == 0) {
+        interval_us = base_interval_us;
     }
-    uint64_t effective_timeout_ms = timeout_ms;
+    uint64_t effective_timeout_ms = (interval_us + 999ULL) / 1000ULL;
     if (timeout_ms > 0) {
-        effective_timeout_ms = (uint64_t)((double)timeout_ms / (double)speed);
-        if (effective_timeout_ms == 0) {
-            effective_timeout_ms = timeout_ms;
+        uint64_t scaled_timeout_ms = (uint64_t)((double)timeout_ms / (double)speed);
+        if (scaled_timeout_ms == 0) {
+            scaled_timeout_ms = timeout_ms;
+        }
+        if (scaled_timeout_ms > effective_timeout_ms) {
+            effective_timeout_ms = scaled_timeout_ms;
         }
     }
-
-    uint64_t cur_interval_ms = GET_CURRENT_TIME() - sync->last_fps_sync_wall_ms;
-
-    if (cur_interval_ms * 10 >= effective_interval_ms * 7) {
-        sync->last_fps_sync_wall_ms = GET_CURRENT_TIME();
+    uint64_t now_us = (uint64_t)esp_timer_get_time();
+    uint64_t deadline_us = sync->next_frame_deadline_us;
+    if (deadline_us == 0) {
+        deadline_us = now_us;
+    }
+    if (deadline_us <= now_us) {
+        /* First paced frame, or the deadline already passed: re-anchor, never burst. */
+        sync->next_frame_deadline_us = now_us + interval_us;
         return ESP_PLAYER_ERR_OK;
     }
 
-    uint64_t wait_time_ms = effective_interval_ms - cur_interval_ms;
+    uint64_t wait_time_ms = (deadline_us - now_us + 999ULL) / 1000ULL;
 
     bool timeout_reached = false;
     if (effective_timeout_ms > 0 && wait_time_ms > effective_timeout_ms) {
         wait_time_ms = effective_timeout_ms;
         timeout_reached = true;
     }
-    (void)sync_sleep_interruptible(sync, wait_time_ms);
-
-    sync->last_fps_sync_wall_ms = GET_CURRENT_TIME();
+    bool slept = sync_sleep_interruptible(sync, wait_time_ms);
+    now_us = (uint64_t)esp_timer_get_time();
+    while (slept && !timeout_reached && sync->next_frame_deadline_us == deadline_us && now_us < deadline_us) {
+        uint64_t rem_ms = (deadline_us - now_us + 999ULL) / 1000ULL;
+        slept = sync_sleep_interruptible(sync, rem_ms);
+        now_us = (uint64_t)esp_timer_get_time();
+    }
+    if (!slept || timeout_reached || sync->next_frame_deadline_us != deadline_us) {
+        sync->next_frame_deadline_us = now_us + interval_us;
+        ESP_LOGD(TAG, "FPS sync wait re-anchored, waited %" PRIu64 " ms", wait_time_ms);
+        return timeout_reached ? ESP_PLAYER_ERR_TIMEOUT : ESP_PLAYER_ERR_OK;
+    }
+    deadline_us += interval_us;
+    if (deadline_us <= now_us) {
+        /* Stalled for at least one whole interval: catch up without a burst. */
+        deadline_us = now_us + interval_us;
+    }
+    sync->next_frame_deadline_us = deadline_us;
 
     ESP_LOGD(TAG, "FPS sync wait completed, waited %" PRIu64 " ms", wait_time_ms);
-    return timeout_reached ? ESP_PLAYER_ERR_TIMEOUT : ESP_PLAYER_ERR_OK;
+    return ESP_PLAYER_ERR_OK;
 }
 
 esp_player_err_t player_sync_create(player_sync_config_t *config, player_sync_handle_t *handle)
@@ -329,8 +381,14 @@ esp_player_err_t player_sync_set_video_fps(player_sync_handle_t handle, float fp
     }
 
     player_sync_internal_t *sync = (player_sync_internal_t *)handle;
+    uint64_t frame_interval_ms = (uint64_t)(1000.0f / fps);
+    if (sync->video_fps != fps || sync->frame_interval_ms != frame_interval_ms) {
+        /* The deadline was derived from the previous interval: invalidate it so the next frame
+         * re-anchors instead of honouring a schedule that no longer matches the frame rate. */
+        sync->next_frame_deadline_us = 0;
+        sync->frame_interval_ms = frame_interval_ms;
+    }
     sync->video_fps = fps;
-    sync->frame_interval_ms = (uint64_t)(1000.0f / fps);  // Calculate frame interval in milliseconds
     ESP_LOGI(TAG, "Video FPS set to %.2f, frame interval: %" PRIu64 " ms", fps, sync->frame_interval_ms);
     return ESP_PLAYER_ERR_OK;
 }
@@ -341,8 +399,10 @@ esp_player_err_t player_sync_enable_video_fps_sync(player_sync_handle_t handle, 
     if (!sync_validate_handle(handle, &sync)) {
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
-    sync->fps_sync_enabled = enable;
-    sync->last_fps_sync_wall_ms = 0;
+    if (sync->fps_sync_enabled != enable) {
+        sync->fps_sync_enabled = enable;
+        sync->next_frame_deadline_us = 0;
+    }
     return ESP_PLAYER_ERR_OK;
 }
 
@@ -447,7 +507,6 @@ bool player_sync_video_render_frame(player_sync_handle_t handle, uint64_t pts_ms
         }
         return true;
     }
-    uint64_t last_pts_ms = sync->video_render_pts_ms;
 
     /* AUDIO master: drop video that is too far behind the audio render clock (uses render-side PTS). */
     if (sync->config.sync_mode == ESP_PLAYER_SYNC_MODE_AUDIO && pts_ms > 0) {
@@ -463,47 +522,14 @@ bool player_sync_video_render_frame(player_sync_handle_t handle, uint64_t pts_ms
         }
     }
 
-    bool master_clock_pace = (sync->config.sync_mode == ESP_PLAYER_SYNC_MODE_SYSTEM
-                              || (sync->config.sync_mode == ESP_PLAYER_SYNC_MODE_AUDIO
-                                  && sync->audio_render_pts_ms == 0))
-                             && sync->config.audio_render_stream != NULL;
-    if (master_clock_pace) {
+    if (sync_use_wall_clock_pacing(sync)) {
         return sync_master_clock_pace(sync, pts_ms);
     }
 
-    /* FPS pacing is handled by player_sync_video_fps_sync() in the render element; accept frame here. */
-    if (sync->fps_sync_enabled) {
-        if (pts_ms > 0) {
-            sync->video_render_pts_ms = pts_ms;
-        }
-        return true;
-    }
-
-    // Video sync mode
-    if (sync->config.sync_mode == ESP_PLAYER_SYNC_MODE_VIDEO) {
+    /* Frame-rate pacing is driven by player_sync_video_fps_sync() when fps_sync_enabled is set;
+     * for fps==0 live sources, accept frames without inter-frame gap dropping. */
+    if (pts_ms > 0) {
         sync->video_render_pts_ms = pts_ms;
-        return true;
-    }
-    if (sync->config.sync_mode == ESP_PLAYER_SYNC_MODE_AUDIO) {
-        /* fps==0 (live sources): do not drop later frames after a PTS gap. */
-        if (last_pts_ms == 0 || sync->video_fps <= 0.0f) {
-            sync->video_render_pts_ms = pts_ms;
-            return true;
-        }
-        if (!sync_check_delay(sync, pts_ms, last_pts_ms,
-                              sync->speed, sync->config.video_delay_threshold, "Video")) {
-            sync->video_render_pts_ms = pts_ms;
-            return false;
-        }
-        sync->video_render_pts_ms = pts_ms;
-        return true;
-    }
-    if (last_pts_ms == 0) {
-        return true;
-    }
-    if (!sync_check_delay(sync, sync->video_render_pts_ms, last_pts_ms,
-                          sync->speed, sync->config.video_delay_threshold, "Video")) {
-        return false;
     }
     return true;
 }
@@ -514,33 +540,26 @@ esp_player_err_t player_sync_video_fps_sync(player_sync_handle_t handle)
     if (!sync_validate_handle(handle, &sync)) {
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
-    /* Skip when master clock is active in player_sync_video_render_frame()
+    /* Skip when wall-clock PTS pacing is active in player_sync_video_render_frame()
      * to avoid double-pacing. Condition mirrors the gate there. */
-    bool master_clock_active =
-        (sync->config.sync_mode == ESP_PLAYER_SYNC_MODE_SYSTEM
-         || (sync->config.sync_mode == ESP_PLAYER_SYNC_MODE_AUDIO
-             && sync->audio_render_pts_ms == 0))
-        && sync->config.audio_render_stream != NULL;
-    if (master_clock_active) {
+    if (sync_use_wall_clock_pacing(sync) && sync->sys_anchor_pts_ms > 0) {
         return ESP_PLAYER_ERR_OK;
     }
     if (sync->fps_sync_enabled) {
         // Use blocking wait mechanism to ensure precise FPS control
         // Timeout set to frame interval time (1000/fps milliseconds)
-        ESP_LOGD(TAG, "FPS sync enabled: fps=%.2f, sync->last_fps_sync_wall_ms=%" PRIu64, sync->video_fps, sync->last_fps_sync_wall_ms);
-        if (sync->last_fps_sync_wall_ms == 0) {
-            sync->last_fps_sync_wall_ms = GET_CURRENT_TIME();
-            return ESP_PLAYER_ERR_OK;
-        }
+        ESP_LOGD(TAG, "FPS sync enabled: fps=%.2f, deadline_us=%" PRIu64,
+                 sync->video_fps, sync->next_frame_deadline_us);
         esp_player_err_t ret = player_sync_wait_for_next_frame(handle, sync->frame_interval_ms);
         if (ret == ESP_PLAYER_ERR_OK) {
-            ESP_LOGD(TAG, "Video frame rendered at FPS sync: wall_ms=%" PRIu64, sync->last_fps_sync_wall_ms);
+            ESP_LOGD(TAG, "Video frame rendered at FPS sync: deadline_us=%" PRIu64, sync->next_frame_deadline_us);
             return ESP_PLAYER_ERR_OK;
         } else if (ret == ESP_PLAYER_ERR_TIMEOUT) {
-            ESP_LOGW(TAG, "FPS sync wait timeout, rendering frame anyway: wall_ms=%" PRIu64, sync->last_fps_sync_wall_ms);
+            ESP_LOGW(TAG, "FPS sync wait timeout, rendering frame anyway: deadline_us=%" PRIu64,
+                     sync->next_frame_deadline_us);
             return ESP_PLAYER_ERR_TIMEOUT;  // Play even on timeout to avoid blocking
         } else {
-            ESP_LOGW(TAG, "FPS sync wait failed: %d, wall_ms=%" PRIu64, ret, sync->last_fps_sync_wall_ms);
+            ESP_LOGW(TAG, "FPS sync wait failed: %d, deadline_us=%" PRIu64, ret, sync->next_frame_deadline_us);
             return ESP_PLAYER_ERR_FAIL;
         }
     }

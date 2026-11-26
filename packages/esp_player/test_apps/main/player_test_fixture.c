@@ -601,6 +601,9 @@ void pt_execute_steps(pt_ctx_t *c, const pt_step_t *steps, size_t step_count)
                 TEST_ASSERT_NOT_EQUAL_MESSAGE(0, bits & PT_EVT_PLAYED, "Surviving stream did not reach PLAYING");
                 bits = pt_wait_bits_any(c, PT_EVT_FINISHED, PT_TIMEOUT_FINISH_MS);
                 TEST_ASSERT_NOT_EQUAL_MESSAGE(0, bits & PT_EVT_FINISHED, "Surviving stream did not finish");
+                uint64_t fin_pos = 0;
+                TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_play_time(c->player, &fin_pos));
+                TEST_ASSERT_GREATER_THAN_MESSAGE(0, (uint32_t)fin_pos, "Surviving stream play_time stayed 0");
                 break;
             }
             case PT_OP_STOP_DURING_OPEN: {

@@ -163,14 +163,27 @@ static esp_gmf_err_t seek_in_cache(esp_gmf_io_t *io, uint64_t seek_pos)
         uint32_t filled_size = 0;
         esp_gmf_db_get_filled_size(io->data_bus, &filled_size);
         if ((uint64_t)filled_size >= drop_bytes) {
-            if (drop_bytes > 0) {
+            uint64_t remaining = drop_bytes;
+            while (remaining > 0) {
+                uint32_t chunk = (remaining > UINT32_MAX) ? UINT32_MAX : (uint32_t)remaining;
                 esp_gmf_data_bus_block_t blk = {0};
-                if (esp_gmf_db_acquire_read(io->data_bus, &blk, drop_bytes, portMAX_DELAY) != ESP_GMF_IO_OK) {
+                if (esp_gmf_db_acquire_read(io->data_bus, &blk, chunk, portMAX_DELAY) != ESP_GMF_IO_OK) {
                     return ESP_GMF_ERR_FAIL;
                 }
-                esp_gmf_db_release_read(io->data_bus, &blk, portMAX_DELAY);
+                if (blk.valid_size == 0) {
+                    esp_gmf_db_release_read(io->data_bus, &blk, portMAX_DELAY);
+                    return ESP_GMF_ERR_FAIL;
+                }
+                if ((uint64_t)blk.valid_size > remaining) {
+                    blk.valid_size = (uint32_t)remaining;
+                }
+                uint32_t consumed = blk.valid_size;
+                if (esp_gmf_db_release_read(io->data_bus, &blk, portMAX_DELAY) != ESP_GMF_IO_OK) {
+                    return ESP_GMF_ERR_FAIL;
+                }
+                esp_gmf_info_file_update_pos(&io->attr, consumed);
+                remaining -= consumed;
             }
-            esp_gmf_io_set_pos(io, seek_pos);
             ESP_LOGI(TAG, "Seek within buffer, [%p-%s], drop %llu bytes, seek to %llu",
                      io, OBJ_GET_TAG(io), drop_bytes, seek_pos);
             return ESP_GMF_ERR_OK;

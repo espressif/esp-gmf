@@ -78,6 +78,7 @@ flowchart TB
 | `esp_player_stop(handle)` | 停止 |
 | `esp_player_seek(handle, time_ms)` | 跳转到指定时间（毫秒） |
 | `esp_player_set_speed(handle, speed)` | 设置倍速 |
+| `esp_player_set_loop(handle, loop_count)` | 设置重复播放次数（`0` = 不循环，`N > 0` = 额外重复 N 次，`ESP_PLAYER_LOOP_INFINITE` = 无限循环） |
 
 ### 状态与信息 API
 
@@ -181,7 +182,7 @@ dependencies:
 - **Enable Audio / Video Playback Path**：编译期音/视频通路
 - **Input IO sources**：按需开启 `file://`、`http(s)://`、HLS（`.m3u8`）；未开启的 scheme 在 `esp_player_set_url()` 返回 `ESP_PLAYER_ERR_INVALID_ARG`。
 
-多实例或各路资源配置不同时，可在 `esp_player_init()` 之后、`esp_player_run()` 之前对 handle 调用 `esp_player_set_task_config()` / `esp_player_set_buffer_config()`（见 `esp_player_advance.h`）覆盖默认的 task、buffer 及网络缓冲参数。
+多实例或各路资源配置不同时，可在 `esp_player_init()` 之后、`esp_player_run()` 之前对 handle 调用 `esp_player_set_task_config()` / `esp_player_set_buffer_config()`（见 `esp_player_advance.h`）覆盖默认的 task、buffer、音频渲染帧时长（`audio_render_frame_ms`，默认 20 ms）及网络缓冲参数。
 
 ### 初始化
 

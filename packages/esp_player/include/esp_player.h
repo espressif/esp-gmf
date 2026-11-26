@@ -37,6 +37,12 @@ extern "C" {
 #define ESP_PLAYER_MASK_AV     (ESP_PLAYER_MASK_AUDIO | ESP_PLAYER_MASK_VIDEO)
 
 /**
+ * @brief  Playback repeat count constants for esp_player_set_loop()
+ */
+#define ESP_PLAYER_LOOP_NONE      (0)
+#define ESP_PLAYER_LOOP_INFINITE  (-1)
+
+/**
  * @brief  Player default configuration macro
  */
 #define ESP_PLAYER_CONFIG_DEFAULT()  {  \
@@ -450,6 +456,31 @@ esp_player_err_t esp_player_seek(esp_player_handle_t handle, uint64_t time_ms);
 esp_player_err_t esp_player_set_speed(esp_player_handle_t handle, float speed);
 
 /**
+ * @brief  Set playback repeat count for URL sources
+ *
+ * @note  Controls how many additional times the current source is replayed after the
+ *        initial playback reaches end-of-stream:
+ *        - `0` (`ESP_PLAYER_LOOP_NONE`)      — play once, no repeat (default)
+ *        - `N > 0`                           — repeat N additional times (total N + 1 plays)
+ *        - `-1` (`ESP_PLAYER_LOOP_INFINITE`) — repeat indefinitely until esp_player_stop()
+ *        During loop transitions the player stays in ESP_PLAYER_STATE_PLAYING without
+ *        emitting intermediate ESP_PLAYER_EVENT_FINISHED or duplicate ESP_PLAYER_EVENT_PLAYED
+ *        events; ESP_PLAYER_EVENT_FINISHED is emitted once all repeats complete.
+ *        Can be called in any state; setting `0` while PLAYING cancels further repeats so
+ *        playback finishes after the current pass. Finite repeats decrement the count on each
+ *        pass until it reaches `0`; calling `esp_player_stop()` resets the loop count to
+ *        `ESP_PLAYER_LOOP_NONE` (`0`). Ignored for `fill://` and `block://` URLs.
+ *
+ * @param[in]  handle      Player handle
+ * @param[in]  loop_count  Repeat count: 0, positive integer, or ESP_PLAYER_LOOP_INFINITE (-1)
+ *
+ * @return
+ *       - ESP_PLAYER_ERR_OK           Loop count updated
+ *       - ESP_PLAYER_ERR_INVALID_ARG  Invalid handle or loop_count < ESP_PLAYER_LOOP_INFINITE
+ */
+esp_player_err_t esp_player_set_loop(esp_player_handle_t handle, int32_t loop_count);
+
+/**
  * @brief  Get current player state
  *
  * @note  Returns the authoritative main-state snapshot (see esp_player_state_t).
@@ -485,10 +516,10 @@ esp_player_err_t esp_player_get_duration(esp_player_handle_t handle, uint64_t *d
 /**
  * @brief  Get current playback time
  *
- * @note  Returns render PTS in milliseconds. For AV playback, returns the smaller
- *        of audio and video render PTS. For audio-only or video-only playback,
- *        returns the active track PTS. When that value is still 0, returns the
- *        seek or start position.
+ * @note  Returns render PTS in milliseconds. When both audio and video tracks
+ *        participate, returns the smaller of audio and video render PTS; when
+ *        only one track is active in the stream, returns that track's PTS.
+ *        When that value is still 0, returns the seek or start position.
  *
  * @param[in]   handle        Player handle
  * @param[out]  current_time  Output current position (ms)

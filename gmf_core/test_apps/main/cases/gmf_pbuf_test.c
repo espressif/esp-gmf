@@ -426,3 +426,33 @@ TEST_CASE("Abort and clear abort function", "[ESP_GMF_PBUF]")
 
     esp_gmf_pbuf_destroy(pbuf);
 }
+
+TEST_CASE("PBUF zero-byte non-EOS release_write rolls back", "[ESP_GMF_PBUF]")
+{
+    esp_gmf_pbuf_handle_t pbuf = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pbuf_create(1, &pbuf));
+    TEST_ASSERT_NOT_NULL(pbuf);
+
+    esp_gmf_data_bus_block_t blk = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_acquire_write(pbuf, &blk, 256, 0));
+    blk.valid_size = 0;
+    blk.is_last = false;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_release_write(pbuf, &blk, 0));
+
+    /* Reader must not see a 0-byte non-EOS block, and capacity=1 must not be exhausted */
+    esp_gmf_data_bus_block_t rblk = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_FAIL, esp_gmf_pbuf_acquire_read(pbuf, &rblk, 256, 0));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_acquire_write(pbuf, &blk, 256, 0));
+    memset(blk.buf, 0xA5, 128);
+    blk.valid_size = 128;
+    blk.is_last = true;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_release_write(pbuf, &blk, 0));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_acquire_read(pbuf, &rblk, 256, 0));
+    TEST_ASSERT_EQUAL(128, rblk.valid_size);
+    TEST_ASSERT_TRUE(rblk.is_last);
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_release_read(pbuf, &rblk, 0));
+
+    esp_gmf_pbuf_destroy(pbuf);
+}

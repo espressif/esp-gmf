@@ -617,6 +617,20 @@ esp_player_err_t esp_player_set_speed(esp_player_handle_t handle, float speed)
     return ret;
 }
 
+esp_player_err_t esp_player_set_loop(esp_player_handle_t handle, int32_t loop_count)
+{
+    if (handle == NULL || loop_count < ESP_PLAYER_LOOP_INFINITE) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Invalid argument, handle: %p, loop_count: %" PRId32, handle, loop_count);
+        return ESP_PLAYER_ERR_INVALID_ARG;
+    }
+    esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
+    stream->loop_count = loop_count;
+    PLAYER_STREAM_UNLOCK(stream);
+    ESP_LOGI(ESP_PLAYER_TAG, "Set loop_count: %" PRId32, loop_count);
+    return ESP_PLAYER_ERR_OK;
+}
+
 esp_player_err_t esp_player_get_state(esp_player_handle_t handle, esp_player_state_t *state)
 {
     if (handle == NULL || state == NULL) {
@@ -679,12 +693,21 @@ esp_player_err_t esp_player_get_play_time(esp_player_handle_t handle, uint64_t *
     }
     uint64_t audio_pts = player_sync_get_audio_render_pts_ms_with_latency(stream->sync_handle);
     uint64_t video_pts = player_sync_get_video_render_pts_ms(stream->sync_handle);
-    if (stream->av_mask == ESP_PLAYER_MASK_AUDIO) {
-        *current_time = audio_pts;
-    } else if (stream->av_mask == ESP_PLAYER_MASK_VIDEO) {
-        *current_time = video_pts;
-    } else {
+    bool want_audio = (stream->av_mask & ESP_PLAYER_MASK_AUDIO) != 0;
+    bool want_video = (stream->av_mask & ESP_PLAYER_MASK_VIDEO) != 0;
+    bool has_audio = want_audio;
+    bool has_video = want_video;
+    if (want_audio && want_video) {
+        bool has_audio_pipe = player_pipe_is_expected(stream, PLAYER_PIPE_AUDIO_RENDER);
+        bool has_video_pipe = player_pipe_is_expected(stream, PLAYER_PIPE_VIDEO_RENDER);
+        /* Pipe states reset to NONE once stopped; fall back to non-zero clocks for the stop position. */
+        has_audio = (has_audio_pipe || has_video_pipe) ? has_audio_pipe : (audio_pts > 0);
+        has_video = (has_audio_pipe || has_video_pipe) ? has_video_pipe : (video_pts > 0);
+    }
+    if (has_audio && has_video) {
         *current_time = (audio_pts < video_pts) ? audio_pts : video_pts;
+    } else {
+        *current_time = has_audio ? audio_pts : (has_video ? video_pts : 0);
     }
     /* Render clocks stay 0 until a frame is accepted. The seek/start position fills that gap. */
     if (*current_time == 0) {

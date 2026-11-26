@@ -311,7 +311,17 @@ esp_gmf_err_io_t esp_gmf_pbuf_release_write(esp_gmf_pbuf_handle_t handle, esp_gm
         return ESP_GMF_IO_OK;
     }
     pbuf_lock(pbuf->lock);
-    if (pbuf->empty_head->block.buf == blk->buf) {
+    if (pbuf->empty_head && pbuf->empty_head->block.buf == blk->buf) {
+        if (blk->valid_size == 0 && !blk->is_last) {
+            pbuf->empty_head->block.valid_size = 0;
+            pbuf->empty_head->block.is_last = 0;
+            if (pbuf->buf_cnt > 0) {
+                pbuf->buf_cnt--;
+            }
+            blk->buf = NULL;
+            pbuf_unlock(pbuf->lock);
+            return ESP_GMF_IO_OK;
+        }
         pbuf->empty_head->block.buf_length = blk->buf_length;
         pbuf->empty_head->block.valid_size = blk->valid_size;
         pbuf->empty_head->block.is_last = blk->is_last;

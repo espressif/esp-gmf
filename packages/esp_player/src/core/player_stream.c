@@ -59,6 +59,9 @@ static void player_sync_paused_or_ended_pipe_state(esp_player_stream_t *stream,
                                                    player_pipe_id_t pipe_id,
                                                    esp_gmf_event_state_t state)
 {
+    if (player_pipe_get_state(stream, pipe_id) == PLAYER_PIPE_STATE_PENDING) {
+        return;
+    }
     if (state == ESP_GMF_EVENT_STATE_PAUSED) {
         player_pipe_set_state(stream, pipe_id, PLAYER_PIPE_STATE_PAUSED);
     } else if (state == ESP_GMF_EVENT_STATE_FINISHED) {
@@ -230,8 +233,28 @@ void player_reset_all_db(esp_player_stream_t *stream)
 
 void player_clear_all_queues(esp_player_stream_t *stream)
 {
-    player_drop_all_queues(stream);
+    if (stream->audio_side && stream->audio_side->frame_queue) {
+        player_frame_queue_reset(stream, stream->audio_side->frame_queue,
+                                 &stream->audio_side->read_node);
+    }
+    if (stream->video_side && stream->video_side->frame_queue) {
+        player_frame_queue_reset(stream, stream->video_side->frame_queue,
+                                 &stream->video_side->read_node);
+    }
+    player_ports_buffer_reset_tracking(stream);
     player_reset_all_db(stream);
+}
+
+void player_abort_all_queues(esp_player_stream_t *stream)
+{
+    player_drop_all_queues(stream);
+    if (stream->audio_side && stream->audio_side->frame_queue) {
+        player_frame_queue_abort(stream->audio_side->frame_queue);
+    }
+    if (stream->video_side && stream->video_side->frame_queue) {
+        player_frame_queue_abort(stream->video_side->frame_queue);
+    }
+    player_set_events(stream, _CTRL_DECODER_AUDIO_FRAME_DONE | _CTRL_DECODER_VIDEO_FRAME_DONE);
 }
 
 void player_send_event(esp_player_stream_t *stream, esp_player_event_msg_t *event_msg)
@@ -368,8 +391,14 @@ esp_gmf_err_t player_stop_decoder(esp_player_stream_t *stream, esp_gmf_data_queu
     if (db) {
         esp_gmf_db_abort(db);
     }
+    bool is_ext_mode = (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_EXTRACTOR);
+    player_pipe_state_t slot_st = player_pipe_get_state(stream, pipe_id);
     if (queue) {
-        player_frame_queue_send_wakeup(queue, true, ESP_GMF_DATA_QUEUE_NO_WAIT);
+        if (is_ext_mode) {
+            player_frame_queue_send_wakeup(queue, true, ESP_GMF_DATA_QUEUE_NO_WAIT);
+        } else if (slot_st == PLAYER_PIPE_STATE_RUNNING || slot_st == PLAYER_PIPE_STATE_STARTING) {
+            player_frame_queue_abort(queue);
+        }
     }
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     if (pipe_hd && player_pipe_is_active(stream, pipe_id)) {
@@ -381,6 +410,15 @@ esp_gmf_err_t player_stop_decoder(esp_player_stream_t *stream, esp_gmf_data_queu
         player_frame_queue_release(stream, queue, read_node);
     }
     player_drop_single_queue(stream, queue, read_node);
+    if (!is_ext_mode) {
+        player_frame_queue_abort(queue);
+        uint32_t done_bit = (pipe_id == PLAYER_PIPE_AUDIO_DEC)   ? _CTRL_DECODER_AUDIO_FRAME_DONE
+                            : (pipe_id == PLAYER_PIPE_VIDEO_DEC) ? _CTRL_DECODER_VIDEO_FRAME_DONE
+                                                                 : 0;
+        if (done_bit != 0) {
+            player_set_events(stream, done_bit);
+        }
+    }
     return ret;
 }
 

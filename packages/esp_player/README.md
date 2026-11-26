@@ -78,6 +78,7 @@ flowchart TB
 | `esp_player_stop(handle)` | Stop |
 | `esp_player_seek(handle, time_ms)` | Seek to a position (milliseconds) |
 | `esp_player_set_speed(handle, speed)` | Set playback speed |
+| `esp_player_set_loop(handle, loop_count)` | Set repeat count (`0` = none, `N > 0` = repeat N times, `ESP_PLAYER_LOOP_INFINITE` = infinite) |
 
 ### Status and Information APIs
 
@@ -181,7 +182,7 @@ Under `menuconfig` → **ESP Player**:
 - **Enable Audio / Video Playback Path**: compile-time pipeline selection
 - **Input IO sources**: `file://`, `http(s)://`, and/or HLS (`.m3u8`); disabled schemes return `ESP_PLAYER_ERR_INVALID_ARG` from `esp_player_set_url()`.
 
-Built-in task, buffer, and network-buffering defaults can be overridden per player instance with `esp_player_set_task_config()` / `esp_player_set_buffer_config()` (see `esp_player_advance.h`) after `esp_player_init()` and before `esp_player_run()` when needed (e.g. multi-stream mixer).
+Built-in task, buffer, audio render frame duration (`audio_render_frame_ms`, default 20 ms), and network-buffering defaults can be overridden per player instance with `esp_player_set_task_config()` / `esp_player_set_buffer_config()` (see `esp_player_advance.h`) after `esp_player_init()` and before `esp_player_run()` when needed (e.g. real-time streams vs local playback, or multi-stream mixer).
 
 ### Initialization
 

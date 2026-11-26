@@ -195,6 +195,47 @@ esp_gmf_err_t player_data_bus_ensure_block(player_data_bus_t *bus, uint32_t item
     return ESP_GMF_ERR_OK;
 }
 
+esp_gmf_err_t player_data_bus_ensure_ringbuf(player_data_bus_t *bus, uint32_t min_size)
+{
+    if (!player_data_bus_is_handle(bus) || min_size == 0 || bus->lazy_block_cnt != 0) {
+        return ESP_GMF_ERR_INVALID_ARG;
+    }
+    if (xSemaphoreTake(bus->lock, portMAX_DELAY) != pdTRUE) {
+        return ESP_GMF_ERR_FAIL;
+    }
+    uint32_t cur_size = 0;
+    if (bus->inner != NULL) {
+        (void)esp_gmf_db_get_total_size(bus->inner, &cur_size);
+        if (cur_size >= min_size) {
+            xSemaphoreGive(bus->lock);
+            return ESP_GMF_ERR_OK;
+        }
+        if (bus->active_readers != 0) {
+            xSemaphoreGive(bus->lock);
+            return ESP_GMF_ERR_INVALID_STATE;
+        }
+        uint32_t filled = 0;
+        (void)esp_gmf_db_get_filled_size(bus->inner, &filled);
+        if (filled != 0) {
+            xSemaphoreGive(bus->lock);
+            return ESP_GMF_ERR_INVALID_STATE;
+        }
+    }
+    esp_gmf_db_handle_t new_db = NULL;
+    if (esp_gmf_db_new_ringbuf((int)min_size, 1, &new_db) != ESP_GMF_ERR_OK || new_db == NULL) {
+        xSemaphoreGive(bus->lock);
+        return ESP_GMF_ERR_MEMORY_LACK;
+    }
+    if (bus->inner != NULL) {
+        esp_gmf_db_deinit(bus->inner);
+    }
+    bus->inner = new_db;
+    bus->head = 0;
+    bus->count = 0;
+    xSemaphoreGive(bus->lock);
+    return ESP_GMF_ERR_OK;
+}
+
 void player_data_bus_reset_meta(player_data_bus_t *bus)
 {
     if (!bus || !bus->lock) {

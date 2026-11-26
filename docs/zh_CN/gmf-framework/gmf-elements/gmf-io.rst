@@ -109,7 +109,7 @@ URL 评分与自动选择
 io_file
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-基于 POSIX stdio。:cpp:func:`esp_gmf_io_file_init` 按 :cpp:type:`file_io_cfg_t` 分配实例；open 时通过 ``esp_gmf_io_get_uri`` 获取 URI，支持 ``/sdcard/xxx`` 绝对路径和 ``file:///sdcard/xxx`` 文件 URI。读方向用 ``"rb"``\ ，写方向用 ``"wb"``\ ；读方向会把 ``stat`` 得到的文件大小写回基类，用于进度上报与 seek 合法性校验。
+基于 POSIX stdio。:cpp:func:`esp_gmf_io_file_init` 按 :cpp:type:`file_io_cfg_t` 分配实例；open 时通过 ``esp_gmf_io_get_uri`` 获取 URI，支持 ``/sdcard/xxx`` 绝对路径和 ``file:///sdcard/xxx`` 文件 URI。读方向用 ``"rb"``\ ，写方向用 ``"wb"``\ ；读方向会把 ``fstat`` 得到的文件大小写回基类，用于进度上报与 seek 合法性校验。
 
 **断点续传**\ 。open 阶段若基类记录的 ``info.pos`` 非零，子类会调用 ``fseek(SEEK_SET)`` 跳到该位置。配合处理链的 ``seek`` / 应用层 ``esp_gmf_io_set_pos``\ ，可以实现"从指定字节开始播放"。
 
@@ -218,7 +218,7 @@ io_codec_dev
 
 所有子类共享同一套控制接口，按用途分四组。
 
-**位置与大小**\ 。\ ``esp_gmf_io_set_uri`` / ``get_uri`` 维护 URL；\ ``set_size`` / ``get_size`` 与 ``set_pos`` / ``update_pos`` / ``get_pos`` 维护已读字节数与总字节数。子类在 open 时把总大小写入基类（file 来自 ``stat``\ ，http 来自 ``Content-Length``\ ），处理链用于进度上报与 seek 合法性判断。
+**位置与大小**\ 。\ ``esp_gmf_io_set_uri`` / ``get_uri`` 维护 URL；\ ``set_size`` / ``get_size`` 与 ``set_pos`` / ``update_pos`` / ``get_pos`` 维护已读字节数与总字节数。子类在 open 时把总大小写入基类（file 来自 ``fstat``\ ，http 来自 ``Content-Length``\ ），处理链用于进度上报与 seek 合法性判断。
 
 **流结束与中止**\ 。\ ``esp_gmf_io_done`` 把当前数据源标为已读完，下游 ``acquire_*`` 返回的数据载体带 ``is_done = true``\ ；异步模式下同时暂停外部接口执行线程，应用调用 ``esp_gmf_io_clear_done`` 再启动。\ ``esp_gmf_io_abort`` 语义更强，后续 ``acquire_*`` / ``release_*`` 直接返回 ``ESP_GMF_IO_ABORT``\ ，需 ``esp_gmf_io_clear_abort`` 恢复。两者对应"切歌"与"用户停止"两个不同语义场景。
 

@@ -13,6 +13,29 @@
 
 static const char *TAG = "TEST_GMF_FAKE_IO";
 
+static uint64_t s_wrap_pattern_offset;
+static SemaphoreHandle_t s_wrap_filled_sem;
+static uint64_t s_wrap_notify_at;
+
+static esp_gmf_err_io_t wrap_pattern_acquire_read(esp_gmf_io_handle_t handle, void *payload,
+                                                  uint32_t wanted_size, int block_ticks)
+{
+    (void)handle;
+    (void)block_ticks;
+    esp_gmf_payload_t *pload = (esp_gmf_payload_t *)payload;
+    uint8_t *dst = (uint8_t *)pload->buf;
+    for (uint32_t i = 0; i < wanted_size; i++) {
+        dst[i] = (uint8_t)((s_wrap_pattern_offset + i) % 251U);
+    }
+    s_wrap_pattern_offset += wanted_size;
+    pload->valid_size = wanted_size;
+    if (s_wrap_filled_sem && s_wrap_notify_at > 0 && s_wrap_pattern_offset >= s_wrap_notify_at) {
+        s_wrap_notify_at = 0;
+        xSemaphoreGive(s_wrap_filled_sem);
+    }
+    return ESP_GMF_IO_OK;
+}
+
 TEST_CASE("GMF IO read and write", "[ESP_GMF_IO]")
 {
     esp_log_level_set("*", ESP_LOG_DEBUG);
@@ -602,4 +625,89 @@ TEST_CASE("GMF IO set_buffer_align applies to data bus", "[ESP_GMF_IO]")
     esp_gmf_io_close(reader);
     esp_gmf_obj_delete(reader);
 #undef TEST_IO_ALIGN_BYTES
+}
+
+TEST_CASE("GMF IO async seek within buffer across ring wrap", "[ESP_GMF_IO]")
+{
+    fake_io_cfg_t cfg = FAKE_IO_CFG_DEFAULT();
+    cfg.dir = ESP_GMF_IO_DIR_READER;
+    cfg.io_cfg.thread.stack = 4096;
+    cfg.io_cfg.thread.prio = 5;
+    cfg.io_cfg.buffer_cfg.io_size = 2048;
+    cfg.io_cfg.buffer_cfg.buffer_size = 8192;
+
+    s_wrap_filled_sem = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(s_wrap_filled_sem);
+    s_wrap_pattern_offset = 0;
+    s_wrap_notify_at = 0;
+
+    esp_gmf_io_handle_t reader = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, fake_io_init(&cfg, &reader));
+    fake_io_t *fake_reader = (fake_io_t *)reader;
+    fake_reader->base.acquire_read = wrap_pattern_acquire_read;
+
+    esp_gmf_io_set_uri(reader, "wrap.bin");
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_io_open(reader));
+
+    /* Advance read pointer to 6144 (only 2048 bytes left before the 8192-byte end) */
+    uint64_t read_total = 0;
+    while (read_total < 6144) {
+        esp_gmf_payload_t load = {0};
+        uint32_t want = (uint32_t)(6144 - read_total);
+        if (want > 2048) {
+            want = 2048;
+        }
+        TEST_ASSERT_EQUAL(ESP_GMF_IO_OK,
+                          esp_gmf_io_acquire_read(reader, &load, want, pdMS_TO_TICKS(500)));
+        TEST_ASSERT_GREATER_THAN(0, load.valid_size);
+        for (int i = 0; i < load.valid_size; i++) {
+            TEST_ASSERT_EQUAL_UINT8((uint8_t)((read_total + (uint64_t)i) % 251U), load.buf[i]);
+        }
+        read_total += (uint64_t)load.valid_size;
+        s_wrap_notify_at = (read_total == 6144) ? (6144 + 8192) : 0;
+        TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_io_release_read(reader, &load, 0));
+    }
+
+    /* Wait until the IO task refills the wrapped ring (2048 B at tail + 6144 B at head) */
+    if (s_wrap_pattern_offset < 6144 + 8192) {
+        TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_wrap_filled_sem, pdMS_TO_TICKS(1000)));
+    }
+    uint32_t filled_size = 0;
+    esp_gmf_io_get_db_filled_size(reader, &filled_size);
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
+    while (filled_size < 6144 && (int32_t)(xTaskGetTickCount() - deadline) < 0) {
+        vTaskDelay(1);
+        esp_gmf_io_get_db_filled_size(reader, &filled_size);
+    }
+    if (filled_size < 6144) {
+        esp_gmf_io_close(reader);
+        esp_gmf_obj_delete(reader);
+        vSemaphoreDelete(s_wrap_filled_sem);
+        s_wrap_filled_sem = NULL;
+        TEST_FAIL_MESSAGE("Timed out waiting for wrapped ring buffer refill");
+    }
+
+    /* Drop 3500 bytes (> 2048 tail bytes), forcing seek_in_cache across buf_end */
+    const uint64_t seek_target = 6144 + 3500;
+    fake_reader->seek_called_count = 0;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_io_seek(reader, seek_target));
+    TEST_ASSERT_EQUAL_UINT32(0, fake_reader->seek_called_count);
+
+    uint64_t pos = 0;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_io_get_pos(reader, &pos));
+    TEST_ASSERT_EQUAL_UINT64(seek_target, pos);
+
+    esp_gmf_payload_t post_seek = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK,
+                      esp_gmf_io_acquire_read(reader, &post_seek, 1024, pdMS_TO_TICKS(500)));
+    TEST_ASSERT_GREATER_THAN(0, post_seek.valid_size);
+    for (int i = 0; i < post_seek.valid_size; i++) {
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)((seek_target + (uint64_t)i) % 251U), post_seek.buf[i]);
+    }
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_io_release_read(reader, &post_seek, 0));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_io_close(reader));
+    esp_gmf_obj_delete(reader);
+    vSemaphoreDelete(s_wrap_filled_sem);
+    s_wrap_filled_sem = NULL;
 }

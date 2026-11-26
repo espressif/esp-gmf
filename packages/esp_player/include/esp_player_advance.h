@@ -27,6 +27,12 @@
 extern "C" {
 #endif  /* __cplusplus */
 
+/** @brief Minimum explicit `esp_player_buffer_config_t::audio_render_frame_ms` value (ms) */
+#define ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MIN  (5U)
+
+/** @brief Maximum explicit `esp_player_buffer_config_t::audio_render_frame_ms` value (ms) */
+#define ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MAX  (200U)
+
 /**
  * @brief  Submitted frame type (video GOP or BT/audio packet classification)
  *
@@ -72,11 +78,16 @@ typedef struct {
  *
  *        Common:
  *
- *         Applies to all sources (`file://`, `http://`, `https://`, `hls://`):
+ *         Applies to all sources (`file://`, `http://`, `https://`, `hls://`, `fill://`, `block://`):
  *
  *        - `extractor_pool_size` — demux output pool (bytes). Non-zero: same size for audio and
  *          video; 0: built-in per-track default (audio and video may differ). Caps compressed
  *          frame data held before the fixed-depth extractor-to-decoder queue.
+ *        - `audio_render_frame_ms` — audio render chunk duration in `[5, 200]` ms; `0` selects
+ *          the built-in default (`20` ms). Controls how many milliseconds of decoded PCM are
+ *          accumulated before each write to `esp_audio_render` (and how often the audio render
+ *          PTS updates). Shorter values lower first-audio latency and jitter sensitivity for
+ *          real-time streams; longer values reduce render task wakeups for local playback.
  *
  *        Network:
  *
@@ -109,7 +120,8 @@ typedef struct {
  */
 typedef struct {
     /* Common — all URL schemes */
-    uint32_t  extractor_pool_size;  /*!< Demux pool (bytes); non-zero: shared A/V; 0 = built-in default */
+    uint32_t  extractor_pool_size;    /*!< Demux pool (bytes); non-zero: shared A/V; 0 = built-in default */
+    uint32_t  audio_render_frame_ms;  /*!< Audio render chunk duration in [5, 200] ms; 0 = built-in default (20 ms) */
 
     /* Network — http/https/hls only (ignored for file://) */
     uint32_t  http_read_buf_size;  /*!< HTTP/HLS read-ahead (bytes); 0 = built-in default */
@@ -119,7 +131,7 @@ typedef struct {
     uint32_t  rebuffer_enter_ms;          /*!< Runtime: enter when effective <= threshold (ms); 0 = built-in default */
     uint32_t  rebuffer_resume_ms;         /*!< Runtime: resume when effective >= threshold (ms); 0 = built-in default */
     uint32_t  rebuffer_grace_ms;          /*!< Runtime: low-buffer duration before enter (ms); 0 = built-in default */
-    bool      disable_network_buffering;  /*!< true: skip the network buffering gate for the next run; false: built-in default */
+    bool      disable_network_buffering;  /*!< True: skip the network buffering gate for the next run; false: built-in default */
 } esp_player_buffer_config_t;
 
 /**
@@ -300,7 +312,7 @@ esp_player_err_t esp_player_set_track_info(esp_player_handle_t handle,
  *       - ESP_PLAYER_ERR_OK             Frame accepted (FILL: enqueued; BLOCK: decoded)
  *       - ESP_PLAYER_ERR_INVALID_ARG    Invalid parameters, track_type routing, or wrong av_mask
  *       - ESP_PLAYER_ERR_NOT_SUPPORT    Not a fill/block URL
- *       - ESP_PLAYER_ERR_INVALID_STATE  Not PREPARING or PLAYING
+ *       - ESP_PLAYER_ERR_INVALID_STATE  Not PREPARING or PLAYING, or frame queue is uninitialized/aborted
  *       - ESP_PLAYER_ERR_TIMEOUT        FILL: queue full and enqueue timed out
  *       - ESP_PLAYER_ERR_FAIL           Queue error or frame exceeds FILL queue capacity
  */
@@ -332,6 +344,7 @@ esp_player_err_t esp_player_set_task_config(esp_player_handle_t handle, const es
  *        Pass NULL to restore built-in defaults. See esp_player_buffer_config_t for the
  *        Common and Network field groups and the buffering gate data path.
  *        `extractor_pool_size` applies when pipelines are (re)created;
+ *        `audio_render_frame_ms` applies on the next `esp_player_run()`;
  *        `http_read_buf_size` applies when network IO is opened.
  *
  * @param[in]  handle  Player handle
@@ -339,7 +352,7 @@ esp_player_err_t esp_player_set_task_config(esp_player_handle_t handle, const es
  *
  * @return
  *       - ESP_PLAYER_ERR_OK           Success
- *       - ESP_PLAYER_ERR_INVALID_ARG  Invalid handle
+ *       - ESP_PLAYER_ERR_INVALID_ARG  Invalid handle or out-of-range field (e.g. audio_render_frame_ms)
  *       - ESP_PLAYER_ERR_NOT_SUPPORT  Not allowed in current player state
  *       - ESP_PLAYER_ERR_NO_MEM       Allocation failed
  */

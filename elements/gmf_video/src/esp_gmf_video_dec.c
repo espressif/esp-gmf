@@ -280,6 +280,7 @@ static esp_gmf_job_err_t vdec_push_pool_frame(vdec_t *vdec, esp_video_dec_in_fra
 
     if (in_frame && in_frame->size) {
         esp_video_dec_out_frame_t decoded_frame = {
+            .pts = (uint32_t)pts,
             .data = pixels,
             .size = vdec->pool_frame_size,
         };
@@ -290,7 +291,12 @@ static esp_gmf_job_err_t vdec_push_pool_frame(vdec_t *vdec, esp_video_dec_in_fra
             esp_gmf_data_queue_release_write(vdec->out_pool, 0);
             return ESP_GMF_JOB_ERR_CONTINUE;
         }
+        if (decoded_frame.decoded_size == 0 && !is_done) {
+            esp_gmf_data_queue_release_write(vdec->out_pool, 0);
+            return ESP_GMF_JOB_ERR_CONTINUE;
+        }
         hdr->decoded_size = decoded_frame.decoded_size;
+        hdr->pts = decoded_frame.pts;
     }
     if (esp_gmf_data_queue_release_write(vdec->out_pool, (int)vdec->pool_slot_size) != 0) {
         ESP_LOGE(TAG, "Release pool write failed");
@@ -490,6 +496,7 @@ static esp_gmf_job_err_t vdec_el_process(esp_gmf_video_element_handle_t self, vo
             break;
         }
         out_load->valid_size = 0;
+        decoded_frame.pts = (uint32_t)in_load->pts;
         decoded_frame.data = out_load->buf;
         decoded_frame.size = ESP_GMF_ELEMENT_GET(vdec)->out_attr.data_size;
         ret = esp_video_dec_process(vdec->dec_handle, &in_frame, &decoded_frame);
@@ -499,8 +506,8 @@ static esp_gmf_job_err_t vdec_el_process(esp_gmf_video_element_handle_t self, vo
             break;
         }
         out_load->valid_size = decoded_frame.decoded_size;
-        out_load->pts = in_load->pts;
-        ret = ESP_GMF_JOB_ERR_OK;
+        out_load->pts = decoded_frame.pts;
+        ret = (decoded_frame.decoded_size == 0 && !in_load->is_done) ? ESP_GMF_JOB_ERR_CONTINUE : ESP_GMF_JOB_ERR_OK;
     } while (0);
 __vid_proc_release:
     if (out_load) {

@@ -16,7 +16,8 @@
 #include "player_defaults_cfg.h"
 
 #define SET_EVENTS_BY_STATE_IN_ERROR(stream, old_state)  do {                                    \
-    uint32_t _events = _CTRL_RUN_TO_END;                                                         \
+    uint32_t _events = _CTRL_RUN_TO_END | _CTRL_DECODER_AUDIO_FRAME_DONE                         \
+                       | _CTRL_DECODER_VIDEO_FRAME_DONE;                                         \
     (stream)->run_failed = true;                                                                 \
     if ((stream)->is_seeking) {                                                                  \
         /* Unblock a pending esp_player_seek() caller if the seek was aborted by this error. */  \
@@ -166,6 +167,12 @@ static bool player_any_pipe_expected(const esp_player_stream_t *stream)
     return false;
 }
 
+static inline bool player_has_pending_decoder(const esp_player_stream_t *stream)
+{
+    return (player_pipe_get_state(stream, PLAYER_PIPE_AUDIO_DEC) == PLAYER_PIPE_STATE_PENDING)
+           || (player_pipe_get_state(stream, PLAYER_PIPE_VIDEO_DEC) == PLAYER_PIPE_STATE_PENDING);
+}
+
 const char *get_state_name(esp_player_state_t state);
 const char *get_cmd_name(esp_player_cmd_type_t cmd_type);
 
@@ -253,7 +260,12 @@ static bool handle_cmd_seek(esp_player_stream_t *stream, const esp_player_cmd_ms
     /* Unblock the esp_player_seek() caller (it is waiting on _CTRL_PLAYER_SEEKING). */
     player_set_events(stream, _CTRL_PLAYER_SEEKING);
 
-    if (current_state == ESP_PLAYER_STATE_PREPARING
+    bool pre_track_info_seek = (current_state == ESP_PLAYER_STATE_PREPARING)
+                               || (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_EXTRACTOR
+                                   && player_has_pending_decoder(stream)
+                                   && player_pipe_get_state(stream, PLAYER_PIPE_AUDIO_DEC) != PLAYER_PIPE_STATE_FINISHED
+                                   && player_pipe_get_state(stream, PLAYER_PIPE_VIDEO_DEC) != PLAYER_PIPE_STATE_FINISHED);
+    if (pre_track_info_seek
         && !player_pipe_is_active(stream, PLAYER_PIPE_AUDIO_DEC)
         && !player_pipe_is_active(stream, PLAYER_PIPE_VIDEO_DEC)) {
         /* Decoders have not started yet (pre-REPORT_TRACK_INFO): pause extractor,
@@ -333,6 +345,31 @@ static void player_complete_if_all_finished(esp_player_stream_t *stream)
     if (!player_all_pipes_finished(stream)) {
         return;
     }
+    bool loop_restart = false;
+    if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_EXTRACTOR) {
+        /* esp_player_set_loop() writes loop_count from the API task under stream->lock;
+         * take the same lock for the check-and-decrement so a concurrent cancel (0) cannot be
+         * overwritten by a decrement of the value read before it. */
+        xSemaphoreTake(stream->lock, portMAX_DELAY);
+        if (stream->loop_count == ESP_PLAYER_LOOP_INFINITE || stream->loop_count > 0) {
+            if (stream->loop_count != ESP_PLAYER_LOOP_INFINITE) {
+                stream->loop_count--;
+            }
+            loop_restart = true;
+        }
+        xSemaphoreGive(stream->lock);
+    }
+    if (loop_restart) {
+        ESP_LOGI(TAG, "Looping playback (remaining: %" PRId32 ")", stream->loop_count);
+        if (stream->main_state == ESP_PLAYER_STATE_PREPARING) {
+            player_transition_to_state(stream, ESP_PLAYER_STATE_PLAYING);
+            player_set_events(stream, _CTRL_PLAYER_RUN);
+        }
+        handle_playback_finished(stream);
+        stream->is_stop = false;
+        start_playback(stream);
+        return;
+    }
     ESP_LOGI(TAG, "All streams ended, sending finish event");
     uint32_t events = _CTRL_RUN_TO_END;
     if (stream->main_state == ESP_PLAYER_STATE_PREPARING) {
@@ -406,7 +443,9 @@ static bool handle_cmd_pipe_state(esp_player_stream_t *stream, const esp_player_
 
 static bool handle_cmd_report_info(esp_player_stream_t *stream, const esp_player_cmd_msg_t *cmd)
 {
-    if (stream->main_state != ESP_PLAYER_STATE_PREPARING && stream->main_state != ESP_PLAYER_STATE_PLAYING) {
+    if (stream->main_state != ESP_PLAYER_STATE_PREPARING
+        && stream->main_state != ESP_PLAYER_STATE_PLAYING
+        && stream->main_state != ESP_PLAYER_STATE_PAUSED) {
         return true;  // ignored in other states
     }
     if (cmd->pipe_id < PLAYER_PIPE_MAX && cmd->pipe_gen != stream->pipe_gen[cmd->pipe_id]) {
@@ -446,7 +485,9 @@ static bool handle_cmd_report_info(esp_player_stream_t *stream, const esp_player
             }
             return true;
         case ESP_PLAYER_CMD_REPORT_TRACK_INFO: {
-            if (stream->main_state != ESP_PLAYER_STATE_PREPARING) {
+            bool need_decoder_start = (stream->main_state == ESP_PLAYER_STATE_PREPARING)
+                                      || player_has_pending_decoder(stream);
+            if (!need_decoder_start) {
                 return true;
             }
             ESP_LOGD(TAG, "AV mode reported track info");
@@ -490,7 +531,7 @@ static bool handle_cmd_report_info(esp_player_stream_t *stream, const esp_player
                 if (stream->error_source != ESP_PLAYER_ERROR_SOURCE_NONE) {
                     player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
                     /* Stop here on full failure; fall through to start video on partial survival. */
-                    if (stream->main_state != ESP_PLAYER_STATE_PREPARING) {
+                    if (stream->main_state == ESP_PLAYER_STATE_ERROR) {
                         return true;
                     }
                 }
@@ -503,8 +544,7 @@ static bool handle_cmd_report_info(esp_player_stream_t *stream, const esp_player
                         return true;
                     }
                 }
-                if (!player_pipe_is_expected(stream, PLAYER_PIPE_AUDIO_DEC)
-                    && stream->video_side->track_info.video_info.fps > 0) {
+                if (stream->video_side->track_info.video_info.fps > 0) {
                     player_sync_set_video_fps(stream->sync_handle, stream->video_side->track_info.video_info.fps);
                     player_sync_enable_video_fps_sync(stream->sync_handle, true);
                 } else {
@@ -563,6 +603,7 @@ static void enter_playing(esp_player_stream_t *stream, esp_player_state_t old_st
             paused_playback(stream);
             player_send_event(stream, &event_msg);
             player_set_events(stream, _CTRL_PLAYER_RESUMED);
+            player_complete_if_all_finished(stream);
             break;
         case ESP_PLAYER_STATE_STOPPED:
             player_send_event(stream, &event_msg);
@@ -695,24 +736,16 @@ static esp_player_err_t player_transition_to_state(esp_player_stream_t *stream, 
     return ESP_PLAYER_ERR_OK;
 }
 
-static void _player_init_db(esp_player_stream_t *stream)
-{
-    stream->error_source = ESP_PLAYER_ERROR_SOURCE_NONE;
-    player_drop_all_queues(stream);
-    player_reset_all_db(stream);
-}
-
 static void _player_init_params(esp_player_stream_t *stream)
 {
     player_pipe_reset_all(stream);
-    _player_init_db(stream);
+    stream->error_source = ESP_PLAYER_ERROR_SOURCE_NONE;
     s_aud_ops->init_params_format(stream);
     s_vid_ops->init_params_format(stream);
 }
 
 static void start_playback(esp_player_stream_t *stream)
 {
-    player_clear_all_queues(stream);
     if ((stream->av_mask & ESP_PLAYER_MASK_AV) == 0) {
         stream->start_pos_ms = 0;
         ESP_LOGE(TAG, "Invalid av_mask: 0x%x", stream->av_mask);
@@ -762,15 +795,16 @@ static void start_playback(esp_player_stream_t *stream)
     /* start_pos_ms is where playback will begin. The render clock stays 0 until a frame is accepted. */
     uint64_t pending_seek = stream->start_pos_ms;
     player_sync_set_seek_target(stream->sync_handle, pending_seek);
-    if (player_prepare_frame_queues(stream) != ESP_PLAYER_ERR_OK) {
-        stream->start_pos_ms = 0;
-        ESP_LOGE(TAG, "Failed to prepare frame queues, transitioning to ERROR");
-        player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
-        return;
-    }
     if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_EXTRACTOR) {
+        player_clear_all_queues(stream);
         start_decoder_by_mode(stream, ESP_PLAYER_MASK_AV);
     } else {
+        if (player_prepare_frame_queues(stream) != ESP_PLAYER_ERR_OK) {
+            stream->start_pos_ms = 0;
+            ESP_LOGE(TAG, "Failed to prepare frame queues, transitioning to ERROR");
+            player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
+            return;
+        }
         start_decoder_by_mode(stream, (uint8_t)stream->av_mask);
     }
     stream->start_pos_ms = 0;
@@ -812,6 +846,9 @@ static void pause_playback(esp_player_stream_t *stream)
 static void stop_playback(esp_player_stream_t *stream)
 {
     ESP_LOGD(TAG, "Stopping playback");
+    xSemaphoreTake(stream->lock, portMAX_DELAY);
+    stream->loop_count = 0;
+    xSemaphoreGive(stream->lock);
     xSemaphoreTake(stream->lock_resource, portMAX_DELAY);
     stream->is_stop = true;
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
@@ -861,6 +898,7 @@ static void stop_playback(esp_player_stream_t *stream)
     (void)ret;
 
     // Keep sync_handle alive across run/stop cycles; only destroyed in esp_player_deinit.
+    player_abort_all_queues(stream);
     player_pipe_reset_all(stream);
     player_close_input_io(stream);
     xSemaphoreGive(stream->lock_resource);
@@ -894,7 +932,8 @@ static void handle_playback_finished(esp_player_stream_t *stream)
 {
     ESP_LOGI(TAG, "Playback finished");
     xSemaphoreTake(stream->lock_resource, portMAX_DELAY);
-    player_clear_all_queues(stream);
+    player_abort_all_queues(stream);
+    player_reset_all_db(stream);
     player_close_input_io(stream);
     xSemaphoreGive(stream->lock_resource);
 }
@@ -972,6 +1011,11 @@ static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_st
     ESP_LOGD(TAG, "%s:%d old_state=%s", __func__, __LINE__, get_state_name(old_state));
     if (stream->sync_handle) {
         player_sync_reset(stream->sync_handle);
+        if (stream->video_side && player_pipe_is_expected(stream, PLAYER_PIPE_VIDEO_DEC)
+            && stream->video_side->track_info.video_info.fps > 0) {
+            player_sync_set_video_fps(stream->sync_handle, stream->video_side->track_info.video_info.fps);
+            player_sync_enable_video_fps_sync(stream->sync_handle, true);
+        }
         if (old_state == ESP_PLAYER_STATE_PAUSED) {
             player_sync_pause(stream->sync_handle);
         }
@@ -1143,9 +1187,6 @@ static void start_decoder_by_mode(esp_player_stream_t *stream, uint8_t av_mask)
                 ESP_LOGD(TAG, "Starting dual decoders for fill/block AV");
                 s_aud_ops->start_decoder_mask(stream);
                 s_vid_ops->start_decoder_mask(stream);
-                if (stream->sync_handle) {
-                    player_sync_enable_video_fps_sync(stream->sync_handle, false);
-                }
             }
             break;
         default:

@@ -370,6 +370,15 @@ esp_player_err_t player_set_buffer_config_impl(esp_player_stream_t *stream, cons
         stream->buffer_cfg = NULL;
         return ESP_PLAYER_ERR_OK;
     }
+    if (config->audio_render_frame_ms != 0
+        && (config->audio_render_frame_ms < ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MIN
+            || config->audio_render_frame_ms > ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MAX)) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Invalid audio_render_frame_ms: %" PRIu32 " (valid range: [%u, %u] or 0)",
+                 config->audio_render_frame_ms,
+                 (unsigned)ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MIN,
+                 (unsigned)ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MAX);
+        return ESP_PLAYER_ERR_INVALID_ARG;
+    }
     if (stream->buffer_cfg == NULL) {
         stream->buffer_cfg = (esp_player_buffer_config_t *)calloc(1, sizeof(esp_player_buffer_config_t));
         if (stream->buffer_cfg == NULL) {
@@ -461,6 +470,14 @@ uint32_t player_cfg_extractor_pool_size(const esp_player_stream_t *stream, bool 
         return stream->buffer_cfg->extractor_pool_size;
     }
     return for_video ? DEFAULT_EXTRACTOR_VIDEO_POOL_SIZE : DEFAULT_EXTRACTOR_AUDIO_POOL_SIZE;
+}
+
+uint32_t player_cfg_audio_render_frame_ms(const esp_player_stream_t *stream)
+{
+    if (stream != NULL && stream->buffer_cfg != NULL && stream->buffer_cfg->audio_render_frame_ms != 0) {
+        return stream->buffer_cfg->audio_render_frame_ms;
+    }
+    return ESP_PLAYER_DEFAULT_AUDIO_RENDER_FRAME_MS;
 }
 
 uint32_t player_cfg_http_read_buf_size(const esp_player_stream_t *stream)

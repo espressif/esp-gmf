@@ -341,6 +341,12 @@ esp_gmf_err_io_t esp_gmf_fifo_release_write(esp_gmf_fifo_handle_t handle, esp_gm
         esp_gmf_oal_mutex_unlock(fifo->lock);
         return ESP_GMF_IO_FAIL;
     }
+    if (blk->valid_size == 0 && !blk->is_last) {
+        node->valid_size = 0;
+        node->is_done = false;
+        esp_gmf_oal_mutex_unlock(fifo->lock);
+        return ESP_GMF_IO_OK;
+    }
     fifo->empty_head = node->next;
 
     node->next = NULL;

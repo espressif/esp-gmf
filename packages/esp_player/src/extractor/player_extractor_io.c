@@ -12,12 +12,14 @@
 #include "esp_log.h"
 #include "esp_gmf_io.h"
 
+#include "player_internal.h"
 #include "player_stream.h"
 #include "player_extractor_io.h"
 #include "player_extractor.h"
 
 /* Upper bound when byte rate is unknown; per-read sleep is capped to one RAW chunk duration. */
 #define PLAYER_RAW_READ_AHEAD_PACE_MAX_MS  (50U)
+#define PLAYER_RAW_READ_AHEAD_MIN_MS       (100U)
 
 /* Must match PLAYER_RAW_MAX_FRAME_SIZE in player_extractor.c */
 #define PLAYER_RAW_PACE_CHUNK_BYTES  (2048U)
@@ -53,7 +55,10 @@ static uint32_t player_raw_read_pace_cap_ms(const esp_player_stream_t *stream)
 
 static uint32_t player_raw_read_ahead_target_ms(const esp_player_stream_t *stream)
 {
-    uint32_t target_ms = ESP_PLAYER_AUDIO_RENDER_FRAME_MS;
+    uint32_t target_ms = player_cfg_audio_render_frame_ms(stream);
+    if (target_ms < PLAYER_RAW_READ_AHEAD_MIN_MS) {
+        target_ms = PLAYER_RAW_READ_AHEAD_MIN_MS;
+    }
     uint32_t chunk_ms = player_raw_read_pace_cap_ms(stream);
     if (chunk_ms * 2U > target_ms) {
         target_ms = chunk_ms * 2U;

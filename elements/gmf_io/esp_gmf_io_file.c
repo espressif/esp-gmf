@@ -94,7 +94,12 @@ static esp_gmf_err_t _file_open(esp_gmf_io_handle_t io)
             return ESP_GMF_ERR_FAIL;
         }
         struct stat sz = {0};
-        stat(path, &sz);
+        if (fstat(fileno(file_io->file), &sz) != 0) {
+            ESP_LOGE(TAG, "Failed to fstat on read, path: %s, err: %s", path, strerror(errno));
+            fclose(file_io->file);
+            file_io->file = NULL;
+            return ESP_GMF_ERR_FAIL;
+        }
         esp_gmf_io_set_size((esp_gmf_io_handle_t)file_io, sz.st_size);
         esp_gmf_info_file_t info = {0};
         esp_gmf_io_get_info((esp_gmf_io_handle_t)file_io, &info);

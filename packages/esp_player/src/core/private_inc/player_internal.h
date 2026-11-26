@@ -27,6 +27,7 @@ void player_cfg_fill_video_decoder_task(const esp_player_stream_t *stream, esp_g
 void player_cfg_fill_video_render_task(const esp_player_stream_t *stream, esp_gmf_task_cfg_t *out);
 
 uint32_t player_cfg_extractor_pool_size(const esp_player_stream_t *stream, bool for_video);
+uint32_t player_cfg_audio_render_frame_ms(const esp_player_stream_t *stream);
 uint32_t player_cfg_http_read_buf_size(const esp_player_stream_t *stream);
 
 uint32_t player_cfg_prebuffer_resume_ms(const esp_player_stream_t *stream);

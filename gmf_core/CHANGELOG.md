@@ -13,6 +13,8 @@
 - Cleared stale event bits on `esp_gmf_task_run` and ordered stop action cleanup before signaling `STOP_BIT`
 - Updated `pipeline->state` before invoking user callbacks, including `RUNNING` when the tail element opens
 - Skipped reader drain wait on `esp_gmf_io_close` and used atomic operations for IO control flags
+- Drained the full `drop_bytes` across ring-buffer wrap boundaries in `esp_gmf_io` `seek_in_cache` so cached seeks do not misalign subsequent reads
+- Rolled back zero-byte non-EOS `release_write` calls in `esp_gmf_fifo` and `esp_gmf_pbuf` instead of enqueuing empty blocks to readers
 
 ## v1.1.0
 

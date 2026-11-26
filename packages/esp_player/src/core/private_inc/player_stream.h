@@ -51,9 +51,8 @@ extern "C" {
 #define ESP_PLAYER_VIDEO_QUEUE_SIZE  (128)
 #define ESP_PLAYER_AUDIO_QUEUE_SIZE  (128)
 
-#define ESP_PLAYER_VIDEO_BLOCK_NUM        (4)
-#define ESP_PLAYER_AUDIO_RB_TIME_MS       (400)
-#define ESP_PLAYER_AUDIO_RENDER_FRAME_MS  (ESP_PLAYER_AUDIO_RB_TIME_MS >> 2)
+#define ESP_PLAYER_VIDEO_BLOCK_NUM   (4)
+#define ESP_PLAYER_AUDIO_RB_TIME_MS  (400)
 
 #define LOCK_TIMEOUT_MS  5000
 #define TASK_TIMEOUT_MS  60000
@@ -207,6 +206,7 @@ typedef struct esp_player_stream {
     uint64_t                     start_pos_ms;       /*!< Start position of the next run; cleared at bring-up */
     uint32_t                     seek_bookmark_gen;  /*!< Generation of the newest accepted seek; matched against
                                                           cmd->seek_gen to discard superseded seeks */
+    int32_t                      loop_count;         /*!< Remaining repeat count (0, N>0, or -1 infinite) */
     player_audio_side_t         *audio_side;         /*!< Audio track side (lazy alloc) */
     player_video_side_t         *video_side;         /*!< Video track side (lazy alloc) */
     player_sync_handle_t         sync_handle;        /*!< PTS / sync logic (reused across runs) */
@@ -221,6 +221,7 @@ typedef struct esp_player_stream {
     bool                      is_stop;                      /*!< Stop requested (internal) */
     bool                      is_seeking;                   /*!< Seek in flight */
     bool                      run_failed;                   /*!< Latched when a run ends in terminal ERROR (for run_to_end) */
+    uint32_t                  submit_inflight;              /*!< Active esp_player_submit_frame calls */
     esp_player_input_state_t  input_state;                  /*!< Input IO open state */
 
     /* Private (FSM) */
@@ -299,6 +300,7 @@ void player_reset_audio_db(esp_player_stream_t *stream);
 void player_reset_video_db(esp_player_stream_t *stream);
 void player_reset_all_db(esp_player_stream_t *stream);
 void player_clear_all_queues(esp_player_stream_t *stream);
+void player_abort_all_queues(esp_player_stream_t *stream);
 void player_send_event(esp_player_stream_t *stream, esp_player_event_msg_t *event_msg);
 void player_close_input_io(esp_player_stream_t *stream);
 void player_destroy_input_io(esp_player_stream_t *stream);

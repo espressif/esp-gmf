@@ -275,3 +275,34 @@ TEST_CASE("Abort and clear abort function", "[ESP_GMF_FIFO]")
 
     esp_gmf_fifo_destroy(fifo);
 }
+
+TEST_CASE("FIFO zero-byte non-EOS release_write rolls back", "[ESP_GMF_FIFO]")
+{
+    esp_gmf_fifo_handle_t fifo = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_fifo_create(2, 1, &fifo));
+    TEST_ASSERT_NOT_NULL(fifo);
+
+    esp_gmf_data_bus_block_t blk = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_fifo_acquire_write(fifo, &blk, 256, 0));
+    blk.valid_size = 0;
+    blk.is_last = false;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_fifo_release_write(fifo, &blk, 0));
+
+    /* Reader must not see a 0-byte non-EOS block */
+    esp_gmf_data_bus_block_t rblk = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_TIMEOUT, esp_gmf_fifo_acquire_read(fifo, &rblk, 256, 0));
+
+    /* Subsequent real write still succeeds and reuses the rolled-back slot */
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_fifo_acquire_write(fifo, &blk, 256, 0));
+    memset(blk.buf, 0x5A, 128);
+    blk.valid_size = 128;
+    blk.is_last = true;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_fifo_release_write(fifo, &blk, 0));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_fifo_acquire_read(fifo, &rblk, 256, 0));
+    TEST_ASSERT_EQUAL(128, rblk.valid_size);
+    TEST_ASSERT_TRUE(rblk.is_last);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_fifo_release_read(fifo, &rblk, 0));
+
+    esp_gmf_fifo_destroy(fifo);
+}

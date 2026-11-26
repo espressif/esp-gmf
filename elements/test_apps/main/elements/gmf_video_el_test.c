@@ -13,11 +13,13 @@
 #include "esp_gmf_video_ppa.h"
 #include "esp_gmf_video_enc.h"
 #include "esp_gmf_video_dec.h"
+#include "esp_gmf_video_element.h"
 #include "esp_gmf_video_fps_cvt.h"
 #include "esp_gmf_video_overlay.h"
 #include "esp_gmf_pool.h"
 #include "esp_video_enc_default.h"
 #include "esp_video_dec_default.h"
+#include "esp_video_dec_reg.h"
 #include "esp_video_codec_utils.h"
 #include "gmf_video_pattern.h"
 #include "esp_gmf_video_param.h"
@@ -34,6 +36,7 @@
 #include "esp_gmf_video_crop.h"
 #include "esp_gmf_video_rotate.h"
 #include "esp_gmf_video_color_convert.h"
+#include "esp_gmf_new_databus.h"
 #include "gmf_loader_setup_defaults.h"
 #include "esp_fourcc.h"
 
@@ -81,6 +84,28 @@ bool esp_gmf_video_overlay_dst_format_supported(uint32_t format_id);
 #define VIDEO_EL_MAX_STACK_SIZE   (40 * 1024)
 #define TEST_COLOR_BAR_TOLERANCE  (24)
 #define TEST_DECODE_MIN_PSNR_DB   (24.0f)
+
+#define MOCK_BFRAME_DEC_TAG    ESP_FOURCC_TO_INT('B', 'F', 'R', 'M')
+#define MOCK_BFRAME_WIDTH      (16)
+#define MOCK_BFRAME_HEIGHT     (16)
+#define MOCK_BFRAME_YUV_BYTES  (MOCK_BFRAME_WIDTH * MOCK_BFRAME_HEIGHT * 3 / 2)
+#define MOCK_BFRAME_PKT_COUNT  (6)
+
+typedef struct {
+    uint32_t  step;
+} mock_bframe_dec_t;
+
+typedef struct {
+    uint8_t  *pkt_buf;
+    uint32_t  in_idx;
+    uint8_t  *out_buf;
+    uint32_t  out_buf_len;
+    uint64_t  emitted_pts[MOCK_BFRAME_PKT_COUNT];
+    uint32_t  emitted_cnt;
+    uint32_t  zero_non_eos_cnt;
+    uint32_t  zero_eos_cnt;
+    bool      empty_eos_tail;
+} mock_bframe_io_ctx_t;
 
 typedef enum {
     VERIFY_BAR_ROTATE_NONE = 0,
@@ -213,6 +238,296 @@ static esp_gmf_element_handle_t get_element_by_caps_from_pipe(esp_gmf_pipeline_h
         }
     }
     return NULL;
+}
+
+static const esp_video_codec_pixel_fmt_t s_mock_bframe_fmts[] = {
+    ESP_VIDEO_CODEC_PIXEL_FMT_YUV420P,
+};
+
+static esp_vc_err_t mock_bframe_get_caps(esp_video_dec_caps_t *caps)
+{
+    memset(caps, 0, sizeof(*caps));
+    caps->in_frame_align = 1;
+    caps->out_frame_align = 16;
+    caps->out_fmts = s_mock_bframe_fmts;
+    caps->out_fmt_num = ELEMS(s_mock_bframe_fmts);
+    caps->typical_res.width = MOCK_BFRAME_WIDTH;
+    caps->typical_res.height = MOCK_BFRAME_HEIGHT;
+    caps->typical_fps = 30;
+    return ESP_VC_ERR_OK;
+}
+
+static esp_vc_err_t mock_bframe_open(esp_video_dec_cfg_t *cfg, esp_video_dec_handle_t *h)
+{
+    (void)cfg;
+    mock_bframe_dec_t *dec = (mock_bframe_dec_t *)calloc(1, sizeof(mock_bframe_dec_t));
+    if (dec == NULL) {
+        return ESP_VC_ERR_NO_MEMORY;
+    }
+    *h = dec;
+    return ESP_VC_ERR_OK;
+}
+
+static esp_vc_err_t mock_bframe_decode(esp_video_dec_handle_t h, esp_video_dec_in_frame_t *in_frame,
+                                       esp_video_dec_out_frame_t *out_frame)
+{
+    mock_bframe_dec_t *dec = (mock_bframe_dec_t *)h;
+    if (out_frame->size < MOCK_BFRAME_YUV_BYTES) {
+        return ESP_VC_ERR_BUF_NOT_ENOUGH;
+    }
+    /* Simulate has_b_frames=2: input DTS stream {0, 133, 67, 33, 100, 167} ->
+     * steps 1 & 2 buffer reference frames (decoded_size=0), steps 0,3,4,5 emit {0, 33, 67, 100}. */
+    static const uint32_t k_out_size[MOCK_BFRAME_PKT_COUNT] = {
+        MOCK_BFRAME_YUV_BYTES, 0, 0, MOCK_BFRAME_YUV_BYTES, MOCK_BFRAME_YUV_BYTES, MOCK_BFRAME_YUV_BYTES,
+    };
+    static const uint32_t k_out_pts[MOCK_BFRAME_PKT_COUNT] = {
+        0, 0, 0, 33, 67, 100,
+    };
+    uint32_t step = dec->step++;
+    in_frame->consumed = in_frame->size;
+    if (step >= MOCK_BFRAME_PKT_COUNT) {
+        out_frame->decoded_size = 0;
+        out_frame->pts = in_frame->pts;
+        return ESP_VC_ERR_OK;
+    }
+    out_frame->decoded_size = k_out_size[step];
+    out_frame->pts = k_out_pts[step];
+    if (out_frame->decoded_size > 0) {
+        memset(out_frame->data, (int)(step + 1), out_frame->decoded_size);
+    }
+    return ESP_VC_ERR_OK;
+}
+
+static esp_vc_err_t mock_bframe_get_info(esp_video_dec_handle_t h, esp_video_codec_frame_info_t *info)
+{
+    (void)h;
+    memset(info, 0, sizeof(*info));
+    info->res.width = MOCK_BFRAME_WIDTH;
+    info->res.height = MOCK_BFRAME_HEIGHT;
+    info->fps = 30;
+    return ESP_VC_ERR_OK;
+}
+
+static esp_vc_err_t mock_bframe_set(esp_video_dec_handle_t h, esp_video_dec_set_type_t type, void *data, uint32_t size)
+{
+    (void)h;
+    (void)type;
+    (void)data;
+    (void)size;
+    return ESP_VC_ERR_NOT_SUPPORTED;
+}
+
+static esp_vc_err_t mock_bframe_close(esp_video_dec_handle_t h)
+{
+    free(h);
+    return ESP_VC_ERR_OK;
+}
+
+static esp_gmf_err_io_t mock_bframe_in_acquire(void *handle, esp_gmf_payload_t *load, uint32_t wanted_size, int wait_ticks)
+{
+    (void)wanted_size;
+    (void)wait_ticks;
+    static const uint64_t k_in_pts[MOCK_BFRAME_PKT_COUNT + 1] = {0, 133, 67, 33, 100, 167, 200};
+    mock_bframe_io_ctx_t *ctx = (mock_bframe_io_ctx_t *)handle;
+    uint32_t total_pkts = ctx->empty_eos_tail ? (MOCK_BFRAME_PKT_COUNT + 1) : MOCK_BFRAME_PKT_COUNT;
+    if (ctx->in_idx >= total_pkts) {
+        return ESP_GMF_IO_ABORT;
+    }
+    uint32_t i = ctx->in_idx++;
+    load->buf = ctx->pkt_buf;
+    load->buf_length = 16;
+    load->valid_size = 16;
+    load->pts = k_in_pts[i];
+    load->is_done = (i == total_pkts - 1);
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t mock_bframe_in_release(void *handle, esp_gmf_payload_t *load, int wait_ticks)
+{
+    (void)handle;
+    (void)load;
+    (void)wait_ticks;
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t mock_bframe_out_acquire(void *handle, esp_gmf_payload_t *load, uint32_t wanted_size, int wait_ticks)
+{
+    (void)wanted_size;
+    (void)wait_ticks;
+    mock_bframe_io_ctx_t *ctx = (mock_bframe_io_ctx_t *)handle;
+    /* In pool mode load->buf already points into pool_port's buffer; in direct mode supply out_buf */
+    if (load->buf == NULL) {
+        load->buf = ctx->out_buf;
+        load->buf_length = ctx->out_buf_len;
+    }
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t mock_bframe_out_release(void *handle, esp_gmf_payload_t *load, int wait_ticks)
+{
+    (void)wait_ticks;
+    mock_bframe_io_ctx_t *ctx = (mock_bframe_io_ctx_t *)handle;
+    if (load->valid_size > 0) {
+        if (ctx->emitted_cnt < MOCK_BFRAME_PKT_COUNT) {
+            ctx->emitted_pts[ctx->emitted_cnt] = load->pts;
+        }
+        ctx->emitted_cnt++;
+    } else if (load->is_done) {
+        ctx->zero_eos_cnt++;
+    } else {
+        ctx->zero_non_eos_cnt++;
+    }
+    return ESP_GMF_IO_OK;
+}
+
+static void run_mock_bframe_pts_case(bool use_out_pool)
+{
+    esp_gmf_video_dec_cfg_t cfg = {
+        .codec_cc = MOCK_BFRAME_DEC_TAG,
+    };
+    esp_gmf_element_handle_t dec_el = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_dec_init(&cfg, &dec_el));
+    TEST_ASSERT_NOT_NULL(dec_el);
+
+    if (use_out_pool) {
+        TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_dec_set_out_pool(dec_el, 2));
+    }
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_dec_set_dst_format(dec_el, ESP_FOURCC_YUV420P));
+    esp_gmf_info_video_t src_info = {
+        .format_id = ESP_FOURCC_H264,
+        .width = MOCK_BFRAME_WIDTH,
+        .height = MOCK_BFRAME_HEIGHT,
+        .fps = 30,
+    };
+    esp_gmf_video_el_set_src_info(dec_el, &src_info);
+
+    mock_bframe_io_ctx_t io_ctx = {
+        .empty_eos_tail = true,
+    };
+    uint32_t alloc_out = 0;
+    io_ctx.pkt_buf = (uint8_t *)calloc(1, 32);
+    io_ctx.out_buf = esp_video_codec_align_alloc(64, 1024, &alloc_out);
+    io_ctx.out_buf_len = alloc_out;
+    TEST_ASSERT_NOT_NULL(io_ctx.pkt_buf);
+    TEST_ASSERT_NOT_NULL(io_ctx.out_buf);
+
+    esp_gmf_port_handle_t in_port = NEW_ESP_GMF_PORT_IN_BLOCK(mock_bframe_in_acquire, mock_bframe_in_release,
+                                                              NULL, &io_ctx, 0, ESP_GMF_MAX_DELAY);
+    esp_gmf_port_handle_t out_port = NEW_ESP_GMF_PORT_OUT_BLOCK(mock_bframe_out_acquire, mock_bframe_out_release,
+                                                                NULL, &io_ctx, 0, ESP_GMF_MAX_DELAY);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_element_register_in_port(dec_el, in_port));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_element_register_out_port(dec_el, out_port));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_open(dec_el, NULL));
+    for (int i = 0; i <= MOCK_BFRAME_PKT_COUNT; i++) {
+        esp_gmf_job_err_t jret = ESP_GMF_ELEMENT_GET(dec_el)->ops.process(dec_el, NULL);
+        if (i == 1 || i == 2) {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_CONTINUE, jret);
+        } else if (i == MOCK_BFRAME_PKT_COUNT) {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_DONE, jret);
+        } else {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, jret);
+        }
+    }
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_close(dec_el, NULL));
+
+    TEST_ASSERT_EQUAL_UINT32(4, io_ctx.emitted_cnt);
+    TEST_ASSERT_EQUAL_UINT64(0, io_ctx.emitted_pts[0]);
+    TEST_ASSERT_EQUAL_UINT64(33, io_ctx.emitted_pts[1]);
+    TEST_ASSERT_EQUAL_UINT64(67, io_ctx.emitted_pts[2]);
+    TEST_ASSERT_EQUAL_UINT64(100, io_ctx.emitted_pts[3]);
+    TEST_ASSERT_EQUAL_UINT32(1, io_ctx.zero_eos_cnt);
+    if (use_out_pool) {
+        TEST_ASSERT_EQUAL_UINT32(0, io_ctx.zero_non_eos_cnt);
+    }
+
+    esp_gmf_obj_delete(dec_el);
+    free(io_ctx.pkt_buf);
+    esp_video_codec_free(io_ctx.out_buf);
+}
+
+static void run_mock_bframe_fifo_color_cvt_case(void)
+{
+    esp_gmf_db_handle_t fifo_db = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_new_fifo(4, 1, &fifo_db));
+    TEST_ASSERT_NOT_NULL(fifo_db);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_set_align(fifo_db, 64, 64));
+
+    esp_gmf_video_dec_cfg_t dec_cfg = {.codec_cc = MOCK_BFRAME_DEC_TAG};
+    esp_gmf_element_handle_t dec_el = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_dec_init(&dec_cfg, &dec_el));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_dec_set_dst_format(dec_el, ESP_FOURCC_YUV420P));
+    esp_gmf_info_video_t dec_src = {
+        .format_id = ESP_FOURCC_H264,
+        .width = MOCK_BFRAME_WIDTH,
+        .height = MOCK_BFRAME_HEIGHT,
+        .fps = 30,
+    };
+    esp_gmf_video_el_set_src_info(dec_el, &dec_src);
+
+    esp_imgfx_color_convert_cfg_t cvt_cfg = DEFAULT_ESP_GMF_COLOR_CONVERT_CONFIG();
+    cvt_cfg.in_res.width = MOCK_BFRAME_WIDTH;
+    cvt_cfg.in_res.height = MOCK_BFRAME_HEIGHT;
+    cvt_cfg.in_pixel_fmt = ESP_IMGFX_PIXEL_FMT_I420;
+    esp_gmf_element_handle_t cvt_el = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_color_convert_init(&cvt_cfg, &cvt_el));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_color_convert_dst_format(cvt_el, ESP_FOURCC_RGB16));
+
+    mock_bframe_io_ctx_t in_ctx = {0};
+    mock_bframe_io_ctx_t out_ctx = {0};
+    uint32_t alloc_out = 0;
+    in_ctx.pkt_buf = (uint8_t *)calloc(1, 32);
+    out_ctx.out_buf = esp_video_codec_align_alloc(64, 1024, &alloc_out);
+    out_ctx.out_buf_len = alloc_out;
+    TEST_ASSERT_NOT_NULL(in_ctx.pkt_buf);
+    TEST_ASSERT_NOT_NULL(out_ctx.out_buf);
+
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_element_register_in_port(dec_el,
+                                                       NEW_ESP_GMF_PORT_IN_BLOCK(mock_bframe_in_acquire, mock_bframe_in_release,
+                                                                                 NULL, &in_ctx, 0, ESP_GMF_MAX_DELAY)));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_element_register_out_port(dec_el,
+                                                        NEW_ESP_GMF_PORT_OUT_BLOCK(esp_gmf_db_acquire_write, esp_gmf_db_release_write,
+                                                                                   NULL, fifo_db, 0, ESP_GMF_MAX_DELAY)));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_element_register_in_port(cvt_el,
+                                                       NEW_ESP_GMF_PORT_IN_BLOCK(esp_gmf_db_acquire_read, esp_gmf_db_release_read,
+                                                                                 NULL, fifo_db, 0, ESP_GMF_MAX_DELAY)));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_element_register_out_port(cvt_el,
+                                                        NEW_ESP_GMF_PORT_OUT_BLOCK(mock_bframe_out_acquire, mock_bframe_out_release,
+                                                                                   NULL, &out_ctx, 0, ESP_GMF_MAX_DELAY)));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_open(dec_el, NULL));
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_open(cvt_el, NULL));
+
+    for (int i = 0; i < MOCK_BFRAME_PKT_COUNT; i++) {
+        esp_gmf_job_err_t jret = ESP_GMF_ELEMENT_GET(dec_el)->ops.process(dec_el, NULL);
+        if (i == 1 || i == 2) {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_CONTINUE, jret);
+        } else if (i == MOCK_BFRAME_PKT_COUNT - 1) {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_DONE, jret);
+        } else {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, jret);
+        }
+    }
+
+    /* Non-pool vid_dec across esp_gmf_fifo must deliver only the 4 decoded frames (no 0-byte FAIL) */
+    for (int f = 0; f < 4; f++) {
+        esp_gmf_job_err_t cret = ESP_GMF_ELEMENT_GET(cvt_el)->ops.process(cvt_el, NULL);
+        TEST_ASSERT_EQUAL((f == 3) ? ESP_GMF_JOB_ERR_DONE : ESP_GMF_JOB_ERR_OK, cret);
+    }
+    TEST_ASSERT_EQUAL_UINT32(4, out_ctx.emitted_cnt);
+    TEST_ASSERT_EQUAL_UINT32(0, out_ctx.zero_non_eos_cnt);
+
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_close(dec_el, NULL));
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_close(cvt_el, NULL));
+    esp_gmf_obj_delete(dec_el);
+    esp_gmf_obj_delete(cvt_el);
+    esp_gmf_db_deinit(fifo_db);
+    free(in_ctx.pkt_buf);
+    esp_video_codec_free(out_ctx.out_buf);
 }
 
 static void get_pattern_info(pattern_info_t *info, bool is_out)
@@ -2312,4 +2627,27 @@ TEST_CASE("Encoder to Decode with out pool", "[ESP_GMF_VIDEO][leaks=1400]")
     media_lib_stop_mem_trace();
 #endif  /* MEDIA_LIB_MEM_TEST */
     ESP_GMF_MEM_SHOW(TAG);
+}
+
+TEST_CASE("Decoder preserves reordered B-frame PTS", "[ESP_GMF_VIDEO][leaks=1400]")
+{
+    esp_video_codec_desc_t desc = {
+        .codec_type = ESP_VIDEO_CODEC_TYPE_H264,
+        .codec_cc = MOCK_BFRAME_DEC_TAG,
+    };
+    static const esp_video_dec_ops_t ops = {
+        .get_caps = mock_bframe_get_caps,
+        .open = mock_bframe_open,
+        .decode = mock_bframe_decode,
+        .get_frame_info = mock_bframe_get_info,
+        .set = mock_bframe_set,
+        .close = mock_bframe_close,
+    };
+    TEST_ASSERT_EQUAL(ESP_VC_ERR_OK, esp_video_dec_register(&desc, &ops));
+
+    run_mock_bframe_pts_case(false);
+    run_mock_bframe_pts_case(true);
+    run_mock_bframe_fifo_color_cvt_case();
+
+    TEST_ASSERT_EQUAL(ESP_VC_ERR_OK, esp_video_dec_unregister(&desc));
 }

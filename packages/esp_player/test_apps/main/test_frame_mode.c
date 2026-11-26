@@ -11,12 +11,58 @@
 #include "freertos/task.h"
 
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_video_codec_types.h"
 #include "unity.h"
 
 #include "player_test_fixture.h"
 
+#define BLOCK_STOP_RACE_WRITERS  2
+
+typedef struct {
+    esp_player_handle_t  player;
+    SemaphoreHandle_t    started;
+    SemaphoreHandle_t    frame_accepted;
+    SemaphoreHandle_t    done;
+    uint32_t             timeout_ms;
+    uint32_t             ok_count;
+    uint32_t             unexpected_err_count;
+    volatile bool        stop;
+} block_stop_race_ctx_t;
+
 static const char *TAG = "TEST_FRAME_MODE";
+
+static void block_stop_race_writer_task(void *arg)
+{
+    block_stop_race_ctx_t *ctx = (block_stop_race_ctx_t *)arg;
+    xSemaphoreGive(ctx->started);
+    uint64_t pts = 0;
+    while (!ctx->stop) {
+        esp_player_frame_t frame = {
+            .data = (uint8_t *)test_data_aac_frame1,
+            .data_len = TEST_DATA_AAC_FRAME1_COUNT,
+            .pts = pts,
+            .frame_type = ESP_PLAYER_FRAME_TYPE_DEFAULT,
+            .is_bad = false,
+            .eos = false,
+        };
+        pts += 23;
+        uint32_t timeout_ms = __atomic_load_n(&ctx->timeout_ms, __ATOMIC_SEQ_CST);
+        esp_player_err_t ret = esp_player_submit_frame(ctx->player, &frame, timeout_ms);
+        if (ret == ESP_PLAYER_ERR_OK) {
+            __atomic_add_fetch(&ctx->ok_count, 1, __ATOMIC_SEQ_CST);
+            xSemaphoreGive(ctx->frame_accepted);
+            taskYIELD();
+        } else {
+            if (ret != ESP_PLAYER_ERR_INVALID_STATE) {
+                __atomic_add_fetch(&ctx->unexpected_err_count, 1, __ATOMIC_SEQ_CST);
+            }
+            vTaskDelay(1);
+        }
+    }
+    xSemaphoreGive(ctx->done);
+    vTaskDelete(NULL);
+}
 
 static void submit_aac_frames(esp_player_handle_t player, int count, uint64_t frame_dur_ms,
                               uint32_t timeout_ms, bool send_eos)
@@ -111,6 +157,18 @@ static void run_av_frame_mode_test(const char *scheme_url, uint32_t timeout_ms)
     (void)pt_wait_bits(c, PT_EVT_FINISHED | PT_EVT_ERROR, 8000);
     (void)pt_stop_and_wait(c);
     pt_fixture_cleanup_slot(0);
+}
+
+static bool wait_audio_write_bytes_at_least(uint32_t target_bytes, uint32_t timeout_ms)
+{
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    while ((int32_t)(xTaskGetTickCount() - deadline) < 0) {
+        if (audio_render_get_write_bytes() >= target_bytes) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return audio_render_get_write_bytes() >= target_bytes;
 }
 
 TEST_CASE("[frame]:test_player_submit_block_frame_stop", "[player][frame]")
@@ -339,6 +397,146 @@ TEST_CASE("[frame_mode]:test_player_submit_pcm_url_query_params", "[player][scen
     uint32_t second_out = audio_render_get_write_bytes();
     TEST_ASSERT_GREATER_OR_EQUAL(expected_out_bytes / 2U, second_out);
     TEST_ASSERT_LESS_OR_EQUAL(expected_out_bytes * 2U, second_out);
+
+    pt_fixture_cleanup_slot(0);
+}
+
+TEST_CASE("[frame_mode]:test_player_block_submit_concurrent_stop_restart", "[player][frame][scenario]")
+{
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, pt_fixture_create_audio(0, 44100, 16, 2));
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, TEST_BLOCK_URL_AAC));
+
+    block_stop_race_ctx_t race = {
+        .player = c->player,
+        .started = xSemaphoreCreateCounting(BLOCK_STOP_RACE_WRITERS, 0),
+        .frame_accepted = xSemaphoreCreateBinary(),
+        .done = xSemaphoreCreateCounting(BLOCK_STOP_RACE_WRITERS, 0),
+        .timeout_ms = 0,
+        .ok_count = 0,
+        .unexpected_err_count = 0,
+        .stop = false,
+    };
+    TEST_ASSERT_NOT_NULL(race.started);
+    TEST_ASSERT_NOT_NULL(race.frame_accepted);
+    TEST_ASSERT_NOT_NULL(race.done);
+
+    UBaseType_t base_prio = uxTaskPriorityGet(NULL);
+    UBaseType_t low_prio = (base_prio > 1) ? (base_prio - 1) : base_prio;
+    int spawned_writers = 0;
+    if (xTaskCreate(block_stop_race_writer_task, "blk_wr0", 4096, &race, base_prio, NULL) == pdPASS) {
+        spawned_writers++;
+    }
+    if (xTaskCreate(block_stop_race_writer_task, "blk_wr1", 4096, &race, low_prio, NULL) == pdPASS) {
+        spawned_writers++;
+    }
+    if (TEST_PROTECT()) {
+        TEST_ASSERT_EQUAL(BLOCK_STOP_RACE_WRITERS, spawned_writers);
+        for (int i = 0; i < spawned_writers; i++) {
+            TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(race.started, pdMS_TO_TICKS(1000)));
+        }
+
+        /* Phase 1: BLOCK mode — dual writers contend on 1-slot queue across run/stop cycles */
+        for (int round = 0; round < 4; round++) {
+            pt_clear_bits(c, PT_EVT_ALL);
+            xSemaphoreTake(race.frame_accepted, 0);
+            TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run(c->player));
+            TEST_ASSERT_EQUAL_MESSAGE(pdTRUE, xSemaphoreTake(race.frame_accepted, pdMS_TO_TICKS(3000)),
+                                      "No BLOCK frame decoded before stop()");
+            TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_stop(c->player));
+        }
+
+        /* Phase 2: Switch to FILL mode (destroys BLOCK queue while writers run) and test WAIT_FOREVER stop */
+        __atomic_store_n(&race.timeout_ms, UINT32_MAX, __ATOMIC_SEQ_CST);
+        TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, TEST_FILL_URL_AAC));
+        for (int round = 0; round < 2; round++) {
+            pt_clear_bits(c, PT_EVT_ALL);
+            xSemaphoreTake(race.frame_accepted, 0);
+            TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run(c->player));
+            TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_PLAYED, PT_TIMEOUT_PLAY_MS));
+            TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_pause(c->player));
+            TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_stop(c->player));
+        }
+
+        /* Phase 3: Runtime decoder ERROR destroys frame_queue while BLOCK writers are actively in flight */
+        TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, "block:///test.flac"));
+        pt_clear_bits(c, PT_EVT_ALL);
+        TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run(c->player));
+        TEST_ASSERT_TRUE_MESSAGE(pt_wait_bits(c, PT_EVT_ERROR, 3000),
+                                 "Expected runtime decoder ERROR when feeding AAC frames to FLAC decoder");
+
+        race.stop = true;
+        for (int i = 0; i < spawned_writers; i++) {
+            TEST_ASSERT_EQUAL_MESSAGE(pdTRUE, xSemaphoreTake(race.done, pdMS_TO_TICKS(2000)),
+                                      "Concurrent writer task hung across stop()");
+        }
+        spawned_writers = 0;
+        TEST_ASSERT_GREATER_THAN_UINT32(0, race.ok_count);
+        TEST_ASSERT_EQUAL_UINT32(0, race.unexpected_err_count);
+    }
+    race.stop = true;
+    (void)esp_player_stop(c->player);
+    for (int i = 0; i < spawned_writers; i++) {
+        (void)xSemaphoreTake(race.done, pdMS_TO_TICKS(2000));
+    }
+    vSemaphoreDelete(race.started);
+    vSemaphoreDelete(race.frame_accepted);
+    vSemaphoreDelete(race.done);
+    pt_fixture_cleanup_slot(0);
+}
+
+TEST_CASE("[frame_mode]:test_player_audio_render_frame_ms_config", "[player][scenario][audio]")
+{
+    const uint32_t sr_voice = 16000;
+    const uint8_t ch_voice = 1;
+    const uint8_t bits = 16;
+    const uint32_t bytes_20ms = sr_voice * ch_voice * (bits / 8U) * 20U / 1000U;
+
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, pt_fixture_create_audio(0, sr_voice, bits, ch_voice));
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, "fill:///test.pcm"));
+
+    /* 1. Default (20 ms): a single 20 ms non-EOS packet is rendered without waiting for 100 ms */
+    pt_set_pcm_track(c->player, sr_voice, ch_voice, bits);
+    pt_clear_bits(c, PT_EVT_ALL);
+    audio_render_reset_write_bytes();
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run(c->player));
+    pt_submit_pcm_silence(c->player, sr_voice, ch_voice, bits, 20, 0, false);
+    TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_PLAYED, PT_TIMEOUT_PLAY_MS));
+    TEST_ASSERT_TRUE_MESSAGE(wait_audio_write_bytes_at_least(bytes_20ms, 1000),
+                             "Default 20 ms render frame should flush a single 20 ms non-EOS packet");
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+
+    /* 2. Custom 80 ms: 40 ms non-EOS stays buffered; reaching 80 ms flushes immediately */
+    esp_player_buffer_config_t buf_cfg = {
+        .audio_render_frame_ms = 80,
+    };
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_buffer_config(c->player, &buf_cfg));
+    pt_clear_bits(c, PT_EVT_ALL);
+    audio_render_reset_write_bytes();
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run(c->player));
+    pt_submit_pcm_silence(c->player, sr_voice, ch_voice, bits, 40, 0, false);
+    TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_PLAYED, PT_TIMEOUT_PLAY_MS));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, audio_render_get_write_bytes(),
+                                     "40 ms PCM must not flush when audio_render_frame_ms is 80 ms");
+    pt_submit_pcm_silence(c->player, sr_voice, ch_voice, bits, 40, 40, false);
+    TEST_ASSERT_TRUE_MESSAGE(wait_audio_write_bytes_at_least(bytes_20ms * 4U, 1000),
+                             "Reaching 80 ms PCM must flush to audio render");
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+
+    /* 3. Reused pipeline at 48 kHz stereo with 100 ms (19.2 KB frame -> 38.4 KB ringbuf) auto-grows ringbuffer */
+    size_t free_before_grow = esp_get_free_heap_size();
+    const uint32_t bytes_100ms_48k = 48000U * 2U * (bits / 8U) * 100U / 1000U;
+    buf_cfg.audio_render_frame_ms = 100;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_buffer_config(c->player, &buf_cfg));
+    pt_set_pcm_track(c->player, 48000, 2, bits);
+    audio_render_reset_write_bytes();
+    pt_run_submit_pcm_wait_finished(c, 48000, 2, bits, 250);
+    TEST_ASSERT_GREATER_THAN_UINT32(0, audio_render_get_write_bytes());
+    size_t free_after_grow = esp_get_free_heap_size();
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32_MESSAGE(bytes_100ms_48k * 2U - 8192U,
+                                                (uint32_t)(free_before_grow - free_after_grow),
+                                                "Audio ringbuffer must grow to at least 2x 100 ms frame size");
 
     pt_fixture_cleanup_slot(0);
 }

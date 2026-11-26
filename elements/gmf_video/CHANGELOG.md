@@ -28,6 +28,7 @@
 - Suppressed false error logs in `vid_dec` and `vid_overlay` when ports return `ESP_GMF_IO_ABORT` on stop
 - `vid_ppa` refuses a frame when the live software-bridge size exceeds the scratch allocated at open
 - Shared `esp_gmf_video_handle_events` updates `src_info` through `esp_gmf_video_el_set_src_info`
+- Propagated `decoded_frame.pts` from the video decoder instead of overwriting it with `in_load->pts`, and skipped empty DPB reorder delay frames (`decoded_size == 0`) in `vid_dec`
 
 ## v1.1.1
 

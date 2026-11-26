@@ -54,6 +54,14 @@ esp_gmf_err_t player_data_bus_set_lazy_block(player_data_bus_t *bus, uint32_t it
  */
 esp_gmf_err_t player_data_bus_ensure_block(player_data_bus_t *bus, uint32_t item_size);
 
+/**
+ * @brief  Ensure the inner byte ringbuffer is at least `min_size` bytes when idle
+ *
+ * @note  Replaces `bus->inner` only when `cur_size < min_size`, `active_readers == 0`,
+ *        and `filled == 0`. Returns ESP_GMF_ERR_INVALID_STATE if data or readers are active.
+ */
+esp_gmf_err_t player_data_bus_ensure_ringbuf(player_data_bus_t *bus, uint32_t min_size);
+
 /** @brief Return the underlying GMF data bus handle (NULL if not allocated yet). */
 esp_gmf_db_handle_t player_data_bus_inner(player_data_bus_t *bus);
 

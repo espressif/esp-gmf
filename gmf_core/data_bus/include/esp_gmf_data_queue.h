@@ -63,6 +63,10 @@ esp_gmf_data_queue_t *esp_gmf_data_queue_create(int size);
 /**
  * @brief  Wakeup thread which wait on queue data
  *
+ * @note  Sets the abort flag (`quit = 1`), wakes blocked readers and writers, and waits
+ *        until all in-flight `acquire_write` / `release_write` / `acquire_read` /
+ *        `release_read` callers (`user == 0`) have exited before returning.
+ *
  * @param[in]  queue  Data queue instance
  *
  * @return

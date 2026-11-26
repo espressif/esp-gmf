@@ -32,6 +32,7 @@ extern "C" {
 #define _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE  (1 << 11)  // Decoder video seek done
 #define _CTRL_DECODER_AUDIO_FRAME_DONE        (1 << 12)  // BLOCK: audio decoder finished one frame
 #define _CTRL_DECODER_VIDEO_FRAME_DONE        (1 << 13)  // BLOCK: video decoder finished one frame
+#define _CTRL_SUBMIT_IDLE                     (1 << 14)  // External submit_frame inflight count reached zero
 
 #define _CTRL_ALL_EVENTS  (_CTRL_DECODER_AUDIO_FRAME_DONE | _CTRL_DECODER_VIDEO_FRAME_DONE | _CTRL_PLAYER_RUN | _CTRL_PLAYER_PAUSED | _CTRL_PLAYER_RESUMED | _CTRL_PLAYER_STOPPED | _CTRL_PLAYER_SEEKING | _CTRL_RUN_TO_END | _CTRL_PLAYER_QUIT | _CTRL_PLAYER_SYNC_AUDIO_RESUMED | _CTRL_PLAYER_SYNC_VIDEO_RESUMED)
 

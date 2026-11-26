@@ -92,8 +92,9 @@ static uint32_t player_block_done_event(esp_player_stream_t *stream, esp_gmf_dat
     return 0;
 }
 
-static esp_gmf_data_queue_t *player_submit_queue(esp_player_stream_t *stream,
-                                                 esp_player_track_type_t track_type)
+static esp_player_err_t player_resolve_submit_queue(esp_player_stream_t *stream,
+                                                    esp_player_track_type_t track_type,
+                                                    esp_gmf_data_queue_t **out_queue)
 {
     uint8_t want = 0;
     if (track_type == ESP_PLAYER_TRACK_TYPE_NONE) {
@@ -103,22 +104,29 @@ static esp_gmf_data_queue_t *player_submit_queue(esp_player_stream_t *stream,
             want = ESP_PLAYER_MASK_VIDEO;
         } else {
             /* MASK_AV requires an explicit track_type on every frame. */
-            return NULL;
+            ESP_LOGE(TAG, "Invalid submit track_type=%d for av_mask=0x%x", (int)track_type, stream->av_mask);
+            return ESP_PLAYER_ERR_INVALID_ARG;
         }
     } else if (track_type == ESP_PLAYER_TRACK_TYPE_AUDIO) {
         want = ESP_PLAYER_MASK_AUDIO;
     } else if (track_type == ESP_PLAYER_TRACK_TYPE_VIDEO) {
         want = ESP_PLAYER_MASK_VIDEO;
     } else {
-        return NULL;
+        ESP_LOGE(TAG, "Invalid submit track_type=%d for av_mask=0x%x", (int)track_type, stream->av_mask);
+        return ESP_PLAYER_ERR_INVALID_ARG;
     }
     if ((stream->av_mask & want) == 0) {
-        return NULL;
+        ESP_LOGE(TAG, "Invalid submit track_type=%d for av_mask=0x%x", (int)track_type, stream->av_mask);
+        return ESP_PLAYER_ERR_INVALID_ARG;
     }
-    if (want == ESP_PLAYER_MASK_AUDIO) {
-        return stream->audio_side ? stream->audio_side->frame_queue : NULL;
+    esp_gmf_data_queue_t *q = (want == ESP_PLAYER_MASK_AUDIO)
+                                  ? (stream->audio_side ? stream->audio_side->frame_queue : NULL)
+                                  : (stream->video_side ? stream->video_side->frame_queue : NULL);
+    if (q == NULL) {
+        return ESP_PLAYER_ERR_INVALID_STATE;
     }
-    return stream->video_side ? stream->video_side->frame_queue : NULL;
+    *out_queue = q;
+    return ESP_PLAYER_ERR_OK;
 }
 
 static esp_gmf_err_io_t player_frame_queue_push_copy(esp_gmf_data_queue_t *queue,
@@ -162,6 +170,32 @@ static esp_gmf_err_io_t player_frame_queue_push_copy(esp_gmf_data_queue_t *queue
         node->load.buf = NULL;
         node->load.buf_length = 0;
     }
+    if (esp_gmf_data_queue_release_write(queue, (int)record_size) != 0) {
+        ESP_LOGE(TAG, "Failed to release frame queue write block");
+        return ESP_GMF_IO_FAIL;
+    }
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t player_frame_queue_push_block(esp_player_stream_t *stream,
+                                                      esp_gmf_data_queue_t *queue,
+                                                      uint32_t done_bit,
+                                                      const esp_gmf_payload_t *load)
+{
+    uint32_t record_size = player_frame_record_size(0, 0);
+    uint8_t *raw = NULL;
+    int ret = esp_gmf_data_queue_acquire_write(queue, (void **)&raw, (int)record_size,
+                                               ESP_GMF_DATA_QUEUE_WAIT_FOREVER);
+    if (ret != 0 || raw == NULL) {
+        return map_queue_err_code(ret);
+    }
+    /* Clear done_bit while queue->user > 0: esp_gmf_data_queue_wakeup() waits for
+     * queue->user == 0 before stop/finish/error sets done_bit, so done_bit cannot be lost. */
+    player_clear_events(stream, done_bit);
+    player_frame_node_t *node = player_frame_node_from_raw(raw);
+    memset(node, 0, sizeof(*node));
+    node->load = *load;
+    node->mode = ESP_PLAYER_DEC_FRAME_MODE_BLOCK;
     if (esp_gmf_data_queue_release_write(queue, (int)record_size) != 0) {
         ESP_LOGE(TAG, "Failed to release frame queue write block");
         return ESP_GMF_IO_FAIL;
@@ -325,6 +359,13 @@ void player_frame_queue_drain(esp_player_stream_t *stream, esp_gmf_data_queue_t 
     }
 }
 
+void player_frame_queue_abort(esp_gmf_data_queue_t *queue)
+{
+    if (queue != NULL) {
+        (void)esp_gmf_data_queue_wakeup(queue);
+    }
+}
+
 void player_frame_queue_reset(esp_player_stream_t *stream, esp_gmf_data_queue_t *queue,
                               player_frame_node_t **read_node)
 {
@@ -343,12 +384,22 @@ void player_frame_queue_destroy(esp_player_stream_t *stream, esp_gmf_data_queue_
     if (queue == NULL || *queue == NULL) {
         return;
     }
-    if (read_node && *read_node) {
-        player_frame_queue_release(stream, *queue, read_node);
+    esp_gmf_data_queue_t *q = *queue;
+    player_frame_queue_drain(stream, q, read_node);
+    player_frame_queue_abort(q);
+    if (stream != NULL) {
+        player_set_events(stream, _CTRL_DECODER_AUDIO_FRAME_DONE | _CTRL_DECODER_VIDEO_FRAME_DONE);
+        while (__atomic_load_n(&stream->submit_inflight, __ATOMIC_SEQ_CST) != 0) {
+            player_clear_events(stream, _CTRL_SUBMIT_IDLE);
+            if (__atomic_load_n(&stream->submit_inflight, __ATOMIC_SEQ_CST) == 0) {
+                break;
+            }
+            player_set_events(stream, _CTRL_DECODER_AUDIO_FRAME_DONE | _CTRL_DECODER_VIDEO_FRAME_DONE);
+            player_wait_events(stream, _CTRL_SUBMIT_IDLE, portMAX_DELAY);
+        }
     }
-    player_frame_queue_drain(stream, *queue, read_node);
-    esp_gmf_data_queue_destroy(*queue);
     *queue = NULL;
+    esp_gmf_data_queue_destroy(q);
 }
 
 uint32_t player_frame_queue_count(esp_gmf_data_queue_t *queue)
@@ -374,25 +425,28 @@ esp_player_err_t player_submit_frame_fill(esp_player_stream_t *stream,
         .needs_free = false,
         .meta_flag = frame->is_bad ? ESP_GMF_META_FLAG_AUD_RECOVERY_PLC : 0,
     };
-    esp_gmf_data_queue_t *queue = player_submit_queue(stream, frame->track_type);
-    if (queue == NULL) {
-        ESP_LOGE(TAG, "Invalid submit track_type=%d for av_mask=0x%x", (int)frame->track_type, stream->av_mask);
-        return ESP_PLAYER_ERR_INVALID_ARG;
+    esp_gmf_data_queue_t *queue = NULL;
+    esp_player_err_t q_err = player_resolve_submit_queue(stream, frame->track_type, &queue);
+    if (q_err != ESP_PLAYER_ERR_OK) {
+        return q_err;
     }
     uint32_t align = player_fill_buf_align(frame->track_type, stream->av_mask);
     esp_gmf_err_io_t ret = player_frame_queue_push_copy(queue, &load, align, timeout_ms);
     if (ret != ESP_GMF_IO_OK) {
-        return (ret == ESP_GMF_IO_TIMEOUT) ? ESP_PLAYER_ERR_TIMEOUT : ESP_PLAYER_ERR_FAIL;
+        if (ret == ESP_GMF_IO_TIMEOUT) {
+            return ESP_PLAYER_ERR_TIMEOUT;
+        }
+        return (ret == ESP_GMF_IO_ABORT) ? ESP_PLAYER_ERR_INVALID_STATE : ESP_PLAYER_ERR_FAIL;
     }
     return ESP_PLAYER_ERR_OK;
 }
 
 esp_player_err_t player_submit_frame_block(esp_player_stream_t *stream, esp_player_frame_t *frame)
 {
-    esp_gmf_data_queue_t *queue = player_submit_queue(stream, frame->track_type);
-    if (queue == NULL) {
-        ESP_LOGE(TAG, "Invalid submit track_type=%d for av_mask=0x%x", (int)frame->track_type, stream->av_mask);
-        return ESP_PLAYER_ERR_INVALID_ARG;
+    esp_gmf_data_queue_t *queue = NULL;
+    esp_player_err_t q_err = player_resolve_submit_queue(stream, frame->track_type, &queue);
+    if (q_err != ESP_PLAYER_ERR_OK) {
+        return q_err;
     }
     uint32_t done_bit = player_block_done_event(stream, queue);
     if (done_bit == 0) {
@@ -407,11 +461,13 @@ esp_player_err_t player_submit_frame_block(esp_player_stream_t *stream, esp_play
         .needs_free = false,
         .meta_flag = frame->is_bad ? ESP_GMF_META_FLAG_AUD_RECOVERY_PLC : 0,
     };
-    /* Per-stream done bit: audio and video threads may block concurrently on AV. */
-    player_clear_events(stream, done_bit);
-    if (player_frame_queue_push_ref(queue, &load, ESP_PLAYER_DEC_FRAME_MODE_BLOCK,
-                                    ESP_GMF_DATA_QUEUE_WAIT_FOREVER) != ESP_GMF_IO_OK) {
-        return ESP_PLAYER_ERR_FAIL;
+    if (stream->is_stop ||
+        (stream->main_state != ESP_PLAYER_STATE_PLAYING && stream->main_state != ESP_PLAYER_STATE_PREPARING)) {
+        return ESP_PLAYER_ERR_INVALID_STATE;
+    }
+    esp_gmf_err_io_t push_ret = player_frame_queue_push_block(stream, queue, done_bit, &load);
+    if (push_ret != ESP_GMF_IO_OK) {
+        return (push_ret == ESP_GMF_IO_ABORT) ? ESP_PLAYER_ERR_INVALID_STATE : ESP_PLAYER_ERR_FAIL;
     }
     return player_wait_events(stream, done_bit, portMAX_DELAY);
 }

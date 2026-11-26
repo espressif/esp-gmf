@@ -9,8 +9,16 @@
 
 #include "esp_player_advance.h"
 #include "esp_fourcc.h"
+#include "player_events.h"
 #include "player_internal.h"
 #include "player_submit_frame.h"
+
+static inline bool player_can_submit_frame(const esp_player_stream_t *stream)
+{
+    esp_player_state_t st = __atomic_load_n(&stream->main_state, __ATOMIC_SEQ_CST);
+    bool stopping = __atomic_load_n(&stream->is_stop, __ATOMIC_SEQ_CST);
+    return !stopping && (st == ESP_PLAYER_STATE_PLAYING || st == ESP_PLAYER_STATE_PREPARING);
+}
 
 void player_free_custom_elements(esp_player_stream_t *stream)
 {
@@ -107,18 +115,30 @@ esp_player_err_t esp_player_submit_frame(esp_player_handle_t handle, esp_player_
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
-    if (stream->main_state != ESP_PLAYER_STATE_PLAYING && stream->main_state != ESP_PLAYER_STATE_PREPARING) {
+    if (!player_can_submit_frame(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to submit frame. state: %d", stream->main_state);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
+    __atomic_add_fetch(&stream->submit_inflight, 1, __ATOMIC_SEQ_CST);
+    if (!player_can_submit_frame(stream)) {
+        if (__atomic_sub_fetch(&stream->submit_inflight, 1, __ATOMIC_SEQ_CST) == 0) {
+            player_set_events(stream, _CTRL_SUBMIT_IDLE);
+        }
+        ESP_LOGE(ESP_PLAYER_TAG, "Failed to submit frame. state: %d", stream->main_state);
+        return ESP_PLAYER_ERR_INVALID_STATE;
+    }
+    esp_player_err_t ret = ESP_PLAYER_ERR_NOT_SUPPORT;
     if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_FILL) {
-        return player_submit_frame_fill(stream, frame, timeout_ms);
+        ret = player_submit_frame_fill(stream, frame, timeout_ms);
+    } else if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_BLOCK) {
+        ret = player_submit_frame_block(stream, frame);
+    } else {
+        ESP_LOGE(ESP_PLAYER_TAG, "Failed to submit frame: set correct url first");
     }
-    if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_BLOCK) {
-        return player_submit_frame_block(stream, frame);
+    if (__atomic_sub_fetch(&stream->submit_inflight, 1, __ATOMIC_SEQ_CST) == 0) {
+        player_set_events(stream, _CTRL_SUBMIT_IDLE);
     }
-    ESP_LOGE(ESP_PLAYER_TAG, "Failed to submit frame: set correct url first");
-    return ESP_PLAYER_ERR_NOT_SUPPORT;
+    return ret;
 }
 
 esp_player_err_t esp_player_set_task_config(esp_player_handle_t handle, const esp_player_task_config_t *config)

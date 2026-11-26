@@ -218,6 +218,7 @@ TEST_CASE("[interface]:test_player_set_buffer_config", "[player][interface]")
 
     esp_player_buffer_config_t buffer_config = {
         .extractor_pool_size = 4096,
+        .audio_render_frame_ms = 20,
         .http_read_buf_size = 8192,
         .prebuffer_resume_ms = 1000,
         .rebuffer_enter_ms = 200,
@@ -228,6 +229,19 @@ TEST_CASE("[interface]:test_player_set_buffer_config", "[player][interface]")
     esp_player_err_t ret = esp_player_set_buffer_config(player, &buffer_config);
     TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, ret);
 
+    buffer_config.audio_render_frame_ms = ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MIN;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_buffer_config(player, &buffer_config));
+
+    buffer_config.audio_render_frame_ms = ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MAX;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_buffer_config(player, &buffer_config));
+
+    buffer_config.audio_render_frame_ms = ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MIN - 1;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG, esp_player_set_buffer_config(player, &buffer_config));
+
+    buffer_config.audio_render_frame_ms = ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MAX + 1;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG, esp_player_set_buffer_config(player, &buffer_config));
+
+    buffer_config.audio_render_frame_ms = 0;
     ret = esp_player_set_buffer_config(player, &buffer_config);
     TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, ret);
 
@@ -382,6 +396,24 @@ TEST_CASE("[interface]:test_player_set_speed", "[player][interface]")
     _ret = esp_player_deinit(player);
     TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, _ret);
     audio_render_destroy_handle();
+}
+
+TEST_CASE("[interface]:test_player_set_loop", "[player][interface]")
+{
+    esp_player_handle_t player = NULL;
+    CREATE_TEST_PLAYER(player);
+
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(player, ESP_PLAYER_LOOP_NONE));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(player, 1));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(player, 5));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(player, ESP_PLAYER_LOOP_INFINITE));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(player, ESP_PLAYER_LOOP_NONE));
+
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG, esp_player_set_loop(NULL, ESP_PLAYER_LOOP_NONE));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG, esp_player_set_loop(player, -2));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG, esp_player_set_loop(player, INT32_MIN));
+
+    DESTROY_TEST_PLAYER(player);
 }
 
 TEST_CASE("[interface]:test_player_get_state", "[player][interface]")

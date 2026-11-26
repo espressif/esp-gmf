@@ -53,7 +53,7 @@ Suitable for scenarios with large processing rate differences between upstream a
 fifo
 ^^^^
 
-A fifo is a first-in-first-out queue that passes by address. ``acquire_write`` returns a free payload container; the element writes into it and enqueues it via ``release_write``; ``acquire_read`` dequeues the filled payload from the front for downstream to read. Data is passed by address in the queue without internal memcpy.
+A fifo is a first-in-first-out queue that passes by address. ``acquire_write`` returns a free payload container; the element writes into it and enqueues it via ``release_write`` (if ``valid_size == 0`` and ``is_last == false``, the write is rolled back and the node stays in the free list); ``acquire_read`` dequeues the filled payload from the front for downstream to read. Data is passed by address in the queue without internal memcpy.
 
 .. code:: c
 
@@ -81,7 +81,7 @@ A pbuf is a payload pointer queue. It does not allocate buffers; it only queues 
 
     esp_gmf_db_new_pbuf(depth, &db);
 
-Suitable for scenarios where data is already in a fixed memory region (such as a DMA capture buffer). The producer submits a payload pointer carrying the buffer address to pbuf; downstream then obtains the same payload pointer. Since pbuf does not block, the producer must ensure the queue does not overflow on its own.
+Suitable for scenarios where data is already in a fixed memory region (such as a DMA capture buffer). The producer submits a payload pointer carrying the buffer address to pbuf (a ``release_write`` with ``valid_size == 0`` and ``is_last == false`` rolls back the slot without queuing an empty block); downstream then obtains the same payload pointer. Since pbuf does not block, the producer must ensure the queue does not overflow on its own.
 
 Both block and pbuf pass data as entire payload blocks. If a downstream element needs to read by an arbitrary number of bytes, it can use the byte cache inside the element: load the acquired block payload into ``esp_gmf_cache``, then read data at a fixed or arbitrary length via ``esp_gmf_cache_acquire``. This preserves the zero-copy transfer of block/pbuf while converting the element's internal access granularity to byte-level reading.
 

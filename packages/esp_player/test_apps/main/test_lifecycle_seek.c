@@ -21,9 +21,9 @@
 
 #include "player_test_fixture.h"
 
-static const char *TAG = "TEST_LIFECYCLE_SEEK";
-
 #define ARRAY_SIZE(a)  (sizeof(a) / sizeof((a)[0]))
+
+static const char *TAG = "TEST_LIFECYCLE_SEEK";
 
 static const pt_step_t k_seq_rf[] = {
     PT_STEP_RUN(),
@@ -616,6 +616,69 @@ TEST_CASE("[edge]:test_player_get_play_time_before_render", "[player][scenario]"
     pt_fixture_cleanup_slot(0);
 }
 
+TEST_CASE("[edge]:test_player_get_play_time_mask_av_single_track", "[player][scenario]")
+{
+    char m4a[TEST_PATH_MAX_LEN] = {0};
+    char vid[TEST_PATH_MAX_LEN] = {0};
+    char mp4[TEST_PATH_MAX_LEN] = {0};
+    if (!pt_get_first_file(TEST_FILE_AUDIO_PATH, ".m4a", m4a, sizeof(m4a))
+        || !pt_get_first_file(TEST_FILE_VIDEO_PATH, NULL, vid, sizeof(vid))
+        || !pt_get_first_file(TEST_FILE_AV_PATH, ".mp4", mp4, sizeof(mp4))) {
+        TEST_IGNORE_MESSAGE("Missing audio, video, or av test file, skip");
+    }
+
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, pt_fixture_create_av(0));
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+
+    /* 1. Audio-only file under ESP_PLAYER_MASK_AV: play, seek, and stop position */
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, m4a));
+    TEST_ASSERT_TRUE(pt_run_and_wait_played(c));
+    pt_assert_clock_advances(c, 300, 3000);
+
+    uint64_t dur = 0;
+    if (esp_player_get_duration(c->player, &dur) == ESP_PLAYER_ERR_OK && dur >= 4000) {
+        uint64_t target = dur / 2;
+        pt_clear_bits(c, PT_EVT_SEEK_DONE | PT_EVT_ERROR);
+        TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_seek(c->player, target));
+        TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_SEEK_DONE, PT_TIMEOUT_SEEK_MS));
+        pt_assert_clock_advances(c, 300, 3000);
+    }
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    uint64_t stopped_pos = 0;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_play_time(c->player, &stopped_pos));
+    TEST_ASSERT_GREATER_THAN(0, (uint32_t)stopped_pos);
+
+    /* 2. Video-only (or surviving video) file under ESP_PLAYER_MASK_AV: play and stop position */
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, vid));
+    pt_clear_bits(c, PT_EVT_PLAYED | PT_EVT_ERROR | PT_EVT_FINISHED);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run(c->player));
+    TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_PLAYED, PT_TIMEOUT_PLAY_MS));
+    pt_clear_bits(c, PT_EVT_ERROR);
+    pt_assert_clock_advances(c, 200, 3000);
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    stopped_pos = 0;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_play_time(c->player, &stopped_pos));
+    TEST_ASSERT_GREATER_THAN(0, (uint32_t)stopped_pos);
+
+    /* 3. Dual-track AV file: play_time must not jump ahead on video and rewind when audio starts */
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, mp4));
+    TEST_ASSERT_TRUE(pt_run_and_wait_played(c));
+    uint64_t max_seen = 0;
+    uint64_t cur_pos = 0;
+    int64_t deadline_us = esp_timer_get_time() + 4000000;
+    while (esp_timer_get_time() < deadline_us && cur_pos < 400) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_play_time(c->player, &cur_pos));
+        TEST_ASSERT_TRUE_MESSAGE(cur_pos + 100 >= max_seen, "AV play_time rewound during startup");
+        if (cur_pos > max_seen) {
+            max_seen = cur_pos;
+        }
+    }
+    pt_assert_u64_range(400, UINT64_MAX, cur_pos, "AV play_time did not advance");
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    pt_fixture_cleanup_slot(0);
+}
+
 TEST_CASE("[edge]:test_player_seek_boundaries", "[player][scenario]")
 {
     char m4a[TEST_PATH_MAX_LEN] = {0};
@@ -925,5 +988,128 @@ TEST_CASE("[scenario]:test_player_set_dec_cfg_and_reconfig", "[player][scenario]
     pt_assert_clock_advances(c, 300, 3000);
     TEST_ASSERT_TRUE(pt_stop_and_wait(c));
 
+    pt_fixture_cleanup_slot(0);
+}
+
+TEST_CASE("[scenario]:test_player_set_loop_playback", "[player][scenario]")
+{
+    char m4a[TEST_PATH_MAX_LEN] = {0};
+    if (!pt_get_first_file(TEST_FILE_AUDIO_PATH, ".m4a", m4a, sizeof(m4a))) {
+        TEST_IGNORE_MESSAGE("No .m4a file found, skip");
+    }
+
+    QueueHandle_t evt_q = xQueueCreate(32, sizeof(esp_player_event_msg_t));
+    TEST_ASSERT_NOT_NULL(evt_q);
+
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, pt_fixture_create_audio(0, 44100, 16, 2));
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_event_queue(c->player, evt_q));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, m4a));
+
+    /* 1. Baseline: single play (loop_count = 0) */
+    audio_render_reset_write_bytes();
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(c->player, ESP_PLAYER_LOOP_NONE));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run_to_end(c->player));
+    uint32_t single_bytes = audio_render_get_write_bytes();
+    TEST_ASSERT_GREATER_THAN_UINT32(0, single_bytes);
+    xQueueReset(evt_q);
+
+    /* 2. Repeat once (loop_count = 1 -> 2 total plays): exactly 1 PLAYED and 1 FINISHED */
+    audio_render_reset_write_bytes();
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(c->player, 1));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run_to_end(c->player));
+    uint32_t loop_bytes = audio_render_get_write_bytes();
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(single_bytes * 18U / 10U, loop_bytes);
+
+    uint32_t played_cnt = 0;
+    uint32_t finished_cnt = 0;
+    esp_player_event_msg_t msg = {0};
+    while (xQueueReceive(evt_q, &msg, 0) == pdTRUE) {
+        if (msg.event_type == ESP_PLAYER_EVENT_PLAYED) {
+            played_cnt++;
+        } else if (msg.event_type == ESP_PLAYER_EVENT_FINISHED) {
+            finished_cnt++;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32(1, played_cnt);
+    TEST_ASSERT_EQUAL_UINT32(1, finished_cnt);
+
+    /* 3. Infinite loop + dynamic cancel (set_loop(0) while PLAYING) finishes after current pass */
+    audio_render_reset_write_bytes();
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(c->player, ESP_PLAYER_LOOP_INFINITE));
+    TEST_ASSERT_TRUE(pt_run_and_wait_played(c));
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(15000);
+    uint32_t target_bytes = single_bytes + single_bytes / 4U;
+    while (audio_render_get_write_bytes() < target_bytes && (int32_t)(xTaskGetTickCount() - deadline) < 0) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(target_bytes, audio_render_get_write_bytes());
+    TEST_ASSERT_EQUAL_MESSAGE(0, xEventGroupGetBits(c->event_group) & PT_EVT_FINISHED,
+                              "Infinite loop must not emit FINISHED between passes");
+    esp_player_state_t state = ESP_PLAYER_STATE_IDLE;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_state(c->player, &state));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PLAYING, state);
+
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(c->player, ESP_PLAYER_LOOP_NONE));
+    TEST_ASSERT_TRUE_MESSAGE(pt_wait_bits(c, PT_EVT_FINISHED, 10000),
+                             "Playback did not finish after cancelling loop");
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_state(c->player, &state));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_FINISHED, state);
+
+    /* 4. esp_player_stop() clears loop_count so the next run plays only once unless set again */
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(c->player, ESP_PLAYER_LOOP_INFINITE));
+    TEST_ASSERT_TRUE(pt_run_and_wait_played(c));
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    audio_render_reset_write_bytes();
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run_to_end(c->player));
+    TEST_ASSERT_UINT32_WITHIN(single_bytes / 5U, single_bytes, audio_render_get_write_bytes());
+
+    /* 5. Pause/resume and seek across loop pass boundaries (while next pass brings up pipelines) */
+    audio_render_reset_write_bytes();
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_loop(c->player, 2));
+    TEST_ASSERT_TRUE(pt_run_and_wait_played(c));
+    TEST_ASSERT_TRUE(pt_wait_queue_event(evt_q, ESP_PLAYER_EVENT_AUDIO_INFO_PARSED, 3000));
+    uint64_t play_ms = 0;
+    deadline = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
+    while ((esp_player_get_play_time(c->player, &play_ms) != ESP_PLAYER_ERR_OK || play_ms < 500)
+           && (int32_t)(xTaskGetTickCount() - deadline) < 0) {
+        taskYIELD();
+    }
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(500, (uint32_t)play_ms);
+    xQueueReset(evt_q);
+    /* start_playback() of pass 2 resets sync_handle (play_ms -> 0) before starting the extractor. */
+    deadline = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
+    while ((esp_player_get_play_time(c->player, &play_ms) != ESP_PLAYER_ERR_OK || play_ms != 0)
+           && (int32_t)(xTaskGetTickCount() - deadline) < 0) {
+        taskYIELD();
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)play_ms);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_pause(c->player));
+    TEST_ASSERT_TRUE_MESSAGE(pt_wait_queue_event(evt_q, ESP_PLAYER_EVENT_AUDIO_INFO_PARSED, 3000),
+                             "Pass 2 REPORT_TRACK_INFO/REPORT_AUDIO_INFO must be processed while PAUSED");
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_resume(c->player));
+
+    deadline = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
+    while ((esp_player_get_play_time(c->player, &play_ms) != ESP_PLAYER_ERR_OK || play_ms < 500)
+           && (int32_t)(xTaskGetTickCount() - deadline) < 0) {
+        taskYIELD();
+    }
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(500, (uint32_t)play_ms);
+    deadline = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
+    while ((esp_player_get_play_time(c->player, &play_ms) != ESP_PLAYER_ERR_OK || play_ms != 0)
+           && (int32_t)(xTaskGetTickCount() - deadline) < 0) {
+        taskYIELD();
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)play_ms);
+    pt_clear_bits(c, PT_EVT_SEEK_DONE);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_seek(c->player, 500));
+    TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_SEEK_DONE, PT_TIMEOUT_SEEK_MS));
+    TEST_ASSERT_TRUE_MESSAGE(pt_wait_bits(c, PT_EVT_FINISHED, 10000),
+                             "Loop playback did not finish after boundary pause/resume and seek");
+    TEST_ASSERT_EQUAL_MESSAGE(0, xEventGroupGetBits(c->event_group) & PT_EVT_ERROR,
+                              "Unexpected error during loop boundary pause/seek");
+
+    esp_player_set_event_queue(c->player, NULL);
+    vQueueDelete(evt_q);
     pt_fixture_cleanup_slot(0);
 }

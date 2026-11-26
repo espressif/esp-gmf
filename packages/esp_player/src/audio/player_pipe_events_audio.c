@@ -14,8 +14,6 @@
 #include "player_extractor.h"
 #include "player_state.h"
 
-static const char *TAG = "ESP_PLAYER_PIPE_EVT";
-
 #define AUDIO_INFO_TO_PLAYER_INFO(player_info, gmf_info)  do {             \
     (player_info)->audio_info.sample_rate     = (gmf_info)->sample_rates;  \
     (player_info)->audio_info.channels        = (gmf_info)->channels;      \
@@ -24,6 +22,8 @@ static const char *TAG = "ESP_PLAYER_PIPE_EVT";
         (player_info)->audio_info.bitrate = (gmf_info)->bitrate;           \
     }                                                                      \
 } while (0)
+
+static const char *TAG = "ESP_PLAYER_PIPE_EVT";
 
 esp_gmf_err_t _audio_decoder_pipe_event_handler(esp_gmf_event_pkt_t *event, void *ctx)
 {
