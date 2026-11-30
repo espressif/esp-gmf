@@ -30,10 +30,10 @@
   - **CAP Initiator / BAP Unicast Client**：发现远端 Sink ASE，并以 TMAP UMS initiator 推送单耳或 CSIP 协调立体声媒体
   - **BAP Broadcast Source/Sink**：发送或接收 LC3 广播音频流
   - **Scan Delegator**：接收 Broadcast Assistant 的广播发现与同步请求
-  - **TMAP 支持**：配置 CT、UMR、UMS、BMR、BMS 等电话与媒体角色组合
+  - **TMAP 支持**：配置 CT、UMR、UMS、BMR、BMS 角色组合；UMR 必须同时配置规范要求的 BMR，CG 在 TBS（Call Control）Server 可用前会被拒绝
   - **VCP/MCP/MICP/CCP/CSIP**：支持音量、媒体控制、麦克风、通话控制与协同组能力
 - **事件回调模型**（`esp_bt_audio_event_cb_t`）
-  - 连接/发现状态、设备发现
+  - 连接状态。经典查询和 LE Audio 广播从 host GAP 回调解析
   - stream 分配/启动/停止/释放
   - 媒体控制命令、播放状态/元数据
   - 绝对/相对音量事件
@@ -43,6 +43,7 @@
   - 查询 codec 信息、方向、上下文
   - 查询 LE Audio stream 的 ISO 间隔（`esp_bt_audio_stream_get_iso_interval`）
   - 获取/释放读、写数据包
+  - 当 handle 需要超出事件回调生命周期时，持有/释放 stream 引用
 - **可选 ESP-GMF 集成**
   - `esp_gmf_io_bt` 将蓝牙 stream 接入 GMF pipeline
 
@@ -83,7 +84,6 @@ flowchart TB
 | `esp_bt_audio.h` | 模块 init/deinit + 事件回调对接 |
 | `esp_bt_audio_event.h` | 事件枚举与事件数据结构 |
 | `esp_bt_audio_defs.h` | roles（A2DP/HFP/AVRCP）与基础定义 |
-| `esp_bt_audio_host.h` | host 配置结构（Bluedroid/NimBLE） |
 | `esp_bt_audio_classic.h` | Classic discovery/connect/scan-mode 辅助接口（Bluedroid） |
 | `esp_bt_audio_le.h` | LE Audio 扫描、连接、断开与广播同步辅助接口（NimBLE） |
 | `esp_bt_audio_stream.h` | stream 抽象：codec/方向/context + packet API |
@@ -101,9 +101,11 @@ flowchart TB
 
 | 事件 | `event_data` 数据类型 | 常见用途 |
 |------|------------------------|----------|
-| `ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG` | `esp_bt_audio_event_connection_st_t` | 连接状态/scan 策略 |
-| `ESP_BT_AUDIO_EVENT_DISCOVERY_STATE_CHG` | `esp_bt_audio_event_discovery_st_t` | 扫描流程 |
-| `ESP_BT_AUDIO_EVENT_DEVICE_DISCOVERED` | `esp_bt_audio_event_device_discovered_t` | 设备列表/自动连接 |
+| `ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG` | `esp_bt_audio_event_classic_profile_st_t` | 分别跟踪 A2DP/HFP/AVRCP/PBAP |
+| `ESP_BT_AUDIO_EVENT_LE_PEER_STATE_CHG` | `esp_bt_audio_event_le_peer_st_t` | 跟踪 LE ACL 与安全状态 |
+| `ESP_BT_AUDIO_EVENT_LE_SERVICE_DISCOVERY_STATE_CHG` | `esp_bt_audio_event_le_service_discovery_st_t` | 跟踪 GATT 服务发现过程 |
+| `ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITY_STATE_CHG` | `esp_bt_audio_event_le_remote_capability_st_t` | 跟踪远端 LE Audio 服务和角色能力 |
+| `ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITIES_COMPLETE` | `esp_bt_audio_le_remote_capability_snapshot_t` | 获取远端能力聚合结果 |
 | `ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG` | `esp_bt_audio_event_stream_st_t` | pipeline 绑定与启停 |
 | `ESP_BT_AUDIO_EVENT_MEDIA_CTRL_CMD` | `esp_bt_audio_event_media_ctrl_t` | 远端播控命令处理 |
 | `ESP_BT_AUDIO_EVENT_PLAYBACK_STATUS_CHG` | `esp_bt_audio_event_playback_st_t` | 播放状态/进度 |
@@ -130,7 +132,7 @@ sequenceDiagram
   App->>BT: esp_bt_audio_init(roles + event_cb)
   App->>Host: 发现/连接辅助（可选）
   Host-->>BT: 连接事件
-  BT-->>App: ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG
+  BT-->>App: ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG
   App->>BT: esp_bt_audio_media_start(A2DP_SRC)
   BT->>Host: 启动发送
   Host-->>BT: 启动成功
@@ -151,7 +153,7 @@ sequenceDiagram
   participant Host as Bluetooth host
   App->>BT: esp_bt_audio_init(roles + event_cb)
   Host-->>BT: 连接事件
-  BT-->>App: ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG
+  BT-->>App: ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG
   Host-->>BT: stream 打开（远端 source 已启动）
   BT-->>App: ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG (ALLOCATED)
   App->>App: 配置解码器
@@ -180,8 +182,9 @@ stateDiagram-v2
   [*] --> ALLOCATED: 创建 stream
   ALLOCATED --> STARTED: 音频激活
   STARTED --> STOPPED: 音频停止或挂起
-  STOPPED --> RELEASED: 清理并销毁
-  RELEASED --> [*]
+  STOPPED --> RELEASED: 释放传输资源
+  RELEASED --> ALLOCATED: 可复用 LE stream 重新配置
+  RELEASED --> [*]: Classic profile 释放 owner
 ```
 
 说明：
@@ -189,7 +192,13 @@ stateDiagram-v2
 - **ALLOCATED**：读取 codec/dir/context，分配编解码资源并完成必要的初始化配置
 - **STARTED**：开启编码/解码过程（开始处理音频数据）
 - **STOPPED**：停止编码/解码过程
-- **RELEASED**：释放资源并完成清理
+- **RELEASED**：应用解除资源绑定。Classic stream 进入关闭状态，并在最后一个持有引用释放后销毁；
+  LE stream 在正常 BAP release 后仍可复用，仅在 profile teardown 时关闭。若当前 LE allocation 尚未
+  上报 RELEASED，teardown 会补发最终 STOPPED/RELEASED 清理状态。
+
+stream 状态事件中的 `stream_handle` 是 borrowed handle，只保证在事件回调执行期间有效。若需保存该
+handle 或交给异步任务，必须在回调内调用 `esp_bt_audio_stream_retain()`，使用结束后调用
+`esp_bt_audio_stream_release()`。`esp_gmf_io_bt_set_stream()` 会自动为其绑定执行对应的引用持有和释放。
 
 #### 典型数据流
 
@@ -223,7 +232,7 @@ flowchart LR
 
 ### 环境要求
 
-- **ESP-IDF**：`>= 5.5`（见 `idf_component.yml`）
+- **ESP-IDF**：`>= 5.5`（见 `idf_component.yml`）；LE Audio 要求 `>= 6.1.1`
 
 ### 集成到工程
 
@@ -275,24 +284,25 @@ BAP Broadcast Source 可通过 `esp_bt_audio_le_bsrc_cfg_t` 配置同一 BIG 内
 典型初始化流程：
 
 1. 初始化 NVS（Bluetooth 会用到）
-2. 初始化并使能 BT controller（`esp_bt_controller_init` / `enable`）
-3. 准备 host 配置（Classic 使用 `esp_bt_audio_host_bluedroid_cfg_t`，LE Audio 使用 `esp_bt_audio_host_nimble_cfg_t`）
-4. 指定 Classic 和/或 LE roles + event callback，调用 `esp_bt_audio_init()`
+2. 调用 `esp_bt_hub_init()`，设置设备名、自动配对选项和 controller 配置
+3. 指定 Classic 和/或 LE roles + event callback，调用 `esp_bt_audio_init()`
 
 最小示例骨架：
 
 ```c
 #include "esp_bt_audio.h"
-#include "esp_bt_audio_host.h"
+#include "esp_bt_hub.h"
 
 static void bt_audio_event_cb(esp_bt_audio_event_t event, void *event_data, void *user_data);
 
 void init_bt_audio(void)
 {
-    esp_bt_audio_host_bluedroid_cfg_t host_cfg = ESP_BT_AUDIO_HOST_BLUEDROID_CFG_DEFAULT();
+    esp_bt_hub_config_t host_cfg = ESP_BT_HUB_CONFIG_DEFAULT();
+
+    snprintf(host_cfg.device_name, sizeof(host_cfg.device_name), "ESP-BT-Audio");
+    ESP_ERROR_CHECK(esp_bt_hub_init(&host_cfg));
 
     esp_bt_audio_config_t cfg = {
-        .host_config = &host_cfg,
         .event_cb = bt_audio_event_cb,
         .event_user_ctx = NULL,
         .classic.roles = ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SNK | ESP_BT_AUDIO_CLASSIC_ROLE_AVRC_TG,
@@ -304,7 +314,13 @@ void init_bt_audio(void)
 
 ### 事件处理
 
-应用在初始化时注册事件回调（`event_cb`），连接状态、发现、stream 生命周期、播控命令、元数据与音量等均由该回调上报。在回调中根据 `event` 分支，将 `event_data` 转为对应类型后处理。
+应用在初始化时注册事件回调（`event_cb`），Classic Profile 状态、LE peer 与 capability 状态、stream 生命周期、播控命令、元数据与音量由该回调上报。Classic Profile 连接与 LE ACL、安全状态是不同层级。LE GATT 服务发现有独立的过程状态；远端能力描述 peer 端点，例如本地 MCC 发现的远端 MCS Server。TMAP capability 为 available 时，peer 角色位掩码位于 `data.tmap.roles`；其他情况忽略 capability-specific union 数据。最终聚合快照也可通过 `esp_bt_audio_le_get_remote_capabilities()` 查询。设备发现使用 host GAP 订阅：`esp_bt_hub_classic_inquiry_result_parse()` 填充 Classic 查询结果。LE Audio 广播先调用 `esp_bt_hub_le_adv_report_parse()`，再调用 `esp_bt_audio_le_adv_report_parse()`。在回调中根据 `event` 分支，将 `event_data` 转为对应类型后处理。回调在上报事件的上下文中同步执行，不存在独立的事件分发任务。回调应尽快返回，不执行阻塞操作，也不调用可能等待同一 Bluetooth host 或 profile 任务的 API。`event_data` 及其引用的内存只在回调返回前有效；普通 payload 加入其他任务队列前应深拷贝，stream handle 则应在回调内 retain，并在异步消费者结束后 release。
+
+远端能力标识描述 peer 角色：CAP Acceptor、BAP Unicast Server、CSIS Set Member、VCS Server、MCS Server 或 TBS Server。因此，本地 VCC、MCC 和 Call Control Client 的发现结果分别上报为远端 VCS、MCS 和 TBS Server 能力。
+
+LE Audio client 角色在初始化时注册各自的 profile discovery 操作。peer 完成安全连接且 host GATT 数据库就绪后，组件按照依赖顺序执行已注册操作：TMAP 先于 CAP/BAP，VCS 依赖已发现的 BAP Unicast Server，随后执行 TBS/MCS。不同 peer 的操作串行执行并受完成超时约束；可选或不适用的服务上报为 unavailable，不阻塞后续操作。
+
+A2DP 与 HFP 会上报 connecting、connected、disconnecting 和 disconnected；AVRCP 与 PBAP 的底层没有中间态回调，因此只上报 connected 和 disconnected。
 
 `bt_audio_event_cb` 框架示例（按需实现各 case）：
 
@@ -312,19 +328,29 @@ void init_bt_audio(void)
 static void bt_audio_event_cb(esp_bt_audio_event_t event, void *event_data, void *user_data)
 {
     switch (event) {
-    case ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG: {
-        // esp_bt_audio_event_connection_st_t *st = event_data;
-        // 根据连接状态更新 UI/逻辑，或调整 scan 策略（可连接/可发现）
+    case ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG: {
+        // esp_bt_audio_event_classic_profile_st_t *st = event_data;
+        // 分别维护 st->role 对应 Profile 的连接状态
         break;
     }
-    case ESP_BT_AUDIO_EVENT_DISCOVERY_STATE_CHG: {
-        // esp_bt_audio_event_discovery_st_t *st = event_data;
-        // 扫描开始/结束，可配合设备列表做发现流程控制
+    case ESP_BT_AUDIO_EVENT_LE_PEER_STATE_CHG: {
+        // esp_bt_audio_event_le_peer_st_t *st = event_data;
+        // 区分 ACL_CONNECTED、SECURED、DISCONNECTED 和 FAILED
         break;
     }
-    case ESP_BT_AUDIO_EVENT_DEVICE_DISCOVERED: {
-        // esp_bt_audio_event_device_discovered_t *dev = event_data;
-        // 将设备加入列表，或按策略发起连接
+    case ESP_BT_AUDIO_EVENT_LE_SERVICE_DISCOVERY_STATE_CHG: {
+        // esp_bt_audio_event_le_service_discovery_st_t *st = event_data;
+        // 跟踪 GATT 服务发现的 DISCOVERING、RESOLVED 或 FAILED
+        break;
+    }
+    case ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITY_STATE_CHG: {
+        // esp_bt_audio_event_le_remote_capability_st_t *st = event_data;
+        // TMAP capability 为 available 时读取 st->data.tmap.roles
+        break;
+    }
+    case ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITIES_COMPLETE: {
+        // esp_bt_audio_le_remote_capability_snapshot_t *snapshot = event_data;
+        // 检查 attempted、available、unavailable 和 failed 位掩码
         break;
     }
     case ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG: {
@@ -444,17 +470,13 @@ esp_gmf_pool_new_pipeline(pool, "io_file", el, sizeof(el) / sizeof(char *), "io_
 
 ### Classic 辅助接口
 
-当启用 Classic + Bluedroid 时，`esp_bt_audio_classic.h` 提供常用辅助操作，例如：
-
-- discovery start/stop
-- 按 role + 设备地址 connect/disconnect
-- 设置 scan mode（connectable/discoverable）
+`esp_bt_audio_classic.h` 按 role 连接或断开 Classic 音频。Inquiry、可发现性和 scan mode 属于 `esp_bt_hub`。音频组件不再设置 Classic 的 connectable 和 discoverable。应用必须调用 `esp_bt_hub_classic_scan_mode_set()` 投票。若未投 connectable，A2DP Sink 或 HFP 设备不可被连接。
 
 ### LE Audio 辅助接口
 
-当启用 LE Audio + NimBLE 时，`esp_bt_audio_le.h` 提供常用辅助操作，例如：
+启用 LE Audio 时，`esp_bt_audio_le.h` 提供常用辅助操作，例如：
 
-- 启停 LE scan（`esp_bt_audio_le_scan_start`、`esp_bt_audio_le_scan_stop`）
+- 启停 LE Audio 扫描（`esp_bt_audio_le_scan_start`、`esp_bt_audio_le_scan_stop`）。通用 LE 扫描和 bond 数据库使用 `esp_bt_hub_le_scan_start()`、`esp_bt_hub_le_bond_count()`
 - 连接/断开 LE ACL 链路（`esp_bt_audio_le_connect`、`esp_bt_audio_le_disconnect`）
 - 同步或终止同步广播音频（`esp_bt_audio_le_broadcast_sync`、`esp_bt_audio_le_pa_sync_terminate`）
 

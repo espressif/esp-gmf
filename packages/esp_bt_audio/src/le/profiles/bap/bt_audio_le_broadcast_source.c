@@ -8,11 +8,7 @@
 #include <string.h>
 #include <stdbool.h>
 
-#include "bt_audio_host_ops.h"
-#include "bt_audio_le_broadcast_source.h"
-#include "bt_audio_le_stream.h"
-#include "bt_audio_le_tx_group.h"
-
+#include "esp_bt_hub_le.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -22,23 +18,30 @@
 #include "esp_ble_audio_codec_api.h"
 #include "esp_ble_audio_defs.h"
 #include "esp_ble_iso_common_api.h"
+
+#include "bt_audio_le_broadcast_source.h"
 #include "bt_audio_le_lc3_preset.h"
+#include "bt_audio_le_stream.h"
+#include "bt_audio_le_tx_sync.h"
 
 /* net_buf_simple types are provided by esp_ble_iso through the Zephyr compatibility layer. */
 
-#define BT_AUDIO_LE_BSRC_CC_LTV_MAX          8
+#define BT_AUDIO_LE_BSRC_CC_LTV_MAX       8
+#define BT_AUDIO_PERIODIC_ADV_ITVL_MS(t)  ((t) * 1000 / 1250)
 
 /**
  * @brief  Runtime context for the broadcast source profile.
  */
 typedef struct {
-    esp_ble_audio_bap_broadcast_source_t *source;                                               /*!< BLE Audio broadcast source instance */
-    bt_audio_le_stream_t                **streams;                                              /*!< Source stream wrappers */
-    bt_audio_le_tx_group_t               *tx_group;                                             /*!< Shared BIG transmit pacer */
-    esp_ble_audio_bap_lc3_preset_t        preset;                                               /*!< Active LC3 preset */
-    uint8_t                               codec_data[CONFIG_BT_AUDIO_CODEC_CFG_MAX_DATA_SIZE];  /*!< Codec specific data buffer */
-    uint8_t                               codec_meta[CONFIG_BT_AUDIO_CODEC_CFG_MAX_METADATA_SIZE]; /*!< Codec metadata buffer */
-    uint8_t                               stream_count;                                         /*!< Number of source streams */
+    esp_ble_audio_bap_broadcast_source_t *source;                                                   /*!< BLE Audio broadcast source instance */
+    bt_audio_le_stream_t                **streams;                                                  /*!< Source stream wrappers */
+    bt_audio_le_tx_sync_t                *tx_sync;                                                  /*!< Shared BIG timestamp state */
+    esp_ble_audio_bap_lc3_preset_t        preset;                                                   /*!< Active LC3 preset */
+    uint8_t                               codec_data[CONFIG_BT_AUDIO_CODEC_CFG_MAX_DATA_SIZE];      /*!< Codec specific data buffer */
+    uint8_t                               codec_meta[CONFIG_BT_AUDIO_CODEC_CFG_MAX_METADATA_SIZE];  /*!< Codec metadata buffer */
+    uint8_t                               stream_count;                                             /*!< Number of source streams */
+    uint8_t                               big_adv_handle;                                           /*!< Extended advertising instance bound to the BIG */
+    bool                                  started;                                                  /*!< Broadcast source audio path is started */
     bool                                  big_adv_added;                                        /*!< BIG has been associated with extended advertising */
 } bt_audio_le_broadcast_source_ctx_t;
 
@@ -153,7 +156,7 @@ static const bt_audio_le_bsrc_preset_entry_t s_preset_table[] = {
 
 NET_BUF_SIMPLE_DEFINE(s_base_buf, 128);
 
-static esp_err_t bt_audio_le_broadcast_source_set_periodic_data(uint8_t adv_handle)
+static esp_err_t bt_audio_le_broadcast_source_set_periodic_data(esp_bt_hub_le_ext_adv_handle_t adv)
 {
     uint8_t per_adv_data[256];
     size_t pos = 0;
@@ -175,49 +178,80 @@ static esp_err_t bt_audio_le_broadcast_source_set_periodic_data(uint8_t adv_hand
     memcpy(per_adv_data + pos, s_base_buf.data, s_base_buf.len);
     pos += s_base_buf.len;
 
-    esp_err_t ret = bt_audio_host_periodic_adv_set_data(adv_handle, per_adv_data, pos);
+    esp_err_t ret = esp_bt_hub_le_periodic_adv_set_data(adv, per_adv_data, pos);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Set periodic adv data failed");
     }
     return ret;
 }
 
-esp_err_t bt_audio_le_broadcast_source_start_periodic_adv(uint8_t adv_handle)
+esp_err_t bt_audio_le_broadcast_source_start_periodic_adv(esp_bt_hub_le_ext_adv_handle_t adv)
 {
-    bt_audio_periodic_adv_params_t params = {0};
+    esp_bt_hub_le_periodic_adv_params_t params = {0};
 
     ESP_RETURN_ON_FALSE(s_bsrc && s_bsrc->source, ESP_ERR_INVALID_STATE, TAG, "Broadcast source not initialized");
 
     params.include_tx_power = false;
     params.itvl_min = BT_AUDIO_PERIODIC_ADV_ITVL_MS(100);
     params.itvl_max = BT_AUDIO_PERIODIC_ADV_ITVL_MS(100);
-    esp_err_t ret = bt_audio_host_periodic_adv_configure(adv_handle, &params);
+    esp_err_t ret = esp_bt_hub_le_periodic_adv_configure(adv, &params);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ESP_FAIL, TAG, "Failed to configure periodic adv");
 
-    ESP_RETURN_ON_ERROR(bt_audio_le_broadcast_source_set_periodic_data(adv_handle), TAG,
+    ESP_RETURN_ON_ERROR(bt_audio_le_broadcast_source_set_periodic_data(adv), TAG,
                         "Failed to set periodic adv data");
-    ret = bt_audio_host_periodic_adv_start(adv_handle);
+    ret = esp_bt_hub_le_periodic_adv_start(adv);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ESP_FAIL, TAG, "Failed to start periodic adv");
     return ESP_OK;
 }
 
-esp_err_t bt_audio_le_broadcast_source_start(uint8_t adv_handle)
+esp_err_t bt_audio_le_broadcast_source_start_advertising(esp_bt_hub_le_ext_adv_handle_t adv)
 {
-    esp_ble_iso_ext_adv_info_t info = {
-        .adv_handle = adv_handle,
-    };
+    ESP_RETURN_ON_FALSE(s_bsrc, ESP_ERR_INVALID_STATE, TAG,
+                        "Start advertising failed: broadcast source not initialized");
+    return bt_audio_le_broadcast_source_start_periodic_adv(adv);
+}
+
+esp_err_t bt_audio_le_broadcast_source_stop_advertising(esp_bt_hub_le_ext_adv_handle_t adv)
+{
+    ESP_RETURN_ON_FALSE(s_bsrc, ESP_ERR_INVALID_STATE, TAG,
+                        "Stop advertising failed: broadcast source not initialized");
+    esp_err_t ret = esp_bt_hub_le_periodic_adv_stop(adv);
+    ESP_RETURN_ON_FALSE(ret == ESP_OK, ESP_FAIL, TAG,
+                        "Stop advertising failed: periodic advertising stop failed");
+    return ESP_OK;
+}
+
+bool bt_audio_le_broadcast_source_uses_nonconnectable_advertising(void)
+{
+    return s_bsrc != NULL;
+}
+
+esp_err_t bt_audio_le_broadcast_source_start(esp_bt_hub_le_ext_adv_handle_t adv)
+{
+    uint8_t adv_instance = 0;
 
     ESP_RETURN_ON_FALSE(s_bsrc && s_bsrc->source, ESP_ERR_INVALID_STATE, TAG, "Broadcast source not initialized");
+    if (s_bsrc->started) {
+        return ESP_OK;
+    }
+    ESP_RETURN_ON_ERROR(esp_bt_hub_le_ext_adv_get_instance(adv, &adv_instance),
+                        TAG, "Failed to get extended advertising instance");
+    esp_ble_iso_ext_adv_info_t info = {
+        .adv_handle = adv_instance,
+    };
     for (uint8_t i = 0; i < s_bsrc->stream_count; i++) {
         bt_audio_le_stream_dispatch_allocated(s_bsrc->streams[i]);
     }
     if (!s_bsrc->big_adv_added) {
         ESP_RETURN_ON_ERROR(esp_ble_iso_big_ext_adv_add(&info), TAG, "Failed to add BIG ext adv");
+        s_bsrc->big_adv_handle = adv_instance;
         s_bsrc->big_adv_added = true;
     }
-    esp_err_t ret = esp_ble_audio_bap_broadcast_source_start(s_bsrc->source, adv_handle);
+    esp_err_t ret = esp_ble_audio_bap_broadcast_source_start(s_bsrc->source, adv_instance);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Start broadcast source failed: %s", esp_err_to_name(ret));
+    } else {
+        s_bsrc->started = true;
     }
     return ret;
 }
@@ -225,9 +259,14 @@ esp_err_t bt_audio_le_broadcast_source_start(uint8_t adv_handle)
 esp_err_t bt_audio_le_broadcast_source_stop(void)
 {
     ESP_RETURN_ON_FALSE(s_bsrc && s_bsrc->source, ESP_ERR_INVALID_STATE, TAG, "Broadcast source not initialized");
+    if (!s_bsrc->started) {
+        return ESP_OK;
+    }
     esp_err_t ret = esp_ble_audio_bap_broadcast_source_stop(s_bsrc->source);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Stop broadcast source failed: %s", esp_err_to_name(ret));
+    } else {
+        s_bsrc->started = false;
     }
     return ret;
 }
@@ -261,6 +300,16 @@ static esp_err_t bt_audio_le_bsrc_init_preset(bt_audio_le_broadcast_source_ctx_t
     ctx->preset.codec_cfg.data = ctx->codec_data;
     ctx->preset.codec_cfg.meta = ctx->codec_meta;
     return ESP_OK;
+}
+
+static bool bt_audio_le_bsrc_code_enables_encryption(const uint8_t code[ESP_BLE_ISO_BROADCAST_CODE_SIZE])
+{
+    for (size_t i = 0; i < ESP_BLE_ISO_BROADCAST_CODE_SIZE; i++) {
+        if (code[i] != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 esp_err_t bt_audio_le_broadcast_source_init(const esp_bt_audio_le_cfg_t *cfg, bt_audio_le_adv_builder_t adv_builder)
@@ -303,13 +352,8 @@ esp_err_t bt_audio_le_broadcast_source_init(const esp_bt_audio_le_cfg_t *cfg, bt
     s_bsrc->streams = heap_caps_calloc_prefer(stream_count, sizeof(*s_bsrc->streams), 2,
                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     ESP_GOTO_ON_FALSE(s_bsrc->streams, ESP_ERR_NO_MEM, fail, TAG, "No memory for broadcast streams");
-    ESP_GOTO_ON_ERROR(bt_audio_le_tx_group_create("bsrc_tx", &s_bsrc->tx_group), fail, TAG,
-                      "Failed to create broadcast TX group");
-    ESP_GOTO_ON_ERROR(bt_audio_le_tx_group_set_task_cfg(s_bsrc->tx_group,
-                                                        cfg->src_send_task_core_id,
-                                                        cfg->src_send_task_prio,
-                                                        cfg->src_send_task_stack_size),
-                      fail, TAG, "Invalid LE source send task configuration");
+    ESP_GOTO_ON_ERROR(bt_audio_le_tx_sync_create("bsrc_tx", &s_bsrc->tx_sync), fail, TAG,
+                      "Failed to create broadcast TX synchronization state");
 
     esp_ble_audio_bap_broadcast_source_stream_param_t stream_params[CONFIG_BT_BAP_BROADCAST_SRC_STREAM_COUNT];
     memset(stream_params, 0, sizeof(stream_params));
@@ -328,8 +372,8 @@ esp_err_t bt_audio_le_broadcast_source_init(const esp_bt_audio_le_cfg_t *cfg, bt
         s_bsrc->streams[i]->base.profile = ESP_BT_AUDIO_STREAM_PROFILE_LE_BROADCAST;
         s_bsrc->streams[i]->base.direction = ESP_BT_AUDIO_STREAM_DIR_SOURCE;
         s_bsrc->streams[i]->base.context = ESP_BT_AUDIO_STREAM_CONTEXT_MEDIA;
-        ESP_GOTO_ON_ERROR(bt_audio_le_tx_group_add(s_bsrc->tx_group, s_bsrc->streams[i]),
-                          fail, TAG, "Failed to add BIS stream to broadcast TX group");
+        ESP_GOTO_ON_ERROR(bt_audio_le_tx_sync_add(s_bsrc->tx_sync, s_bsrc->streams[i]), fail, TAG,
+                          "Failed to add BIS stream to TX synchronization state");
         stream_params[i].stream = &s_bsrc->streams[i]->bap_stream;
         stream_params[i].data = stream_cc[i];
         stream_params[i].data_len = sizeof(loc_ltv);
@@ -349,7 +393,7 @@ esp_err_t bt_audio_le_broadcast_source_init(const esp_bt_audio_le_cfg_t *cfg, bt
         .params = &subgroup,
         .qos = &s_bsrc->preset.qos,
         .packing = ESP_BLE_ISO_PACKING_SEQUENTIAL,
-        .encryption = cfg->bsrc.broadcast_code[0] != 0,
+        .encryption = bt_audio_le_bsrc_code_enables_encryption(cfg->bsrc.broadcast_code),
     };
     if (create_param.encryption) {
         memcpy(create_param.broadcast_code, cfg->bsrc.broadcast_code, ESP_BLE_ISO_BROADCAST_CODE_SIZE);
@@ -392,11 +436,20 @@ void bt_audio_le_broadcast_source_deinit(void)
         esp_ble_audio_bap_broadcast_source_stop(s_bsrc->source);
         esp_ble_audio_bap_broadcast_source_delete(s_bsrc->source);
     }
-    bt_audio_le_tx_group_destroy(s_bsrc->tx_group);
-    s_bsrc->tx_group = NULL;
+    if (s_bsrc->big_adv_added) {
+        esp_ble_iso_ext_adv_info_t info = {
+            .adv_handle = s_bsrc->big_adv_handle,
+        };
+        esp_err_t err = esp_ble_iso_big_ext_adv_delete(&info);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to delete BIG ext adv: %s", esp_err_to_name(err));
+        }
+    }
     for (uint8_t i = 0; i < s_bsrc->stream_count; i++) {
         bt_audio_le_stream_destroy(s_bsrc->streams ? s_bsrc->streams[i] : NULL);
     }
+    bt_audio_le_tx_sync_destroy(s_bsrc->tx_sync);
+    s_bsrc->tx_sync = NULL;
     heap_caps_free(s_bsrc->streams);
     s_bsrc->streams = NULL;
     heap_caps_free(s_bsrc);

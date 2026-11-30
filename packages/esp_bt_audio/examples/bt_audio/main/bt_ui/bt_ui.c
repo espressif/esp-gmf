@@ -6,10 +6,8 @@
 
 #include <inttypes.h>
 #include <stdbool.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -18,7 +16,7 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_lvgl_port.h"
+#include "esp_lv_adapter.h"
 #include "esp_board_manager.h"
 #include "esp_board_manager_defs.h"
 #include "dev_display_lcd.h"
@@ -55,12 +53,9 @@
 #define CHANNEL_ROW_H     32
 #define CHANNEL_DOT_SIZE  18
 #define CHANNEL_DOT_GAP   18
-#define NAME_AREA_LINES   5
 #define NAME_AREA_H       240
 #define DIALER_KEYPAD_SZ  92
 #define DIALER_KEY_GAP    16
-#define DIALER_START_Y    82
-#define DIALER_ROW_GAP    28
 
 #define CONTENT_H          BT_UI_HEIGHT
 #define VOL_BAR_W          6
@@ -80,7 +75,6 @@ typedef struct {
  * @brief  Runtime state for the Bluetooth demo UI.
  */
 struct bt_ui_t {
-    lv_disp_t                    *disp;                      /*!< Display instance used by LVGL */
     lv_obj_t                     *splash;                    /*!< Splash screen root object */
     lv_obj_t                     *main;                      /*!< Main UI root object */
     lv_obj_t                     *tabview;                   /*!< Main tabview (tab 0 = dialer, tab 1 = media) */
@@ -134,7 +128,6 @@ typedef struct {
     lv_obj_t *left_channel_dot;       /*!< Left-channel position indicator */
     lv_obj_t *right_channel_dot;      /*!< Right-channel position indicator */
     uint8_t  *cover_data;             /*!< Decoded cover-art buffer */
-    size_t    cover_size;             /*!< Decoded cover-art buffer size */
 #if LVGL_VERSION_MAJOR >= 9
     lv_image_dsc_t  cover_dsc;      /*!< Persistent descriptor for LVGL (src points here) */
 #else
@@ -486,7 +479,6 @@ static void bt_ui_media_set_cover_image(lv_obj_t *media_root, const uint8_t *dat
         if (refs->cover_data != NULL) {
             free(refs->cover_data);
             refs->cover_data = NULL;
-            refs->cover_size = 0;
         }
         return;
     }
@@ -557,7 +549,6 @@ static void bt_ui_media_set_cover_image(lv_obj_t *media_root, const uint8_t *dat
         free(refs->cover_data);
     }
     refs->cover_data = outbuf;
-    refs->cover_size = outimg.output_len;
 
     if (refs->cover_img != NULL) {
         uint32_t stride = (uint32_t)outimg.width * 2;  /* RGB565 = 2 bytes per pixel */
@@ -768,7 +759,6 @@ static lv_obj_t *bt_ui_media_create(lv_obj_t *parent,
     s_media_refs.left_channel_dot = left_channel_dot;
     s_media_refs.right_channel_dot = right_channel_dot;
     s_media_refs.cover_data = NULL;
-    s_media_refs.cover_size = 0;
     s_media_refs.play_pause_cb = play_pause_cb;
     s_media_refs.play_pause_ctx = play_pause_ctx;
     s_media_refs.prev_cb = prev_cb;
@@ -988,10 +978,10 @@ static void bt_ui_cover_task(void *arg)
         if (xQueueReceive(ui->cover_queue, &msg, portMAX_DELAY) != pdTRUE) {
             continue;
         }
-        if (ui->media != NULL && msg.data != NULL && msg.size > 0) {
-            lvgl_port_lock(0);
+        if (ui->media != NULL && (msg.data != NULL || msg.size == 0)) {
+            esp_lv_adapter_lock(-1);
             bt_ui_media_set_cover_image(ui->media, msg.data, msg.size);
-            lvgl_port_unlock();
+            esp_lv_adapter_unlock();
         } else if (msg.data != NULL) {
             free(msg.data);
         }
@@ -1013,51 +1003,41 @@ esp_err_t bt_ui_init(void)
         return ret == ESP_OK ? ESP_ERR_INVALID_STATE : ret;
     }
 
-    lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    lvgl_cfg.task_stack = 10240;
-    lvgl_cfg.task_stack_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "LVGL port init failed");
+    esp_lv_adapter_config_t adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
+    adapter_cfg.task_priority = 4;
+    adapter_cfg.task_stack_size = 10240;
+    adapter_cfg.stack_in_psram = true;
+    ESP_RETURN_ON_ERROR(esp_lv_adapter_init(&adapter_cfg), TAG, "LVGL adapter init failed");
     ESP_RETURN_ON_ERROR(bt_ui_assets_init(), TAG, "UI assets init failed");
 
-    lvgl_port_display_cfg_t disp_cfg = {
-        .io_handle = lcd_handles->io_handle,
-        .panel_handle = lcd_handles->panel_handle,
-        .buffer_size = lcd_cfg->lcd_width * LVGL_DRAW_BUF_LINES,
-        .double_buffer = true,
-        .hres = lcd_cfg->lcd_width,
-        .vres = lcd_cfg->lcd_height,
-        .monochrome = false,
-        .rotation = {
-            .swap_xy = lcd_cfg->swap_xy,
-            .mirror_x = lcd_cfg->mirror_x,
-            .mirror_y = lcd_cfg->mirror_y,
+    esp_lv_adapter_display_config_t disp_cfg = {
+        .panel = lcd_handles->panel_handle,
+        .panel_io = lcd_handles->io_handle,
+        .profile = {
+            .interface = ESP_LV_ADAPTER_PANEL_IF_OTHER,
+            .rotation = ESP_LV_ADAPTER_ROTATE_0,
+            .hor_res = lcd_cfg->lcd_width,
+            .ver_res = lcd_cfg->lcd_height,
+            .buffer_height = LVGL_DRAW_BUF_LINES,
+            .use_psram = true,
+            .require_double_buffer = true,
         },
-#if LVGL_VERSION_MAJOR >= 9
-        .color_format = LV_COLOR_FORMAT_RGB565,
-#endif  /* LVGL_VERSION_MAJOR >= 9 */
-        .flags = {
-            .buff_dma = false,
-            .buff_spiram = true,
-        },
+        .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
+        .te_sync = ESP_LV_ADAPTER_TE_SYNC_DISABLED(),
     };
 
-    lv_disp_t *disp = NULL;
     if (strcmp(lcd_cfg->sub_type, "rgb") == 0) {
 #ifdef CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUB_RGB_SUPPORT
-        const lvgl_port_display_rgb_cfg_t rgb_cfg = {
-            .flags = {
-                .bb_mode = lcd_cfg->sub_cfg.rgb.panel_config.bounce_buffer_size_px > 0,
-                .avoid_tearing = lcd_cfg->sub_cfg.rgb.panel_config.num_fbs > 1,
-            },
-        };
-        disp_cfg.flags.direct_mode = rgb_cfg.flags.avoid_tearing;
-        disp = lvgl_port_add_disp_rgb(&disp_cfg, &rgb_cfg);
+        disp_cfg.profile.interface = ESP_LV_ADAPTER_PANEL_IF_RGB;
+        if (lcd_cfg->sub_cfg.rgb.panel_config.num_fbs > 1) {
+            disp_cfg.tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_DIRECT;
+        }
 #endif  /* CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUB_RGB_SUPPORT */
-    } else {
-        disp = lvgl_port_add_disp(&disp_cfg);
     }
+
+    lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
     if (disp == NULL) {
-        ESP_LOGE(TAG, "Failed to add LVGL display");
+        ESP_LOGE(TAG, "Failed to register LVGL display");
         return ESP_FAIL;
     }
 
@@ -1065,17 +1045,16 @@ esp_err_t bt_ui_init(void)
     dev_lcd_touch_handles_t *touch_handles = NULL;
     ret = esp_board_manager_get_device_handle(ESP_BOARD_DEVICE_NAME_LCD_TOUCH, (void **)&touch_handles);
     if (ret == ESP_OK && touch_handles != NULL && touch_handles->touch_handle != NULL) {
-        const lvgl_port_touch_cfg_t touch_cfg = {
-            .disp = disp,
-            .handle = touch_handles->touch_handle,
-        };
-        if (lvgl_port_add_touch(&touch_cfg) == NULL) {
-            ESP_LOGW(TAG, "Failed to add LVGL touch input");
+        const esp_lv_adapter_touch_config_t touch_cfg =
+            ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, touch_handles->touch_handle);
+        if (esp_lv_adapter_register_touch(&touch_cfg) == NULL) {
+            ESP_LOGW(TAG, "Failed to register LVGL touch input");
         }
     } else {
         ESP_LOGW(TAG, "LCD touch unavailable: %s", esp_err_to_name(ret));
     }
 #endif  /* CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT */
+    ESP_RETURN_ON_ERROR(esp_lv_adapter_start(), TAG, "LVGL adapter start failed");
     return ESP_OK;
 }
 
@@ -1106,7 +1085,7 @@ bt_ui_t *bt_ui_create(const char *device_name, const bt_ui_config_t *config)
         return NULL;
     }
 
-    lvgl_port_lock(0);
+    esp_lv_adapter_lock(-1);
     lv_obj_t *scr = lv_scr_act();
     ui->splash = bt_ui_splash_create(scr, device_name);
 
@@ -1143,7 +1122,7 @@ bt_ui_t *bt_ui_create(const char *device_name, const bt_ui_config_t *config)
     ui->volume_bar = bt_ui_volume_bar_create(ui->main);
     bt_ui_volume_bar_set_level(ui->volume_bar, ui->volume);
     lv_tabview_set_act(ui->tabview, 1, LV_ANIM_OFF);
-    lvgl_port_unlock();
+    esp_lv_adapter_unlock();
 
     return ui;
 }
@@ -1153,7 +1132,7 @@ void bt_ui_set_connected(bt_ui_t *ui, bool connected, esp_bt_audio_tech_t tech)
     if (ui == NULL || ui->splash == NULL || ui->main == NULL) {
         return;
     }
-    if (!lvgl_port_lock(BT_UI_LOCK_TIMEOUT_MS)) {
+    if (esp_lv_adapter_lock(BT_UI_LOCK_TIMEOUT_MS) != ESP_OK) {
         return;
     }
     if (connected) {
@@ -1166,7 +1145,7 @@ void bt_ui_set_connected(bt_ui_t *ui, bool connected, esp_bt_audio_tech_t tech)
         lv_obj_add_flag(ui->main, LV_OBJ_FLAG_HIDDEN);
         bt_ui_media_set_channel_locations(ui->media, 0, false);
     }
-    lvgl_port_unlock();
+    esp_lv_adapter_unlock();
 }
 
 void bt_ui_update_volume(bt_ui_t *ui, int volume)
@@ -1178,11 +1157,11 @@ void bt_ui_update_volume(bt_ui_t *ui, int volume)
     if (ui->volume_bar == NULL) {
         return;
     }
-    if (!lvgl_port_lock(BT_UI_LOCK_TIMEOUT_MS)) {
+    if (esp_lv_adapter_lock(BT_UI_LOCK_TIMEOUT_MS) != ESP_OK) {
         return;
     }
     bt_ui_volume_bar_set_level(ui->volume_bar, ui->volume);
-    lvgl_port_unlock();
+    esp_lv_adapter_unlock();
 }
 
 int bt_ui_get_volume(const bt_ui_t *ui)
@@ -1195,11 +1174,11 @@ void bt_ui_update_playback_status(bt_ui_t *ui, uint32_t play_status)
     if (ui == NULL || ui->media == NULL) {
         return;
     }
-    if (!lvgl_port_lock(BT_UI_LOCK_TIMEOUT_MS)) {
+    if (esp_lv_adapter_lock(BT_UI_LOCK_TIMEOUT_MS) != ESP_OK) {
         return;
     }
     bt_ui_media_set_playing(ui->media, play_status == ESP_BT_AUDIO_PLAYBACK_STATUS_PLAYING);
-    lvgl_port_unlock();
+    esp_lv_adapter_unlock();
 }
 
 void bt_ui_update_track(bt_ui_t *ui, const char *title, const char *artist)
@@ -1210,11 +1189,11 @@ void bt_ui_update_track(bt_ui_t *ui, const char *title, const char *artist)
     if (ui->suppress_track_metadata) {
         return;
     }
-    if (!lvgl_port_lock(BT_UI_LOCK_TIMEOUT_MS)) {
+    if (esp_lv_adapter_lock(BT_UI_LOCK_TIMEOUT_MS) != ESP_OK) {
         return;
     }
     bt_ui_media_set_track(ui->media, title, artist);
-    lvgl_port_unlock();
+    esp_lv_adapter_unlock();
 }
 
 void bt_ui_update_stream_state(bt_ui_t *ui, esp_bt_audio_stream_handle_t stream,
@@ -1237,11 +1216,17 @@ void bt_ui_update_stream_state(bt_ui_t *ui, esp_bt_audio_stream_handle_t stream,
             return;
         }
         bool broadcast_stream = (profile == ESP_BT_AUDIO_STREAM_PROFILE_LE_BROADCAST);
-        bool broadcast_source = (profile == ESP_BT_AUDIO_STREAM_PROFILE_LE_BROADCAST &&
-                                 dir == ESP_BT_AUDIO_STREAM_DIR_SOURCE);
+        bool broadcast_source = (profile == ESP_BT_AUDIO_STREAM_PROFILE_LE_BROADCAST && dir == ESP_BT_AUDIO_STREAM_DIR_SOURCE);
+        if (esp_bt_audio_stream_retain(stream) != ESP_OK) {
+            return;
+        }
+        esp_bt_audio_stream_handle_t previous = ui->stream;
         ui->suppress_track_metadata = broadcast_stream;
         ui->stream = stream;
-        if (!lvgl_port_lock(BT_UI_LOCK_TIMEOUT_MS)) {
+        if (previous) {
+            esp_bt_audio_stream_release(previous);
+        }
+        if (esp_lv_adapter_lock(BT_UI_LOCK_TIMEOUT_MS) != ESP_OK) {
             return;
         }
         if (broadcast_source) {
@@ -1259,7 +1244,7 @@ void bt_ui_update_stream_state(bt_ui_t *ui, esp_bt_audio_stream_handle_t stream,
         if (profile == ESP_BT_AUDIO_STREAM_PROFILE_LE_BROADCAST) {
             bt_ui_media_set_track(ui->media, broadcast_source ? "Broadcasting audio" : "Receiving broadcast", "");
         }
-        lvgl_port_unlock();
+        esp_lv_adapter_unlock();
     } else if ((state == ESP_BT_AUDIO_STREAM_STATE_STOPPED || state == ESP_BT_AUDIO_STREAM_STATE_RELEASED) &&
                ui->stream == stream) {
         esp_bt_audio_stream_profile_t profile = ESP_BT_AUDIO_STREAM_PROFILE_UNKNOWN;
@@ -1271,11 +1256,12 @@ void bt_ui_update_stream_state(bt_ui_t *ui, esp_bt_audio_stream_handle_t stream,
             dir = ESP_BT_AUDIO_STREAM_DIR_UNKNOWN;
         }
         bool clear_broadcast_title = (profile == ESP_BT_AUDIO_STREAM_PROFILE_LE_BROADCAST);
-        bool restore_broadcast_source_ui = (profile == ESP_BT_AUDIO_STREAM_PROFILE_LE_BROADCAST &&
-                                            dir == ESP_BT_AUDIO_STREAM_DIR_SOURCE);
+        bool restore_broadcast_source_ui = (profile == ESP_BT_AUDIO_STREAM_PROFILE_LE_BROADCAST && dir == ESP_BT_AUDIO_STREAM_DIR_SOURCE);
+        esp_bt_audio_stream_handle_t previous = ui->stream;
         ui->stream = NULL;
         ui->suppress_track_metadata = false;
-        if (!lvgl_port_lock(BT_UI_LOCK_TIMEOUT_MS)) {
+        esp_bt_audio_stream_release(previous);
+        if (esp_lv_adapter_lock(BT_UI_LOCK_TIMEOUT_MS) != ESP_OK) {
             return;
         }
         bt_ui_media_set_stream_type(ui->media, ESP_BT_AUDIO_STREAM_PROFILE_UNKNOWN);
@@ -1290,7 +1276,7 @@ void bt_ui_update_stream_state(bt_ui_t *ui, esp_bt_audio_stream_handle_t stream,
                 lv_obj_add_flag(ui->main, LV_OBJ_FLAG_HIDDEN);
             }
         }
-        lvgl_port_unlock();
+        esp_lv_adapter_unlock();
     }
 }
 
@@ -1299,7 +1285,7 @@ void bt_ui_update_call_state(bt_ui_t *ui, int state, const char *number)
     if (ui == NULL || ui->dialer == NULL) {
         return;
     }
-    if (!lvgl_port_lock(BT_UI_LOCK_TIMEOUT_MS)) {
+    if (esp_lv_adapter_lock(BT_UI_LOCK_TIMEOUT_MS) != ESP_OK) {
         return;
     }
     bt_ui_dialer_set_call_state(ui->dialer, state, number);
@@ -1307,26 +1293,27 @@ void bt_ui_update_call_state(bt_ui_t *ui, int state, const char *number)
     if (ui->tabview != NULL) {
         lv_tabview_set_act(ui->tabview, state != 0 ? 0 : 1, LV_ANIM_ON);
     }
-    lvgl_port_unlock();
+    esp_lv_adapter_unlock();
 }
 
 void bt_ui_post_cover(bt_ui_t *ui, const uint8_t *data, size_t size)
 {
-    if (ui == NULL || ui->cover_queue == NULL || data == NULL || size == 0) {
+    if (ui == NULL || ui->cover_queue == NULL || (data == NULL) != (size == 0)) {
         return;
     }
-    uint8_t *copy = heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
-    if (copy == NULL) {
-        ESP_LOGW(TAG, "No memory for cover art copy, size %u", (unsigned)size);
-        return;
+    ui_cover_msg_t msg = {0};
+    if (data != NULL) {
+        uint8_t *copy = heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+        if (copy == NULL) {
+            ESP_LOGW(TAG, "No memory for cover art copy, size %u", (unsigned)size);
+            return;
+        }
+        memcpy(copy, data, size);
+        msg.data = copy;
+        msg.size = size;
     }
-    memcpy(copy, data, size);
-    ui_cover_msg_t msg = {
-        .data = copy,
-        .size = size,
-    };
     if (xQueueSend(ui->cover_queue, &msg, 0) != pdTRUE) {
-        free(copy);
+        free(msg.data);
         ESP_LOGW(TAG, "Cover art UI queue full, drop update");
     }
 }

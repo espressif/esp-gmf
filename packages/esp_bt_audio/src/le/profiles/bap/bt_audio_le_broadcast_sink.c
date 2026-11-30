@@ -8,7 +8,7 @@
 #include <string.h>
 #include <strings.h>
 
-#include "bt_audio_host_ops.h"
+#include "esp_bt_hub_le.h"
 
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -18,8 +18,10 @@
 #include "esp_ble_audio_defs.h"
 #include "esp_ble_iso_common_api.h"
 
-#include "bt_audio_evt_dispatcher.h"
+#include "bt_audio_event_notify.h"
+#include "bt_audio_le.h"
 #include "bt_audio_le_broadcast_sink.h"
+#include "bt_audio_le_event_dispatcher.h"
 #include "bt_audio_le_stream.h"
 
 #define BT_AUDIO_LE_PA_SYNC_HANDLE_NONE          UINT16_MAX
@@ -35,6 +37,7 @@ typedef enum {
 typedef enum {
     BT_AUDIO_LE_BSNK_BIG_SYNC_IDLE,
     BT_AUDIO_LE_BSNK_BIG_SYNCING,
+    BT_AUDIO_LE_BSNK_BIG_SYNCED,
 } bt_audio_le_broadcast_sink_big_state_t;
 
 /**
@@ -60,18 +63,32 @@ typedef struct {
     uint8_t                                              active_stream_count;                                    /*!< Number of active streams */
     bt_audio_le_stream_t                                *streams[CONFIG_BT_BAP_BROADCAST_SNK_STREAM_COUNT];      /*!< Streams */
     esp_ble_audio_bap_stream_t                          *bap_streams[CONFIG_BT_BAP_BROADCAST_SNK_STREAM_COUNT];  /*!< BAP streams */
+    bool                                                 stopped;                                                /*!< Teardown in progress; entry points reject new work */
 } bt_audio_le_broadcast_sink_ctx_t;
 
 static const char *TAG = "BT_AUD_LE_BSNK";
 static bt_audio_le_broadcast_sink_ctx_t *s_bsnk;
 
-static inline bool bt_audio_le_broadcast_sink_addr_matches_recv_state(const esp_bt_audio_event_device_discovered_t *device)
+static void bt_audio_le_broadcast_sink_adv_hook(
+    const esp_bt_audio_le_adv_report_t *report, const uint8_t *raw_data,
+    size_t raw_len, void *user_ctx)
+{
+    bt_audio_le_broadcast_sink_on_device(report);
+}
+
+static void bt_audio_le_broadcast_sink_gap_hook(
+    const esp_ble_audio_gap_app_event_t *event, void *user_ctx)
+{
+    bt_audio_le_broadcast_sink_on_gap_event(event);
+}
+
+static inline bool bt_audio_le_broadcast_sink_addr_matches_recv_state(const esp_bt_audio_le_adv_report_t *device)
 {
     if (!s_bsnk || !s_bsnk->recv_state || !device) {
         return false;
     }
 
-    if (s_bsnk->recv_state->addr.type != device->disc_data.le.addr_type) {
+    if (s_bsnk->recv_state->addr.type != device->addr_type) {
         return false;
     }
     return memcmp(s_bsnk->recv_state->addr.a.val, device->addr, sizeof(device->addr)) == 0;
@@ -84,6 +101,35 @@ static inline void bt_audio_le_broadcast_sink_set_scan_delegator_pa_state(esp_bl
         if (err) {
             ESP_LOGW(TAG, "Failed to set scan delegator PA state %d: %d", pa_state, err);
         }
+    }
+}
+
+static void bt_audio_le_broadcast_sink_started(esp_ble_audio_bap_broadcast_sink_t *sink)
+{
+    if (!s_bsnk || s_bsnk->stopped || s_bsnk->sink != sink) {
+        return;
+    }
+    s_bsnk->big_state = BT_AUDIO_LE_BSNK_BIG_SYNCED;
+    ESP_LOGI(TAG, "BIG synced, bis 0x%08lx", (unsigned long)s_bsnk->requested_bis_sync);
+}
+
+static void bt_audio_le_broadcast_sink_stopped(esp_ble_audio_bap_broadcast_sink_t *sink, uint8_t reason)
+{
+    if (!s_bsnk || s_bsnk->stopped || s_bsnk->sink != sink) {
+        return;
+    }
+
+    bt_audio_le_broadcast_sink_big_state_t prev_big_state = s_bsnk->big_state;
+    bool pa_still_synced = s_bsnk->pa_state == BT_AUDIO_LE_BSNK_PA_SYNCED;
+
+    s_bsnk->big_state = BT_AUDIO_LE_BSNK_BIG_SYNC_IDLE;
+    s_bsnk->biginfo_received = false;
+    s_bsnk->biginfo_encrypted = false;
+
+    ESP_LOGI(TAG, "BIG stopped, reason 0x%02x", reason);
+    if (prev_big_state == BT_AUDIO_LE_BSNK_BIG_SYNCED && pa_still_synced) {
+        esp_bt_audio_event_t evt = ESP_BT_AUDIO_EVENT_BIG_SYNC_LOST;
+        bt_audio_event_notify(evt, NULL);
     }
 }
 
@@ -154,7 +200,7 @@ static esp_err_t bt_audio_le_broadcast_sink_try_big_sync(void)
         ESP_LOGD(TAG, "BIG sync not ready: PA state %d", (int)s_bsnk->pa_state);
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_bsnk->big_state == BT_AUDIO_LE_BSNK_BIG_SYNCING) {
+    if (s_bsnk->big_state != BT_AUDIO_LE_BSNK_BIG_SYNC_IDLE) {
         return ESP_OK;
     }
 
@@ -213,10 +259,9 @@ static esp_err_t bt_audio_le_broadcast_sink_finish_pa_sync(uint16_t sync_handle)
     return ESP_OK;
 }
 
-static esp_err_t bt_audio_le_broadcast_sink_create_pa_sync(const esp_bt_audio_event_device_discovered_t *device)
+static esp_err_t bt_audio_le_broadcast_sink_create_pa_sync(const esp_bt_audio_le_adv_report_t *device)
 {
-    bt_audio_periodic_sync_params_t params = {0};
-    bt_audio_addr_t sync_addr = {0};
+    esp_bt_hub_le_periodic_sync_params_t params = {0};
 
     ESP_RETURN_ON_FALSE(s_bsnk && device, ESP_ERR_INVALID_ARG, TAG, "Invalid PA sync args");
     if (s_bsnk->pa_syncing || s_bsnk->pa_sync_handle != BT_AUDIO_LE_PA_SYNC_HANDLE_NONE) {
@@ -224,18 +269,15 @@ static esp_err_t bt_audio_le_broadcast_sink_create_pa_sync(const esp_bt_audio_ev
         return ESP_OK;
     }
 
-    sync_addr.type = device->disc_data.le.addr_type;
-    memcpy(sync_addr.val, device->addr, sizeof(sync_addr.val));
     params.skip = 0;
     params.sync_timeout = BT_AUDIO_LE_PA_SYNC_SUPERVISION_TIMEOUT;
-    esp_err_t err = bt_audio_host_pa_sync_create(&sync_addr, device->disc_data.le.sid, &params);
+    esp_err_t err = esp_bt_hub_le_pa_sync_create(device->addr_type, device->addr, device->sid, &params);
     ESP_RETURN_ON_FALSE(err == ESP_OK, ESP_FAIL, TAG, "Failed to create PA sync");
     s_bsnk->pa_syncing = true;
     s_bsnk->pa_state = BT_AUDIO_LE_BSNK_PA_SYNCING;
     if (s_bsnk->target_broadcast_id == BT_AUDIO_LE_INVALID_BROADCAST_ID) {
-        s_bsnk->target_broadcast_id = device->disc_data.le.broadcast_id;
+        s_bsnk->target_broadcast_id = device->broadcast_id;
     }
-    bt_audio_le_broadcast_sink_set_scan_delegator_pa_state(ESP_BLE_AUDIO_BAP_PA_STATE_INFO_REQ);
     return ESP_OK;
 }
 
@@ -246,7 +288,7 @@ static void bt_audio_le_broadcast_sink_base_recv(esp_ble_audio_bap_broadcast_sin
     uint32_t indexes = 0;
     uint32_t pres_delay = 0;
 
-    if (!s_bsnk || s_bsnk->base_received) {
+    if (!s_bsnk || s_bsnk->stopped || s_bsnk->base_received) {
         return;
     }
 
@@ -270,7 +312,7 @@ static void bt_audio_le_broadcast_sink_base_recv(esp_ble_audio_bap_broadcast_sin
 static void bt_audio_le_broadcast_sink_syncable(esp_ble_audio_bap_broadcast_sink_t *sink,
                                                 const esp_ble_iso_biginfo_t *biginfo)
 {
-    if (!s_bsnk || !biginfo) {
+    if (!s_bsnk || s_bsnk->stopped || !biginfo) {
         return;
     }
 
@@ -282,10 +324,14 @@ static void bt_audio_le_broadcast_sink_syncable(esp_ble_audio_bap_broadcast_sink
 static esp_ble_audio_bap_broadcast_sink_cb_t s_broadcast_sink_cbs = {
     .base_recv = bt_audio_le_broadcast_sink_base_recv,
     .syncable  = bt_audio_le_broadcast_sink_syncable,
+    .started   = bt_audio_le_broadcast_sink_started,
+    .stopped   = bt_audio_le_broadcast_sink_stopped,
 };
 
 esp_err_t bt_audio_le_broadcast_sink_init(uint32_t location)
 {
+    esp_err_t ret = ESP_OK;
+
     ESP_RETURN_ON_FALSE(!s_bsnk, ESP_ERR_INVALID_STATE, TAG, "Broadcast sink already initialized");
 
     s_bsnk = heap_caps_calloc_prefer(1, sizeof(*s_bsnk), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
@@ -297,24 +343,45 @@ esp_err_t bt_audio_le_broadcast_sink_init(uint32_t location)
     s_bsnk->pa_sync_handle = BT_AUDIO_LE_PA_SYNC_HANDLE_NONE;
 
     for (uint8_t i = 0; i < CONFIG_BT_BAP_BROADCAST_SNK_STREAM_COUNT; i++) {
-        ESP_RETURN_ON_ERROR(bt_audio_le_stream_create(&s_bsnk->streams[i]), TAG,
-                            "Failed to create broadcast sink stream");
+        ESP_GOTO_ON_ERROR(bt_audio_le_stream_create(&s_bsnk->streams[i]), fail, TAG, "Failed to create broadcast sink stream");
         s_bsnk->streams[i]->base.profile = ESP_BT_AUDIO_STREAM_PROFILE_LE_BROADCAST;
         s_bsnk->streams[i]->base.direction = ESP_BT_AUDIO_STREAM_DIR_SINK;
         s_bsnk->bap_streams[i] = &s_bsnk->streams[i]->bap_stream;
     }
 
-    ESP_RETURN_ON_ERROR(esp_ble_audio_bap_broadcast_sink_register_cb(&s_broadcast_sink_cbs),
-                        TAG, "Failed to register broadcast sink callbacks");
+    /* Older libs keep this table linked across common_deinit and reject re-registering it with -EEXIST; esp-idf cfb01c4951e clears the list, so tolerate the failure. */
+    esp_err_t reg_ret = esp_ble_audio_bap_broadcast_sink_register_cb(&s_broadcast_sink_cbs);
+    if (reg_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Broadcast sink callbacks not re-registered: %s", esp_err_to_name(reg_ret));
+    }
+    bt_audio_le_event_callbacks_t callbacks = {
+        .on_adv_report = bt_audio_le_broadcast_sink_adv_hook,
+        .on_gap_event = bt_audio_le_broadcast_sink_gap_hook,
+    };
+    ESP_GOTO_ON_ERROR(bt_audio_le_event_subscribe(&callbacks, NULL), fail, TAG, "Failed to subscribe broadcast sink events");
     return ESP_OK;
+
+fail:
+    bt_audio_le_broadcast_sink_deinit();
+    ESP_LOGE(TAG, "Init broadcast sink failed: %s", esp_err_to_name(ret));
+    return ret;
+}
+
+void bt_audio_le_broadcast_sink_unload(void)
+{
+    if (!s_bsnk || s_bsnk->stopped) {
+        return;
+    }
+    bt_audio_le_broadcast_sink_pa_sync_terminate();
+    s_bsnk->stopped = true;
 }
 
 void bt_audio_le_broadcast_sink_deinit(void)
 {
+    bt_audio_le_broadcast_sink_unload();
     if (!s_bsnk) {
         return;
     }
-    bt_audio_le_broadcast_sink_pa_sync_terminate();
     for (uint8_t i = 0; i < CONFIG_BT_BAP_BROADCAST_SNK_STREAM_COUNT; i++) {
         bt_audio_le_stream_destroy(s_bsnk->streams[i]);
     }
@@ -325,7 +392,7 @@ void bt_audio_le_broadcast_sink_deinit(void)
 esp_err_t bt_audio_le_broadcast_sink_sync(const uint8_t *broadcast_name, const uint8_t *broadcast_code,
                                           uint32_t bit_field, uint32_t timeout_ms)
 {
-    ESP_RETURN_ON_FALSE(s_bsnk, ESP_ERR_INVALID_STATE, TAG, "Broadcast sink not initialized");
+    ESP_RETURN_ON_FALSE(s_bsnk && !s_bsnk->stopped, ESP_ERR_INVALID_STATE, TAG, "Broadcast sink not initialized");
 
     memset(s_bsnk->target_name, 0, sizeof(s_bsnk->target_name));
     memset(s_bsnk->broadcast_code, 0, sizeof(s_bsnk->broadcast_code));
@@ -347,13 +414,14 @@ esp_err_t bt_audio_le_broadcast_sink_sync(const uint8_t *broadcast_name, const u
 
 esp_err_t bt_audio_le_broadcast_sink_pa_sync_terminate(void)
 {
-    if (!s_bsnk) {
+    if (!s_bsnk || s_bsnk->stopped) {
         ESP_LOGW(TAG, "PA sync terminate failed: broadcast sink not initialized");
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t ret = ESP_OK;
 
     bt_audio_le_broadcast_sink_set_scan_delegator_pa_state(ESP_BLE_AUDIO_BAP_PA_STATE_NOT_SYNCED);
+    s_bsnk->pa_state = BT_AUDIO_LE_BSNK_PA_SYNC_IDLE;
     if (s_bsnk->sink) {
         int err = esp_ble_audio_bap_broadcast_sink_stop(s_bsnk->sink);
         if (err) {
@@ -364,13 +432,13 @@ esp_err_t bt_audio_le_broadcast_sink_pa_sync_terminate(void)
     bt_audio_le_broadcast_sink_dispatch_streams(ESP_BT_AUDIO_STREAM_STATE_RELEASED);
 
     if (s_bsnk->pa_sync_handle != BT_AUDIO_LE_PA_SYNC_HANDLE_NONE) {
-        esp_err_t err = bt_audio_host_pa_sync_terminate(s_bsnk->pa_sync_handle);
+        esp_err_t err = esp_bt_hub_le_pa_sync_terminate(s_bsnk->pa_sync_handle);
         if (err) {
             ESP_LOGW(TAG, "Failed to terminate PA sync: %s", esp_err_to_name(err));
             ret = ESP_FAIL;
         }
     } else if (s_bsnk->pa_syncing) {
-        esp_err_t err = bt_audio_host_pa_sync_create_cancel();
+        esp_err_t err = esp_bt_hub_le_pa_sync_create_cancel();
         if (err) {
             ESP_LOGW(TAG, "Failed to cancel pending PA sync: %s", esp_err_to_name(err));
             ret = ESP_FAIL;
@@ -385,7 +453,7 @@ esp_err_t bt_audio_le_broadcast_sink_accept_scan_delegator_req(const esp_ble_aud
                                                                *recv_state,
                                                                const uint8_t *broadcast_code, uint32_t bit_field)
 {
-    ESP_RETURN_ON_FALSE(s_bsnk && recv_state, ESP_ERR_INVALID_ARG, TAG, "Invalid scan delegator request");
+    ESP_RETURN_ON_FALSE(s_bsnk && !s_bsnk->stopped && recv_state, ESP_ERR_INVALID_ARG, TAG, "Invalid scan delegator request");
     ESP_RETURN_ON_FALSE(s_bsnk->pa_state == BT_AUDIO_LE_BSNK_PA_SYNC_IDLE &&
                             s_bsnk->big_state == BT_AUDIO_LE_BSNK_BIG_SYNC_IDLE &&
                             !s_bsnk->sink,
@@ -407,7 +475,7 @@ esp_err_t bt_audio_le_broadcast_sink_accept_scan_delegator_req(const esp_ble_aud
 esp_err_t bt_audio_le_broadcast_sink_sync_with_past(uint16_t conn_handle,
                                                     const esp_ble_audio_bap_scan_delegator_recv_state_t *recv_state)
 {
-    ESP_RETURN_ON_FALSE(s_bsnk, ESP_ERR_INVALID_STATE, TAG, "Broadcast sink not initialized");
+    ESP_RETURN_ON_FALSE(s_bsnk && !s_bsnk->stopped, ESP_ERR_INVALID_STATE, TAG, "Broadcast sink not initialized");
     ESP_RETURN_ON_FALSE(s_bsnk->pa_state == BT_AUDIO_LE_BSNK_PA_SYNC_IDLE &&
                             s_bsnk->pa_sync_handle == BT_AUDIO_LE_PA_SYNC_HANDLE_NONE &&
                             !s_bsnk->pa_syncing,
@@ -415,10 +483,10 @@ esp_err_t bt_audio_le_broadcast_sink_sync_with_past(uint16_t conn_handle,
 
     s_bsnk->recv_state = recv_state;
 
-    bt_audio_periodic_sync_params_t params = {0};
+    esp_bt_hub_le_periodic_sync_params_t params = {0};
     params.skip = 0;
     params.sync_timeout = 1000;
-    esp_err_t err = bt_audio_host_pa_sync_receive(conn_handle, &params);
+    esp_err_t err = esp_bt_hub_le_pa_sync_receive(conn_handle, &params);
     if (err) {
         ESP_LOGW(TAG, "Failed to enable PAST receive: %s", esp_err_to_name(err));
         return ESP_FAIL;
@@ -432,17 +500,15 @@ esp_err_t bt_audio_le_broadcast_sink_sync_with_past(uint16_t conn_handle,
 
 esp_err_t bt_audio_le_broadcast_sink_sync_without_past(const esp_ble_audio_bap_scan_delegator_recv_state_t *recv_state)
 {
-    ESP_RETURN_ON_FALSE(s_bsnk && recv_state, ESP_ERR_INVALID_ARG, TAG, "Invalid receive state");
+    ESP_RETURN_ON_FALSE(s_bsnk && !s_bsnk->stopped && recv_state, ESP_ERR_INVALID_ARG, TAG, "Invalid receive state");
     s_bsnk->recv_state = recv_state;
-    bt_audio_periodic_sync_params_t params = {0};
-    bt_audio_addr_t sync_addr = {0};
+    esp_bt_hub_le_periodic_sync_params_t params = {0};
 
-    sync_addr.type = recv_state->addr.type;
-    memcpy(sync_addr.val, recv_state->addr.a.val, sizeof(sync_addr.val));
     params.skip = 0;
     params.sync_timeout = 1000;
 
-    esp_err_t err = bt_audio_host_pa_sync_create(&sync_addr, recv_state->adv_sid, &params);
+    esp_err_t err = esp_bt_hub_le_pa_sync_create(recv_state->addr.type, recv_state->addr.a.val,
+                                                 recv_state->adv_sid, &params);
     if (err) {
         ESP_LOGW(TAG, "Failed to create PA sync without past: %s", esp_err_to_name(err));
         return ESP_FAIL;
@@ -456,7 +522,7 @@ esp_err_t bt_audio_le_broadcast_sink_sync_without_past(const esp_ble_audio_bap_s
 esp_err_t bt_audio_le_broadcast_sink_set_broadcast_code(const esp_ble_audio_bap_scan_delegator_recv_state_t *recv_state,
                                                         const uint8_t broadcast_code[ESP_BLE_ISO_BROADCAST_CODE_SIZE])
 {
-    ESP_RETURN_ON_FALSE(s_bsnk && recv_state && broadcast_code, ESP_ERR_INVALID_ARG, TAG, "Invalid broadcast code");
+    ESP_RETURN_ON_FALSE(s_bsnk && !s_bsnk->stopped && recv_state && broadcast_code, ESP_ERR_INVALID_ARG, TAG, "Invalid broadcast code");
     s_bsnk->recv_state = recv_state;
     memcpy(s_bsnk->broadcast_code, broadcast_code, ESP_BLE_ISO_BROADCAST_CODE_SIZE);
     s_bsnk->has_broadcast_code = true;
@@ -466,7 +532,7 @@ esp_err_t bt_audio_le_broadcast_sink_set_broadcast_code(const esp_ble_audio_bap_
 
 esp_err_t bt_audio_le_broadcast_sink_set_bis_sync_req(const esp_ble_audio_bap_scan_delegator_recv_state_t *recv_state, uint32_t bit_field)
 {
-    ESP_RETURN_ON_FALSE(s_bsnk && recv_state, ESP_ERR_INVALID_ARG, TAG, "Invalid BIS sync request");
+    ESP_RETURN_ON_FALSE(s_bsnk && !s_bsnk->stopped && recv_state, ESP_ERR_INVALID_ARG, TAG, "Invalid BIS sync request");
     s_bsnk->recv_state = recv_state;
     s_bsnk->requested_bis_sync = bit_field;
     if (bit_field == 0) {
@@ -478,14 +544,14 @@ esp_err_t bt_audio_le_broadcast_sink_set_bis_sync_req(const esp_ble_audio_bap_sc
 
 esp_err_t bt_audio_le_broadcast_sink_set_recv_state(const esp_ble_audio_bap_scan_delegator_recv_state_t *recv_state)
 {
-    ESP_RETURN_ON_FALSE(s_bsnk && recv_state, ESP_ERR_INVALID_ARG, TAG, "Invalid receive state");
+    ESP_RETURN_ON_FALSE(s_bsnk && !s_bsnk->stopped && recv_state, ESP_ERR_INVALID_ARG, TAG, "Invalid receive state");
     s_bsnk->recv_state = recv_state;
     return ESP_OK;
 }
 
-void bt_audio_le_broadcast_sink_on_device(const esp_bt_audio_event_device_discovered_t *device)
+void bt_audio_le_broadcast_sink_on_device(const esp_bt_audio_le_adv_report_t *device)
 {
-    if (!s_bsnk || !device) {
+    if (!s_bsnk || s_bsnk->stopped || !device) {
         return;
     }
     if (bt_audio_le_broadcast_sink_addr_matches_recv_state(device)) {
@@ -493,19 +559,19 @@ void bt_audio_le_broadcast_sink_on_device(const esp_bt_audio_event_device_discov
         return;
     }
     if (s_bsnk->target_name[0] &&
-        strcasecmp((const char *)s_bsnk->target_name, device->disc_data.le.broadcast_name) == 0) {
+        strcasecmp((const char *)s_bsnk->target_name, device->broadcast_name) == 0) {
         bt_audio_le_broadcast_sink_create_pa_sync(device);
         return;
     }
     if (s_bsnk->target_broadcast_id != BT_AUDIO_LE_INVALID_BROADCAST_ID &&
-        s_bsnk->target_broadcast_id == device->disc_data.le.broadcast_id) {
+        s_bsnk->target_broadcast_id == device->broadcast_id) {
         bt_audio_le_broadcast_sink_create_pa_sync(device);
     }
 }
 
-void bt_audio_le_broadcast_sink_on_gap_event(esp_ble_audio_gap_app_event_t *event)
+void bt_audio_le_broadcast_sink_on_gap_event(const esp_ble_audio_gap_app_event_t *event)
 {
-    if (!s_bsnk || !event) {
+    if (!s_bsnk || s_bsnk->stopped || !event) {
         return;
     }
 
@@ -539,19 +605,20 @@ void bt_audio_le_broadcast_sink_on_gap_event(esp_ble_audio_gap_app_event_t *even
                     ESP_LOGE(TAG, "Failed to set PA state to ESP_BLE_AUDIO_BAP_PA_STATE_NOT_SYNCED, err %d", err);
                 }
             }
+            s_bsnk->pa_state = BT_AUDIO_LE_BSNK_PA_SYNC_IDLE;
+            if (s_bsnk->sink) {
+                esp_ble_audio_bap_broadcast_sink_stop(s_bsnk->sink);
+            }
             if (s_bsnk->recv_state && s_bsnk->recv_state->src_id != 0) {
                 int err = esp_ble_audio_bap_scan_delegator_rem_src(s_bsnk->recv_state->src_id);
                 if (err) {
                     ESP_LOGE(TAG, "Failed to remove source from scan delegator, err %d", err);
                 }
             }
-            if (s_bsnk->sink) {
-                esp_ble_audio_bap_broadcast_sink_stop(s_bsnk->sink);
-            }
             bt_audio_le_broadcast_sink_dispatch_streams(ESP_BT_AUDIO_STREAM_STATE_RELEASED);
             if (event->pa_sync_lost.sync_handle == s_bsnk->pa_sync_handle) {
                 esp_bt_audio_event_t evt = ESP_BT_AUDIO_EVENT_PA_SYNC_LOST;
-                bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, evt, NULL);
+                bt_audio_event_notify(evt, NULL);
             }
             bt_audio_le_broadcast_sink_reset();
             break;

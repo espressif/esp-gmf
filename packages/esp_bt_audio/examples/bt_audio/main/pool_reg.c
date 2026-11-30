@@ -24,6 +24,7 @@
 #include "esp_gmf_bit_cvt.h"
 #include "esp_gmf_ch_cvt.h"
 #include "esp_gmf_copier.h"
+#include "dual_lc3_enc.h"
 #include "esp_gmf_err.h"
 #include "esp_gmf_pool.h"
 #include "esp_gmf_rate_cvt.h"
@@ -135,6 +136,11 @@ esp_gmf_err_t pool_reg(esp_gmf_pool_handle_t pool)
     ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to init copier");
     ret = esp_gmf_pool_register_element(pool, element, NULL);
     ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to register copier");
+
+    ret = dual_lc3_enc_init(&element);
+    ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to init dual LC3 encoder");
+    ret = esp_gmf_pool_register_element(pool, element, NULL);
+    ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to register dual LC3 encoder");
 
     // 6. Audio ASRC (aud_asrc)
     esp_asrc_cfg_t asrc_cfg = DEFAULT_ESP_GMF_ASRC_CONFIG();

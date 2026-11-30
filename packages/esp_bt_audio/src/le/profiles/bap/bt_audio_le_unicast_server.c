@@ -7,6 +7,8 @@
 
 #include <errno.h>
 
+#include "sdkconfig.h"
+
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -15,6 +17,9 @@
 #include "esp_ble_audio_common_api.h"
 #include "esp_ble_audio_defs.h"
 
+#if CONFIG_BT_PACS
+#include "bt_audio_le_pacs.h"
+#endif  /* CONFIG_BT_PACS */
 #include "bt_audio_le_stream.h"
 #include "bt_audio_le_unicast_server.h"
 
@@ -59,6 +64,142 @@ static inline bt_audio_le_stream_t *bt_audio_le_unicast_server_find_free(esp_ble
     return NULL;
 }
 
+static bool bt_audio_le_unicast_server_codec_cfg_supported(esp_ble_audio_dir_t dir,
+                                                           const esp_ble_audio_codec_cfg_t *codec_cfg,
+                                                           esp_ble_audio_bap_ascs_rsp_t *rsp)
+{
+#if CONFIG_BT_PACS
+    const esp_ble_audio_codec_cap_t *cap = bt_audio_le_pacs_get_codec_cap(dir);
+#else
+    const esp_ble_audio_codec_cap_t *cap = NULL;
+#endif  /* CONFIG_BT_PACS */
+    esp_ble_audio_codec_cfg_freq_t cfg_freq = 0;
+    esp_ble_audio_codec_cfg_frame_dur_t cfg_dur = 0;
+    esp_ble_audio_location_t locations = 0;
+    esp_ble_audio_codec_cap_freq_t cap_freq = 0;
+    esp_ble_audio_codec_cap_frame_dur_t cap_dur = 0;
+    esp_ble_audio_codec_cap_chan_count_t cap_counts = ESP_BLE_AUDIO_CODEC_CAP_CHAN_COUNT_1;
+    esp_ble_audio_codec_octets_per_codec_frame_t octets = {0};
+    uint16_t frame_octets = 0;
+    uint8_t frames_per_sdu = 1;
+    uint8_t max_frames_per_sdu = 1;
+    uint8_t chan_count;
+    uint32_t freq_bit;
+    uint32_t dur_bit;
+
+    if (!codec_cfg) {
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CONF_INVALID,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_CODEC_DATA);
+        return false;
+    }
+    if (!cap) {
+        ESP_LOGW(TAG, "Reject codec config: no published PAC for dir %u", dir);
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CAP_UNSUPPORTED,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_NONE);
+        return false;
+    }
+    if (codec_cfg->id != cap->id || codec_cfg->cid != cap->cid || codec_cfg->vid != cap->vid) {
+        ESP_LOGW(TAG, "Reject codec config: codec 0x%02x cid 0x%04x vid 0x%04x is unsupported",
+                 codec_cfg->id, codec_cfg->cid, codec_cfg->vid);
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CAP_UNSUPPORTED,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_NONE);
+        return false;
+    }
+    if (cap->id != ESP_BLE_ISO_CODING_FORMAT_LC3) {
+        return true;
+    }
+
+    if (esp_ble_audio_codec_cfg_get_freq(codec_cfg, &cfg_freq) != ESP_OK ||
+        esp_ble_audio_codec_cfg_get_frame_dur(codec_cfg, &cfg_dur) != ESP_OK ||
+        esp_ble_audio_codec_cfg_get_octets_per_frame(codec_cfg, &frame_octets) != ESP_OK ||
+        esp_ble_audio_codec_cfg_get_chan_allocation(codec_cfg, &locations, true) != ESP_OK) {
+        ESP_LOGW(TAG, "Reject codec config: required LC3 LTV is missing or invalid");
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CONF_INVALID,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_CODEC_DATA);
+        return false;
+    }
+    if (esp_ble_audio_codec_cap_get_freq(cap, &cap_freq) != ESP_OK ||
+        esp_ble_audio_codec_cap_get_frame_dur(cap, &cap_dur) != ESP_OK ||
+        esp_ble_audio_codec_cap_get_octets_per_frame(cap, &octets) != ESP_OK) {
+        ESP_LOGE(TAG, "Reject codec config: published PAC is incomplete");
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CAP_UNSUPPORTED,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_NONE);
+        return false;
+    }
+    if (esp_ble_audio_codec_cap_get_supported_audio_chan_counts(cap, &cap_counts, true) != ESP_OK) {
+        cap_counts = ESP_BLE_AUDIO_CODEC_CAP_CHAN_COUNT_1;
+    }
+    if (esp_ble_audio_codec_cap_get_max_codec_frames_per_sdu(cap, &max_frames_per_sdu, true) != ESP_OK) {
+        max_frames_per_sdu = 1;
+    }
+    if (esp_ble_audio_codec_cfg_get_frame_blocks_per_sdu(codec_cfg, &frames_per_sdu, true) != ESP_OK) {
+        frames_per_sdu = 1;
+    }
+
+    if (cfg_freq < ESP_BLE_AUDIO_CODEC_CFG_FREQ_8KHZ ||
+        cfg_freq > ESP_BLE_AUDIO_CODEC_CFG_FREQ_384KHZ) {
+        ESP_LOGW(TAG, "Reject codec config: invalid frequency %u", cfg_freq);
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CONF_INVALID,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_CODEC_DATA);
+        return false;
+    }
+    freq_bit = 1u << (cfg_freq - ESP_BLE_AUDIO_CODEC_CFG_FREQ_8KHZ);
+    if ((cap_freq & freq_bit) == 0) {
+        ESP_LOGW(TAG, "Reject codec config: frequency %u is outside PAC", cfg_freq);
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CONF_UNSUPPORTED,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_CODEC_DATA);
+        return false;
+    }
+
+    if (cfg_dur == ESP_BLE_AUDIO_CODEC_CFG_DURATION_7_5) {
+        dur_bit = ESP_BLE_AUDIO_CODEC_CAP_DURATION_7_5;
+    } else if (cfg_dur == ESP_BLE_AUDIO_CODEC_CFG_DURATION_10) {
+        dur_bit = ESP_BLE_AUDIO_CODEC_CAP_DURATION_10;
+    } else {
+        ESP_LOGW(TAG, "Reject codec config: invalid frame duration %u", cfg_dur);
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CONF_INVALID,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_CODEC_DATA);
+        return false;
+    }
+    if ((cap_dur & dur_bit) == 0) {
+        ESP_LOGW(TAG, "Reject codec config: frame duration %u is outside PAC", cfg_dur);
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CONF_UNSUPPORTED,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_CODEC_DATA);
+        return false;
+    }
+
+    if (octets.min > frame_octets || octets.max < frame_octets) {
+        ESP_LOGW(TAG, "Reject codec config: octets %u outside PAC %u-%u",
+                 frame_octets, octets.min, octets.max);
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CONF_UNSUPPORTED,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_CODEC_DATA);
+        return false;
+    }
+
+    chan_count = esp_ble_audio_get_chan_count(locations);
+    if (chan_count < 1 || chan_count > 8) {
+        ESP_LOGW(TAG, "Reject codec config: invalid channel count %u", chan_count);
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CONF_INVALID,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_CODEC_DATA);
+        return false;
+    }
+    if ((cap_counts & (esp_ble_audio_codec_cap_chan_count_t)(1u << (chan_count - 1))) == 0) {
+        ESP_LOGW(TAG, "Reject codec config: %u channel(s) outside PAC", chan_count);
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CONF_UNSUPPORTED,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_CODEC_DATA);
+        return false;
+    }
+
+    if (frames_per_sdu < 1 || frames_per_sdu > max_frames_per_sdu) {
+        ESP_LOGW(TAG, "Reject codec config: frames_per_SDU %u outside PAC max %u",
+                 frames_per_sdu, max_frames_per_sdu);
+        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_CONF_UNSUPPORTED,
+                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_CODEC_DATA);
+        return false;
+    }
+    return true;
+}
+
 static int bt_audio_le_unicast_server_config_cb(esp_ble_conn_t *conn,
                                                 const esp_ble_audio_bap_ep_t *ep,
                                                 esp_ble_audio_dir_t dir,
@@ -67,6 +208,10 @@ static int bt_audio_le_unicast_server_config_cb(esp_ble_conn_t *conn,
                                                 esp_ble_audio_bap_qos_cfg_pref_t *const pref,
                                                 esp_ble_audio_bap_ascs_rsp_t *rsp)
 {
+    if (!bt_audio_le_unicast_server_codec_cfg_supported(dir, codec_cfg, rsp)) {
+        return -EINVAL;
+    }
+
     bt_audio_le_stream_t *le_stream = bt_audio_le_unicast_server_find_free(dir);
     if (!le_stream) {
         *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_NO_MEM,
@@ -89,6 +234,9 @@ static int bt_audio_le_unicast_server_reconfig_cb(esp_ble_audio_bap_stream_t *st
                                                   esp_ble_audio_bap_qos_cfg_pref_t *const pref,
                                                   esp_ble_audio_bap_ascs_rsp_t *rsp)
 {
+    if (!bt_audio_le_unicast_server_codec_cfg_supported(dir, codec_cfg, rsp)) {
+        return -EINVAL;
+    }
     *pref = s_qos_pref;
     *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_SUCCESS,
                                       ESP_BLE_AUDIO_BAP_ASCS_REASON_NONE);
@@ -135,9 +283,8 @@ static int bt_audio_le_unicast_server_start_cb(esp_ble_audio_bap_stream_t *strea
  * @brief  Temporary state used while validating ASE metadata.
  */
 typedef struct {
-    esp_ble_audio_bap_ascs_rsp_t *rsp;                     /*!< ASCS response to update on validation errors */
-    bool                          stream_context_present;  /*!< Stream context metadata was present */
-    bool                          rejected;                /*!< Metadata has been rejected */
+    esp_ble_audio_bap_ascs_rsp_t *rsp;       /*!< ASCS response to update on validation errors */
+    bool                          rejected;  /*!< Metadata has been rejected */
 } bt_audio_le_metadata_parse_t;
 
 static inline bool bt_audio_le_metadata_validate(uint8_t type, const uint8_t *data, uint8_t data_len, void *user_data)
@@ -149,9 +296,6 @@ static inline bool bt_audio_le_metadata_validate(uint8_t type, const uint8_t *da
         *parse->rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_METADATA_REJECTED, type);
         parse->rejected = true;
         return false;
-    }
-    if (type == ESP_BLE_AUDIO_METADATA_TYPE_STREAM_CONTEXT) {
-        parse->stream_context_present = true;
     }
     return true;
 }
@@ -171,12 +315,6 @@ static int bt_audio_le_unicast_server_metadata_cb(esp_ble_audio_bap_stream_t *st
     }
     if (parse.rejected) {
         ESP_LOGE(TAG, "Metadata config failed: metadata rejected");
-        return -EINVAL;
-    }
-    if (!parse.stream_context_present) {
-        ESP_LOGE(TAG, "Stream audio context not present on peer");
-        *rsp = ESP_BLE_AUDIO_BAP_ASCS_RSP(ESP_BLE_AUDIO_BAP_ASCS_RSP_CODE_METADATA_REJECTED,
-                                          ESP_BLE_AUDIO_BAP_ASCS_REASON_NONE);
         return -EINVAL;
     }
     return 0;
@@ -251,13 +389,6 @@ esp_err_t bt_audio_le_unicast_server_init(const esp_bt_audio_le_cfg_t *cfg, bt_a
                       "Failed to create sink streams");
     ESP_GOTO_ON_ERROR(bt_audio_le_unicast_server_create_streams(&s_us->source_streams, s_us->source_count), fail, TAG,
                       "Failed to create source streams");
-    for (uint8_t i = 0; i < s_us->source_count; i++) {
-        ESP_GOTO_ON_ERROR(bt_audio_le_stream_set_tx_task_cfg(s_us->source_streams[i],
-                                                              cfg->src_send_task_core_id,
-                                                              cfg->src_send_task_prio,
-                                                              cfg->src_send_task_stack_size),
-                          fail, TAG, "Invalid LE source send task configuration");
-    }
 
     if (adv_builder) {
         bt_audio_le_adv_builder_add_service_uuid16(adv_builder, ESP_BLE_AUDIO_UUID_ASCS_VAL);
@@ -284,8 +415,19 @@ fail:
 
 void bt_audio_le_unicast_server_deinit(void)
 {
+    esp_err_t err;
+
     if (!s_us) {
         return;
+    }
+
+    err = esp_ble_audio_bap_unicast_server_unregister_cb(&s_unicast_server_cb);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Unregister unicast callbacks: %s", esp_err_to_name(err));
+    }
+    err = esp_ble_audio_bap_unicast_server_unregister();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Unregister unicast server: %s", esp_err_to_name(err));
     }
 
     for (uint8_t i = 0; i < s_us->sink_count; i++) {
@@ -300,5 +442,4 @@ void bt_audio_le_unicast_server_deinit(void)
     s_us->source_streams = NULL;
     heap_caps_free(s_us);
     s_us = NULL;
-    esp_ble_audio_bap_unicast_server_unregister();
 }

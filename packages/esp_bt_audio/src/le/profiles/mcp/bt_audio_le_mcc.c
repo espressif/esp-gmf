@@ -22,25 +22,26 @@
 #include "esp_ble_iso_common_api.h"
 #include "esp_ble_audio_mcc_api.h"
 #include "esp_ble_audio_mcs_defs.h"
-#include "bt_audio_evt_dispatcher.h"
+#include "bt_audio_event_notify.h"
 #include "bt_audio_ops.h"
 
+#include "bt_audio_le.h"
 #include "bt_audio_le_mcc.h"
 
-#define BT_AUDIO_LE_MCC_CONN_HANDLE_NONE             UINT16_MAX
-#define BT_AUDIO_LE_MCC_DURATION_STR_LEN             16
-#define BT_AUDIO_LE_MCC_OP_TIMEOUT_MS                3000
-#define BT_AUDIO_LE_MCC_OP_TIMEOUT_US                (BT_AUDIO_LE_MCC_OP_TIMEOUT_MS * 1000)
-#define BT_AUDIO_LE_MCC_OP_KICK_DELAY_US             1000
+#define BT_AUDIO_LE_MCC_CONN_HANDLE_NONE  UINT16_MAX
+#define BT_AUDIO_LE_MCC_DURATION_STR_LEN  16
+#define BT_AUDIO_LE_MCC_OP_TIMEOUT_MS  \
+    3000
+#define BT_AUDIO_LE_MCC_OP_TIMEOUT_US  \
+    (BT_AUDIO_LE_MCC_OP_TIMEOUT_MS * 1000)
+#define BT_AUDIO_LE_MCC_OP_KICK_DELAY_US  \
+    1000
 #if CONFIG_BT_MCC_OTS
-#define BT_AUDIO_LE_MCC_METADATA_SUPPORTED_MASK     \
-    (ESP_BT_AUDIO_PLAYBACK_METADATA_TITLE |         \
-     ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYING_TIME |  \
-     ESP_BT_AUDIO_PLAYBACK_METADATA_COVER_ART)
+#define BT_AUDIO_LE_MCC_METADATA_SUPPORTED_MASK  \
+    (ESP_BT_AUDIO_PLAYBACK_METADATA_TITLE | ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYING_TIME | ESP_BT_AUDIO_PLAYBACK_METADATA_COVER_ART | ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYER_NAME)
 #else
-#define BT_AUDIO_LE_MCC_METADATA_SUPPORTED_MASK     \
-    (ESP_BT_AUDIO_PLAYBACK_METADATA_TITLE |         \
-     ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYING_TIME)
+#define BT_AUDIO_LE_MCC_METADATA_SUPPORTED_MASK  \
+    (ESP_BT_AUDIO_PLAYBACK_METADATA_TITLE | ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYING_TIME | ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYER_NAME)
 #endif  /* CONFIG_BT_MCC_OTS */
 
 typedef enum {
@@ -89,6 +90,7 @@ typedef struct {
     esp_timer_handle_t         op_kick_timer;                                   /*!< Defers the next operation outside the caller's context */
     bool                       no_track_obj_id;                                 /*!< Peer's MCS has no Current Track Object ID */
     char                       duration_str[BT_AUDIO_LE_MCC_DURATION_STR_LEN];  /*!< Cached duration string */
+    bool                       stopped;                                         /*!< Teardown in progress; entry points reject new work */
 } bt_audio_le_mcc_ctx_t;
 
 static const char *TAG = "BT_AUD_LE_MCC";
@@ -127,7 +129,7 @@ static inline void bt_audio_le_mcc_dispatch_metadata(uint32_t type, uint8_t *val
         .length = length,
         .value = value,
     };
-    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_PLAYBACK_METADATA, &event);
+    bt_audio_event_notify(ESP_BT_AUDIO_EVENT_PLAYBACK_METADATA, &event);
 }
 
 static inline void bt_audio_le_mcc_dispatch_playback_status(uint32_t event_mask, uint32_t value)
@@ -141,10 +143,21 @@ static inline void bt_audio_le_mcc_dispatch_playback_status(uint32_t event_mask,
     } else if (event_mask == ESP_BT_AUDIO_PLAYBACK_EVENT_PLAY_POS_CHANGED) {
         event.evt_param.position = value;
     }
-    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_PLAYBACK_STATUS_CHG, &event);
+    bt_audio_event_notify(ESP_BT_AUDIO_EVENT_PLAYBACK_STATUS_CHG, &event);
 }
 
 #if CONFIG_BT_MCC_OTS
+#define BT_AUDIO_LE_MCC_ID3_TAG_SIZE          10
+#define BT_AUDIO_LE_MCC_ID3V2_FRAME_HDR_SIZE  6
+#define BT_AUDIO_LE_MCC_ID3_FRAME_HDR_SIZE    10
+#define BT_AUDIO_LE_MCC_ID3_FLAG_UNSYNC       0x80
+#define BT_AUDIO_LE_MCC_ID3_FLAG_EXTENDED     0x40
+#define BT_AUDIO_LE_MCC_ID3_VER_2             2
+#define BT_AUDIO_LE_MCC_ID3_VER_3             3
+#define BT_AUDIO_LE_MCC_ID3_VER_4             4
+#define BT_AUDIO_LE_MCC_ID3_ENC_UTF16         1
+#define BT_AUDIO_LE_MCC_ID3_ENC_UTF16BE       2
+
 static bool bt_audio_le_mcc_detect_image_format(const uint8_t *data, size_t len, uint32_t *format_fourcc)
 {
     if (data == NULL || format_fourcc == NULL) {
@@ -177,6 +190,180 @@ static bool bt_audio_le_mcc_detect_image_format(const uint8_t *data, size_t len,
         return true;
     }
     return false;
+}
+
+static uint32_t bt_audio_le_mcc_id3_synchsafe(const uint8_t *data)
+{
+    return ((uint32_t)(data[0] & 0x7f) << 21) |
+           ((uint32_t)(data[1] & 0x7f) << 14) |
+           ((uint32_t)(data[2] & 0x7f) << 7) |
+           (uint32_t)(data[3] & 0x7f);
+}
+
+static uint32_t bt_audio_le_mcc_id3_be32(const uint8_t *data)
+{
+    return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+           ((uint32_t)data[2] << 8) | (uint32_t)data[3];
+}
+
+static const uint8_t *bt_audio_le_mcc_id3_skip_text(const uint8_t *data, const uint8_t *end, uint8_t encoding)
+{
+    if (encoding == BT_AUDIO_LE_MCC_ID3_ENC_UTF16 || encoding == BT_AUDIO_LE_MCC_ID3_ENC_UTF16BE) {
+        while (data + 1 < end) {
+            if (data[0] == 0 && data[1] == 0) {
+                return data + 2;
+            }
+            data += 2;
+        }
+        return NULL;
+    }
+
+    while (data < end) {
+        if (*data == 0) {
+            return data + 1;
+        }
+        data++;
+    }
+    return NULL;
+}
+
+static bool bt_audio_le_mcc_id3_picture(const uint8_t *frame, size_t frame_len, bool v22,
+                                        const uint8_t **pic, size_t *pic_len)
+{
+    const uint8_t *end = frame + frame_len;
+    const uint8_t *text;
+    uint8_t encoding;
+
+    if (v22) {
+        if (frame_len < 5) {
+            return false;
+        }
+        encoding = frame[0];
+        text = frame + 5;
+    } else {
+        if (frame_len < 2) {
+            return false;
+        }
+        encoding = frame[0];
+        text = bt_audio_le_mcc_id3_skip_text(frame + 1, end, 0);
+        if (text == NULL || text >= end) {
+            return false;
+        }
+        text++;
+    }
+
+    if (text >= end) {
+        return false;
+    }
+    text = bt_audio_le_mcc_id3_skip_text(text, end, encoding);
+    if (text == NULL || text >= end) {
+        return false;
+    }
+
+    *pic = text;
+    *pic_len = (size_t)(end - text);
+    return true;
+}
+
+static bool bt_audio_le_mcc_id3_apic(const uint8_t *data, size_t len, const uint8_t **pic, size_t *pic_len)
+{
+    const uint8_t *cursor;
+    const uint8_t *end;
+    uint32_t tag_size;
+    uint8_t version;
+    uint8_t flags;
+
+    if (len < BT_AUDIO_LE_MCC_ID3_TAG_SIZE || memcmp(data, "ID3", 3) != 0) {
+        return false;
+    }
+
+    version = data[3];
+    flags = data[5];
+    if (version < BT_AUDIO_LE_MCC_ID3_VER_2 || version > BT_AUDIO_LE_MCC_ID3_VER_4 ||
+        (flags & BT_AUDIO_LE_MCC_ID3_FLAG_UNSYNC) != 0) {
+        return false;
+    }
+    if (version == BT_AUDIO_LE_MCC_ID3_VER_2 && (flags & BT_AUDIO_LE_MCC_ID3_FLAG_EXTENDED) != 0) {
+        return false;
+    }
+
+    tag_size = bt_audio_le_mcc_id3_synchsafe(data + 6);
+    cursor = data + BT_AUDIO_LE_MCC_ID3_TAG_SIZE;
+    if (tag_size > len - BT_AUDIO_LE_MCC_ID3_TAG_SIZE) {
+        end = data + len;
+    } else {
+        end = cursor + tag_size;
+    }
+
+    if (version >= BT_AUDIO_LE_MCC_ID3_VER_3 && (flags & BT_AUDIO_LE_MCC_ID3_FLAG_EXTENDED) != 0) {
+        uint32_t ext_size;
+        if ((size_t)(end - cursor) < 4) {
+            return false;
+        }
+        if (version == BT_AUDIO_LE_MCC_ID3_VER_4) {
+            ext_size = bt_audio_le_mcc_id3_synchsafe(cursor);
+            if (ext_size < 4 || ext_size > (size_t)(end - cursor)) {
+                return false;
+            }
+            cursor += ext_size;
+        } else {
+            ext_size = bt_audio_le_mcc_id3_be32(cursor);
+            if (ext_size > (size_t)(end - cursor) - 4) {
+                return false;
+            }
+            cursor += 4 + ext_size;
+        }
+    }
+
+    while (cursor < end) {
+        uint32_t frame_size;
+        const uint8_t *frame;
+        bool v22 = version == BT_AUDIO_LE_MCC_ID3_VER_2;
+        size_t hdr_size = v22 ? BT_AUDIO_LE_MCC_ID3V2_FRAME_HDR_SIZE : BT_AUDIO_LE_MCC_ID3_FRAME_HDR_SIZE;
+
+        if ((size_t)(end - cursor) < hdr_size || cursor[0] == 0) {
+            break;
+        }
+        if (v22) {
+            frame_size = ((uint32_t)cursor[3] << 16) | ((uint32_t)cursor[4] << 8) | cursor[5];
+        } else if (version == BT_AUDIO_LE_MCC_ID3_VER_4) {
+            frame_size = bt_audio_le_mcc_id3_synchsafe(cursor + 4);
+        } else {
+            frame_size = bt_audio_le_mcc_id3_be32(cursor + 4);
+        }
+        frame = cursor + hdr_size;
+        if (frame_size == 0 || frame_size > (size_t)(end - frame)) {
+            break;
+        }
+
+        if ((v22 && memcmp(cursor, "PIC", 3) == 0) ||
+            (!v22 && memcmp(cursor, "APIC", 4) == 0 && cursor[8] == 0 && cursor[9] == 0)) {
+            if (bt_audio_le_mcc_id3_picture(frame, frame_size, v22, pic, pic_len)) {
+                return true;
+            }
+        }
+        cursor = frame + frame_size;
+    }
+    return false;
+}
+
+static bool bt_audio_le_mcc_dispatch_image(const uint8_t *data, size_t len)
+{
+    uint32_t format_fourcc = 0;
+    esp_bt_audio_playback_cover_art_t cover_art;
+
+    if (data == NULL || len == 0 ||
+        !bt_audio_le_mcc_detect_image_format(data, len, &format_fourcc)) {
+        return false;
+    }
+
+    cover_art.format_fourcc = format_fourcc;
+    cover_art.size = (uint32_t)len;
+    cover_art.data = (uint8_t *)data;
+    bt_audio_le_mcc_dispatch_metadata(ESP_BT_AUDIO_PLAYBACK_METADATA_COVER_ART,
+                                      (uint8_t *)&cover_art,
+                                      sizeof(cover_art));
+    return true;
 }
 #endif  /* CONFIG_BT_MCC_OTS */
 
@@ -269,7 +456,7 @@ static void bt_audio_le_mcc_clear_pending_ops(void)
     }
 }
 
-static void bt_audio_le_mcc_release_context(bool stop_timer)
+static void bt_audio_le_mcc_free_context(bool stop_timer)
 {
     if (!s_mcc) {
         return;
@@ -325,7 +512,8 @@ static inline void bt_audio_le_mcc_start_op_timer(bt_audio_le_mcc_op_type_t type
         ESP_LOGE(TAG, "Take MCC operation lock failed");
         return;
     }
-    if (!s_mcc->op_busy ||
+    if (s_mcc->stopped ||
+        !s_mcc->op_busy ||
         s_mcc->active_op_type != type ||
         s_mcc->active_op_conn_handle != conn_handle ||
         s_mcc->active_op_opcode != opcode) {
@@ -375,7 +563,7 @@ static void bt_audio_le_mcc_try_execute_next(void)
             return;
         }
 
-        if (s_mcc->op_busy || s_mcc->op_head == NULL) {
+        if (s_mcc->stopped || s_mcc->op_busy || s_mcc->op_head == NULL) {
             xSemaphoreGive(s_mcc->op_lock);
             return;
         }
@@ -420,7 +608,7 @@ static void bt_audio_le_mcc_complete_op(bt_audio_le_mcc_op_type_t type)
         ESP_LOGE(TAG, "Take MCC operation lock failed");
         return;
     }
-    if (!s_mcc->op_busy || s_mcc->active_op_type != type) {
+    if (s_mcc->stopped || !s_mcc->op_busy || s_mcc->active_op_type != type) {
         xSemaphoreGive(s_mcc->op_lock);
         return;
     }
@@ -442,7 +630,8 @@ static void bt_audio_le_mcc_op_timer_cb(void *arg)
         return;
     }
 
-    if (s_mcc->op_busy &&
+    bool module_stopped = s_mcc->stopped;
+    if (!module_stopped && s_mcc->op_busy &&
         s_mcc->active_op_started_us > 0 &&
         esp_timer_get_time() - s_mcc->active_op_started_us >= BT_AUDIO_LE_MCC_OP_TIMEOUT_US) {
         ESP_LOGW(TAG, "MCC operation timeout: type %d, conn_handle %u, opcode %u",
@@ -451,7 +640,9 @@ static void bt_audio_le_mcc_op_timer_cb(void *arg)
     }
     xSemaphoreGive(s_mcc->op_lock);
 
-    bt_audio_le_mcc_schedule_next();
+    if (!module_stopped) {
+        bt_audio_le_mcc_schedule_next();
+    }
 }
 
 static void bt_audio_le_mcc_kick_timer_cb(void *arg)
@@ -478,6 +669,11 @@ static esp_err_t bt_audio_le_mcc_queue_op(bt_audio_le_mcc_op_type_t type, uint16
         ESP_LOGE(TAG, "Take MCC operation lock failed");
         return ESP_FAIL;
     }
+    if (s_mcc->stopped) {
+        heap_caps_free(node);
+        xSemaphoreGive(s_mcc->op_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
 
     bt_audio_le_mcc_insert_pending_op(node);
     xSemaphoreGive(s_mcc->op_lock);
@@ -493,7 +689,7 @@ static inline void bt_audio_le_mcc_queue_read_op(bt_audio_le_mcc_op_type_t type,
 
 static esp_err_t bt_audio_le_mcc_send_cmd(uint8_t opcode)
 {
-    ESP_RETURN_ON_FALSE(s_mcc, ESP_ERR_INVALID_STATE, TAG, "MCC not initialized");
+    ESP_RETURN_ON_FALSE(s_mcc && !s_mcc->stopped, ESP_ERR_INVALID_STATE, TAG, "MCC not initialized");
     return bt_audio_le_mcc_queue_op(BT_AUDIO_LE_MCC_OP_CMD, s_mcc->conn_handle, opcode);
 }
 
@@ -546,6 +742,8 @@ static esp_err_t bt_audio_le_mcc_request_metadata(uint32_t mask)
                                                 BT_AUDIO_LE_MCC_OP_READ_TRACK_TITLE, &requested);
     ret = bt_audio_le_mcc_request_metadata_read(ret, mask, ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYING_TIME,
                                                 BT_AUDIO_LE_MCC_OP_READ_TRACK_DURATION, &requested);
+    ret = bt_audio_le_mcc_request_metadata_read(ret, mask, ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYER_NAME,
+                                                BT_AUDIO_LE_MCC_OP_READ_PLAYER_NAME, &requested);
 #if CONFIG_BT_MCC_OTS
     if (!s_mcc->no_track_obj_id) {
         ret = bt_audio_le_mcc_request_metadata_read(ret, mask, ESP_BT_AUDIO_PLAYBACK_METADATA_COVER_ART,
@@ -571,7 +769,7 @@ static esp_err_t bt_audio_le_mcc_request_metadata(uint32_t mask)
 
 static esp_err_t bt_audio_le_mcc_reg_notifications(uint32_t mask)
 {
-    ESP_RETURN_ON_FALSE(s_mcc, ESP_ERR_INVALID_STATE, TAG, "MCC not initialized");
+    ESP_RETURN_ON_FALSE(s_mcc && !s_mcc->stopped, ESP_ERR_INVALID_STATE, TAG, "MCC not initialized");
 
     s_mcc->notify_mask = mask;
 
@@ -594,8 +792,11 @@ static esp_err_t bt_audio_le_mcc_reg_notifications(uint32_t mask)
 
 static void bt_audio_le_mcc_discover_mcs_cb(esp_ble_conn_t *conn, int err)
 {
-    if (!s_mcc || !conn) {
+    if (!conn) {
         ESP_LOGE(TAG, "MCS discovery complete: conn is NULL");
+        return;
+    }
+    if (!s_mcc || s_mcc->stopped) {
         return;
     }
 
@@ -605,7 +806,18 @@ static void bt_audio_le_mcc_discover_mcs_cb(esp_ble_conn_t *conn, int err)
         bt_audio_le_mcc_queue_read_op(BT_AUDIO_LE_MCC_OP_READ_OPCODES_SUPPORTED, conn->handle);
         bt_audio_le_mcc_queue_read_op(BT_AUDIO_LE_MCC_OP_READ_TRACK_TITLE, conn->handle);
         bt_audio_le_mcc_queue_read_op(BT_AUDIO_LE_MCC_OP_READ_TRACK_DURATION, conn->handle);
+        bt_audio_le_mcc_queue_read_op(BT_AUDIO_LE_MCC_OP_READ_PLAYER_NAME, conn->handle);
+        bt_audio_le_mcc_queue_read_op(BT_AUDIO_LE_MCC_OP_READ_CONTENT_CONTROL_ID, conn->handle);
     }
+    bool unavailable = err == -ENOENT || err == -ENODATA;
+    bt_audio_le_remote_capability_update(
+        conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_MCS_SERVER,
+        unavailable ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_UNAVAILABLE :
+        err ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED :
+            ESP_BT_AUDIO_LE_CAPABILITY_STATE_AVAILABLE,
+        unavailable ? 0 : err);
+    bt_audio_le_profile_discovery_complete(
+        conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_MCS_SERVER, ESP_OK);
 }
 
 static void bt_audio_le_mcc_send_cmd_cb(esp_ble_conn_t *conn, int err, const esp_ble_audio_mpl_cmd_t *cmd)
@@ -622,7 +834,7 @@ static void bt_audio_le_mcc_cmd_ntf(esp_ble_conn_t *conn, int err, const esp_ble
         ESP_LOGW(TAG, "MCC command notify: err %d", err);
         return;
     }
-    if (!s_mcc) {
+    if (!s_mcc || s_mcc->stopped) {
         return;
     }
     if (s_mcc->notify_mask & ESP_BT_AUDIO_PLAYBACK_EVENT_PLAY_STATUS_CHANGE) {
@@ -636,7 +848,7 @@ static void bt_audio_le_mcc_track_changed_ntf(esp_ble_conn_t *conn, int err)
         ESP_LOGW(TAG, "MCC track changed notification failed, err %d", err);
         return;
     }
-    if (!s_mcc) {
+    if (!s_mcc || s_mcc->stopped) {
         return;
     }
     if (s_mcc->notify_mask & ESP_BT_AUDIO_PLAYBACK_EVENT_TRACK_CHANGE) {
@@ -648,7 +860,7 @@ static void bt_audio_le_mcc_track_changed_ntf(esp_ble_conn_t *conn, int err)
 
 static void bt_audio_le_mcc_read_media_state_cb(esp_ble_conn_t *conn, int err, uint8_t state)
 {
-    if (!s_mcc || !conn) {
+    if (!s_mcc || s_mcc->stopped || !conn) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_MEDIA_STATE);
         return;
     }
@@ -665,19 +877,23 @@ static void bt_audio_le_mcc_read_media_state_cb(esp_ble_conn_t *conn, int err, u
 
 static void bt_audio_le_mcc_read_player_name_cb(esp_ble_conn_t *conn, int err, const char *name)
 {
-    if (!s_mcc || !conn) {
+    if (!s_mcc || s_mcc->stopped || !conn) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_PLAYER_NAME);
         return;
     }
     if (err) {
         ESP_LOGE(TAG, "Failed to read MCC player name, err %d", err);
+    } else {
+        bt_audio_le_mcc_dispatch_metadata(ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYER_NAME,
+                                          (uint8_t *)name,
+                                          name ? strlen(name) : 0);
     }
     bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_PLAYER_NAME);
 }
 
 static void bt_audio_le_mcc_read_track_title_cb(esp_ble_conn_t *conn, int err, const char *title)
 {
-    if (!s_mcc || !conn) {
+    if (!s_mcc || s_mcc->stopped || !conn) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_TRACK_TITLE);
         return;
     }
@@ -693,7 +909,7 @@ static void bt_audio_le_mcc_read_track_title_cb(esp_ble_conn_t *conn, int err, c
 
 static void bt_audio_le_mcc_read_track_duration_cb(esp_ble_conn_t *conn, int err, int32_t dur)
 {
-    if (!s_mcc || !conn) {
+    if (!s_mcc || s_mcc->stopped || !conn) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_TRACK_DURATION);
         return;
     }
@@ -719,7 +935,7 @@ static void bt_audio_le_mcc_read_track_duration_cb(esp_ble_conn_t *conn, int err
 
 static void bt_audio_le_mcc_read_track_position_cb(esp_ble_conn_t *conn, int err, int32_t pos)
 {
-    if (!s_mcc || !conn) {
+    if (!s_mcc || s_mcc->stopped || !conn) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_TRACK_POSITION);
         return;
     }
@@ -735,7 +951,7 @@ static void bt_audio_le_mcc_read_track_position_cb(esp_ble_conn_t *conn, int err
 
 static void bt_audio_le_mcc_read_playback_speed_cb(esp_ble_conn_t *conn, int err, int8_t speed)
 {
-    if (!s_mcc || !conn) {
+    if (!s_mcc || s_mcc->stopped || !conn) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_PLAYBACK_SPEED);
         return;
     }
@@ -747,7 +963,7 @@ static void bt_audio_le_mcc_read_playback_speed_cb(esp_ble_conn_t *conn, int err
 
 static void bt_audio_le_mcc_read_seeking_speed_cb(esp_ble_conn_t *conn, int err, int8_t speed)
 {
-    if (!s_mcc || !conn) {
+    if (!s_mcc || s_mcc->stopped || !conn) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_SEEKING_SPEED);
         return;
     }
@@ -759,7 +975,7 @@ static void bt_audio_le_mcc_read_seeking_speed_cb(esp_ble_conn_t *conn, int err,
 
 static void bt_audio_le_mcc_read_playing_order_cb(esp_ble_conn_t *conn, int err, uint8_t order)
 {
-    if (!s_mcc || !conn) {
+    if (!s_mcc || s_mcc->stopped || !conn) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_PLAYING_ORDER);
         return;
     }
@@ -771,7 +987,7 @@ static void bt_audio_le_mcc_read_playing_order_cb(esp_ble_conn_t *conn, int err,
 
 static void bt_audio_le_mcc_read_playing_orders_supported_cb(esp_ble_conn_t *conn, int err, uint16_t orders)
 {
-    if (!s_mcc || !conn) {
+    if (!s_mcc || s_mcc->stopped || !conn) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_PLAYING_ORDERS_SUPPORTED);
         return;
     }
@@ -785,7 +1001,7 @@ static void bt_audio_le_mcc_opcodes_supported_cb(esp_ble_conn_t *conn, int err, 
 {
     esp_bt_audio_playback_ops_t playback_ops = {0};
 
-    if (!s_mcc || !conn) {
+    if (!s_mcc || s_mcc->stopped || !conn) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_OPCODES_SUPPORTED);
         return;
     }
@@ -815,7 +1031,7 @@ static void bt_audio_le_mcc_opcodes_supported_cb(esp_ble_conn_t *conn, int err, 
 static void bt_audio_le_mcc_dispatch_cover_art_object(const char *name, bt_audio_le_mcc_op_type_t type,
                                                       int err, struct net_buf_simple *buf)
 {
-    if (!s_mcc || !buf) {
+    if (!s_mcc || s_mcc->stopped || !buf) {
         bt_audio_le_mcc_complete_op(type);
         return;
     }
@@ -829,21 +1045,16 @@ static void bt_audio_le_mcc_dispatch_cover_art_object(const char *name, bt_audio
         return;
     }
 
-    uint32_t format_fourcc = 0;
-    if (!bt_audio_le_mcc_detect_image_format(buf->data, buf->len, &format_fourcc)) {
-        ESP_LOGW(TAG, "MCC %s object is not a supported image, size %u", name, buf->len);
+    const uint8_t *pic = NULL;
+    size_t pic_len = 0;
+    if (bt_audio_le_mcc_dispatch_image(buf->data, buf->len) ||
+        (bt_audio_le_mcc_id3_apic(buf->data, buf->len, &pic, &pic_len) &&
+         bt_audio_le_mcc_dispatch_image(pic, pic_len))) {
         bt_audio_le_mcc_complete_op(type);
         return;
     }
 
-    esp_bt_audio_playback_cover_art_t cover_art = {
-        .format_fourcc = format_fourcc,
-        .size = buf->len,
-        .data = buf->data,
-    };
-    bt_audio_le_mcc_dispatch_metadata(ESP_BT_AUDIO_PLAYBACK_METADATA_COVER_ART,
-                                      (uint8_t *)&cover_art,
-                                      sizeof(cover_art));
+    ESP_LOGW(TAG, "MCC %s object has no supported cover image, size %u", name, buf->len);
     bt_audio_le_mcc_complete_op(type);
 }
 
@@ -878,7 +1089,7 @@ static void bt_audio_le_mcc_otc_current_track_object(esp_ble_conn_t *conn, int e
 
 static void bt_audio_le_mcc_content_control_id_cb(esp_ble_conn_t *conn, int err, uint8_t ccid)
 {
-    if (!s_mcc) {
+    if (!s_mcc || s_mcc->stopped) {
         bt_audio_le_mcc_complete_op(BT_AUDIO_LE_MCC_OP_READ_CONTENT_CONTROL_ID);
         return;
     }
@@ -913,6 +1124,12 @@ static const esp_ble_audio_mcc_cb_t s_mcc_cbs = {
 #endif  /* CONFIG_BT_MCC_OTS */
 };
 
+static esp_err_t bt_audio_le_mcc_discovery_start(uint16_t conn_handle,
+                                                 void *user_ctx)
+{
+    return bt_audio_le_mcc_discover(conn_handle);
+}
+
 esp_err_t bt_audio_le_mcc_init(void)
 {
     ESP_RETURN_ON_FALSE(!s_mcc, ESP_ERR_INVALID_STATE, TAG, "MCC already initialized");
@@ -923,7 +1140,7 @@ esp_err_t bt_audio_le_mcc_init(void)
     s_mcc->op_lock = xSemaphoreCreateMutex();
     if (!s_mcc->op_lock) {
         ESP_LOGE(TAG, "Create MCC operation lock failed");
-        bt_audio_le_mcc_release_context(false);
+        bt_audio_le_mcc_free_context(false);
         return ESP_ERR_NO_MEM;
     }
 
@@ -934,7 +1151,7 @@ esp_err_t bt_audio_le_mcc_init(void)
     esp_err_t ret = esp_timer_create(&timer_args, &s_mcc->op_timer);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Create MCC operation timer failed: %s", esp_err_to_name(ret));
-        bt_audio_le_mcc_release_context(false);
+        bt_audio_le_mcc_free_context(false);
         return ret;
     }
 
@@ -945,36 +1162,76 @@ esp_err_t bt_audio_le_mcc_init(void)
     ret = esp_timer_create(&kick_timer_args, &s_mcc->op_kick_timer);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Create MCC operation kick timer failed: %s", esp_err_to_name(ret));
-        bt_audio_le_mcc_release_context(false);
+        bt_audio_le_mcc_free_context(false);
         return ret;
     }
 
     ret = esp_ble_audio_mcc_init((esp_ble_audio_mcc_cb_t *)&s_mcc_cbs);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Init MCC failed: %s", esp_err_to_name(ret));
-        bt_audio_le_mcc_release_context(false);
+        bt_audio_le_mcc_free_context(false);
+        return ret;
+    }
+    bt_audio_le_discovery_entry_t discovery = {
+        .capabilities = ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_MCS_SERVER,
+        .priority = BT_AUDIO_LE_DISCOVERY_PRIORITY_MCS,
+        .start = bt_audio_le_mcc_discovery_start,
+    };
+    ret = bt_audio_le_profile_discovery_register(&discovery);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Init MCC failed: register discovery failed: %s",
+                 esp_err_to_name(ret));
+        bt_audio_le_mcc_free_context(true);
         return ret;
     }
     return ESP_OK;
 }
 
-void bt_audio_le_mcc_deinit(void)
+void bt_audio_le_mcc_unload(void)
 {
     if (!s_mcc) {
         return;
     }
     bt_audio_ops_set_playback(NULL);
+    if (s_mcc->stopped) {
+        return;
+    }
     if (s_mcc->op_lock && xSemaphoreTake(s_mcc->op_lock, portMAX_DELAY) == pdTRUE) {
+        s_mcc->stopped = true;
         bt_audio_le_mcc_clear_pending_ops();
-        s_mcc->op_busy = false;
+        bt_audio_le_mcc_reset_active_op();
         xSemaphoreGive(s_mcc->op_lock);
     }
-    bt_audio_le_mcc_release_context(true);
+    if (s_mcc->op_timer) {
+        esp_timer_stop_blocking(s_mcc->op_timer, portMAX_DELAY);
+    }
+    if (s_mcc->op_kick_timer) {
+        esp_timer_stop_blocking(s_mcc->op_kick_timer, portMAX_DELAY);
+    }
 }
 
-void bt_audio_le_mcc_on_disconnect(void)
+void bt_audio_le_mcc_deinit(void)
 {
+    bt_audio_le_mcc_unload();
     if (!s_mcc) {
+        return;
+    }
+    if (s_mcc->op_timer) {
+        esp_timer_delete(s_mcc->op_timer);
+    }
+    if (s_mcc->op_kick_timer) {
+        esp_timer_delete(s_mcc->op_kick_timer);
+    }
+    if (s_mcc->op_lock) {
+        vSemaphoreDelete(s_mcc->op_lock);
+    }
+    heap_caps_free(s_mcc);
+    s_mcc = NULL;
+}
+
+void bt_audio_le_mcc_on_disconnect(uint16_t conn_handle)
+{
+    if (!s_mcc || s_mcc->stopped || s_mcc->conn_handle != conn_handle) {
         return;
     }
 
@@ -997,10 +1254,12 @@ void bt_audio_le_mcc_on_disconnect(void)
 
 esp_err_t bt_audio_le_mcc_discover(uint16_t conn_handle)
 {
-    ESP_RETURN_ON_FALSE(s_mcc, ESP_ERR_INVALID_STATE, TAG, "MCC not initialized");
+    ESP_RETURN_ON_FALSE(s_mcc && !s_mcc->stopped, ESP_ERR_INVALID_STATE, TAG, "MCC not initialized");
     esp_err_t ret = esp_ble_audio_mcc_discover_mcs(conn_handle, true);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Discover MCC failed: conn_handle %u, err %s", conn_handle, esp_err_to_name(ret));
+        bt_audio_le_remote_capability_update(conn_handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_MCS_SERVER,
+                                             ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED, ret);
     }
     return ret;
 }

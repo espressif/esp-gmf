@@ -16,35 +16,35 @@ extern "C" {
 #endif  /* __cplusplus */
 
 /**
- * @brief  Optional callback after CCP discovery completes on a connection.
- *
- * @param[in]  conn_handle  BLE connection handle.
- * @param[in]  user_ctx     Opaque pointer from @ref bt_audio_le_ccp_init.
- */
-typedef void (*bt_audio_le_ccp_ready_cb_t)(uint16_t conn_handle, void *user_ctx);
-
-/**
  * @brief  Initialize Telephone Bearer Service client (CCP) for LE Audio.
- *
- * @param[in]  ready_cb  Optional callback invoked when CCP setup is ready (may be NULL).
- * @param[in]  user_ctx  User context passed to @a ready_cb.
  *
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_STATE  If already initialized
  *       - Other                  non-zero codes from TBS client registration
  */
-esp_err_t bt_audio_le_ccp_init(bt_audio_le_ccp_ready_cb_t ready_cb, void *user_ctx);
+esp_err_t bt_audio_le_ccp_init(void);
+
+/**
+ * @brief  Unload the CCP client (stop only).
+ *
+ * @note  The context stays allocated because the BLE Audio host may still invoke module entries.
+ */
+void bt_audio_le_ccp_unload(void);
 
 /**
  * @brief  Deinitialize CCP client.
+ *
+ * @note  Call only after the BLE Audio host has stopped; it may still invoke module entries before that.
  */
 void bt_audio_le_ccp_deinit(void);
 
 /**
  * @brief  Reset connection-scoped CCP state after ACL disconnection.
+ *
+ * @param[in]  conn_handle  Disconnected BLE connection handle.
  */
-void bt_audio_le_ccp_on_disconnect(void);
+void bt_audio_le_ccp_on_disconnect(uint16_t conn_handle);
 
 /**
  * @brief  Discover TBS instances on the given connection.

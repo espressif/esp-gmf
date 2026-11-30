@@ -9,9 +9,8 @@
 
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
-#include "esp_timer.h"
 
 #include "esp_gmf_err.h"
 #include "esp_gmf_oal_mem.h"
@@ -19,12 +18,17 @@
 
 #include "esp_bt_audio_stream.h"
 
+/**
+ * @brief  Bluetooth GMF I/O instance state
+ */
 typedef struct {
-    esp_gmf_io_t                  base;         /*!< The GMF bluetooth io handle */
-    esp_bt_audio_stream_packet_t  packet;       /*!< Stream packet; data/size also hold discard scratch */
-    bool                          discard;      /*!< Discard writes instead of sending to stream */
-    uint32_t                      pace_us;      /*!< Discard pace period in us, 0 to run free */
-    int64_t                       pace_next_us; /*!< Time the next discarded frame is due */
+    esp_gmf_io_t                  base;           /*!< GMF Bluetooth I/O base */
+    SemaphoreHandle_t             lock;           /*!< Binding and packet state mutex */
+    esp_bt_audio_stream_handle_t  binding;        /*!< Retained stream binding */
+    esp_bt_audio_stream_handle_t  packet_stream;  /*!< Retained stream that supplied packet */
+    esp_bt_audio_stream_packet_t  packet;         /*!< Active stream packet or discard scratch */
+    bool                          discard;        /*!< Discard writes instead of sending to stream */
+    bool                          closing;        /*!< True while the I/O is closed or deleting */
 } bt_io_stream_t;
 
 static const char *TAG = "ESP_GMF_IO_BT";
@@ -34,12 +38,43 @@ static bool _bt_owns_packet_data(const bt_io_stream_t *bt_io)
     return bt_io->packet.data != NULL && bt_io->packet.data_owner == (void *)bt_io;
 }
 
-static void _bt_free_owned_packet_data(bt_io_stream_t *bt_io)
+static esp_bt_audio_stream_handle_t _bt_retain_binding(bt_io_stream_t *bt_io)
 {
-    if (_bt_owns_packet_data(bt_io)) {
-        esp_gmf_oal_free(bt_io->packet.data);
+    esp_bt_audio_stream_handle_t stream = NULL;
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    if (!bt_io->closing && bt_io->binding &&
+        esp_bt_audio_stream_retain(bt_io->binding) == ESP_OK) {
+        stream = bt_io->binding;
     }
+    xSemaphoreGive(bt_io->lock);
+    return stream;
+}
+
+static void _bt_release_active_packet(bt_io_stream_t *bt_io, bool abandon_write)
+{
+    esp_bt_audio_stream_handle_t stream = NULL;
+    esp_bt_audio_stream_packet_t packet = {0};
+
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    stream = bt_io->packet_stream;
+    packet = bt_io->packet;
+    bt_io->packet_stream = NULL;
     memset(&bt_io->packet, 0, sizeof(bt_io->packet));
+    xSemaphoreGive(bt_io->lock);
+
+    if (stream) {
+        if (bt_io->base.dir == ESP_GMF_IO_DIR_READER) {
+            esp_bt_audio_stream_release_read(stream, &packet);
+        } else {
+            if (abandon_write) {
+                packet.size = 0;
+            }
+            esp_bt_audio_stream_release_write(stream, &packet, 0);
+        }
+        esp_bt_audio_stream_release(stream);
+    } else if (packet.data && packet.data_owner == (void *)bt_io) {
+        esp_gmf_oal_free(packet.data);
+    }
 }
 
 static void _bt_clear_payload(esp_gmf_payload_t *pload)
@@ -53,12 +88,19 @@ static esp_gmf_err_io_t _bt_acquire_discard_packet(bt_io_stream_t *bt_io,
                                                    esp_gmf_payload_t *pload,
                                                    uint32_t wanted_size)
 {
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    if (bt_io->closing) {
+        _bt_clear_payload(pload);
+        xSemaphoreGive(bt_io->lock);
+        return ESP_GMF_IO_OK;
+    }
     uint32_t n = wanted_size ? wanted_size : 1;
     if (n > bt_io->packet.size || bt_io->packet.data == NULL) {
         uint8_t *p = (uint8_t *)esp_gmf_oal_realloc(bt_io->packet.data, n);
         if (p == NULL) {
             ESP_LOGE(TAG, "Error acquire discard write, realloc %lu failed", (unsigned long)n);
             _bt_clear_payload(pload);
+            xSemaphoreGive(bt_io->lock);
             return ESP_GMF_IO_FAIL;
         }
         bt_io->packet.data = p;
@@ -68,26 +110,8 @@ static esp_gmf_err_io_t _bt_acquire_discard_packet(bt_io_stream_t *bt_io,
     pload->buf = bt_io->packet.data;
     pload->buf_length = bt_io->packet.size;
     pload->valid_size = 0;
+    xSemaphoreGive(bt_io->lock);
     return ESP_GMF_IO_OK;
-}
-
-static void _bt_pace_discard(bt_io_stream_t *bt_io)
-{
-    if (bt_io->pace_us == 0) {
-        return;
-    }
-    int64_t now = esp_timer_get_time();
-    if (bt_io->pace_next_us == 0 || now - bt_io->pace_next_us > (int64_t)bt_io->pace_us * 4) {
-        bt_io->pace_next_us = now;
-    }
-    bt_io->pace_next_us += bt_io->pace_us;
-
-    int64_t wait_us = bt_io->pace_next_us - now;
-    if (wait_us <= 0) {
-        return;
-    }
-    TickType_t ticks = pdMS_TO_TICKS((wait_us + 999) / 1000);
-    vTaskDelay(ticks ? ticks : 1);
 }
 
 static esp_gmf_err_t _bt_writer_io(esp_gmf_io_handle_t io, const char *action,
@@ -121,12 +145,21 @@ static esp_gmf_err_t _bt_delete(esp_gmf_obj_handle_t io)
 {
     bt_io_stream_t *bt_io = (bt_io_stream_t *)io;
     ESP_LOGD(TAG, "Delete, %s-%p", OBJ_GET_TAG(bt_io), bt_io);
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    bt_io->closing = true;
+    esp_bt_audio_stream_handle_t binding = bt_io->binding;
+    bt_io->binding = NULL;
+    xSemaphoreGive(bt_io->lock);
+    _bt_release_active_packet(bt_io, true);
+    if (binding) {
+        esp_bt_audio_stream_release(binding);
+    }
+    esp_gmf_io_deinit(io);
     void *cfg = OBJ_GET_CFG(io);
     if (cfg) {
         esp_gmf_oal_free(cfg);
     }
-    _bt_free_owned_packet_data(bt_io);
-    esp_gmf_io_deinit(io);
+    vSemaphoreDelete(bt_io->lock);
     esp_gmf_oal_free(bt_io);
     return ESP_GMF_ERR_OK;
 }
@@ -136,12 +169,14 @@ static esp_gmf_err_t _bt_open(esp_gmf_io_handle_t io)
     ESP_LOGD(TAG, "Open, %s-%p", OBJ_GET_TAG(io), io);
     bt_io_stream_t *bt_io = (bt_io_stream_t *)io;
     bt_io_cfg_t *cfg = (bt_io_cfg_t *)OBJ_GET_CFG(io);
-    bt_io->pace_next_us = 0;
-    if (bt_io->discard) {
-        return ESP_GMF_ERR_OK;
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    bool missing_reader = bt_io->binding == NULL && cfg->dir != ESP_GMF_IO_DIR_WRITER;
+    if (!missing_reader) {
+        bt_io->closing = false;
     }
-    if (cfg->stream == NULL) {
-        ESP_LOGE(TAG, "Error open Bluetooth I/O, stream = NULL");
+    xSemaphoreGive(bt_io->lock);
+    if (missing_reader) {
+        ESP_LOGE(TAG, "Error open Bluetooth reader I/O, stream = NULL");
         return ESP_GMF_ERR_FAIL;
     }
     return ESP_GMF_ERR_OK;
@@ -149,26 +184,53 @@ static esp_gmf_err_t _bt_open(esp_gmf_io_handle_t io)
 
 static esp_gmf_err_t _bt_close(esp_gmf_io_handle_t io)
 {
-    _bt_free_owned_packet_data((bt_io_stream_t *)io);
+    bt_io_stream_t *bt_io = (bt_io_stream_t *)io;
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    bt_io->closing = true;
+    xSemaphoreGive(bt_io->lock);
+    _bt_release_active_packet(bt_io, true);
     return ESP_GMF_ERR_OK;
 }
 
 static esp_gmf_err_io_t _bt_acquire_read(esp_gmf_io_handle_t handle, void *payload, uint32_t wanted_size, int block_ticks)
 {
-    bt_io_cfg_t *cfg = (bt_io_cfg_t *)OBJ_GET_CFG(handle);
     esp_gmf_payload_t *pload = (esp_gmf_payload_t *)payload;
     bt_io_stream_t *bt_io = (bt_io_stream_t *)handle;
-    esp_err_t ret = esp_bt_audio_stream_acquire_read(cfg->stream, &bt_io->packet, pdTICKS_TO_MS(block_ticks));
+    esp_bt_audio_stream_handle_t stream = _bt_retain_binding(bt_io);
+
+    if (stream == NULL) {
+        _bt_clear_payload(pload);
+        pload->meta_flag = 0;
+        pload->is_done = 1;
+        return ESP_GMF_IO_OK;
+    }
+
+    esp_bt_audio_stream_packet_t packet = {0};
+    esp_err_t ret = esp_bt_audio_stream_acquire_read(stream, &packet, pdTICKS_TO_MS(block_ticks));
     if (ret == ESP_OK) {
-        pload->buf = bt_io->packet.data;
-        pload->valid_size = bt_io->packet.size;
-        pload->buf_length = bt_io->packet.size;
-        pload->meta_flag = bt_io->packet.bad_frame ? ESP_GMF_META_FLAG_AUD_RECOVERY_PLC : 0;
-        pload->is_done = bt_io->packet.is_done;
+        xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+        bool closing = bt_io->closing;
+        if (!closing) {
+            bt_io->packet = packet;
+            bt_io->packet_stream = stream;
+        }
+        xSemaphoreGive(bt_io->lock);
+        if (closing) {
+            esp_bt_audio_stream_release_read(stream, &packet);
+            esp_bt_audio_stream_release(stream);
+            _bt_clear_payload(pload);
+            pload->meta_flag = 0;
+            pload->is_done = 1;
+            return ESP_GMF_IO_OK;
+        }
+        pload->buf = packet.data;
+        pload->valid_size = packet.size;
+        pload->buf_length = packet.size;
+        pload->meta_flag = packet.bad_frame ? ESP_GMF_META_FLAG_AUD_RECOVERY_PLC : 0;
+        pload->is_done = packet.is_done;
     } else {
-        pload->buf = NULL;
-        pload->valid_size = 0;
-        pload->buf_length = 0;
+        esp_bt_audio_stream_release(stream);
+        _bt_clear_payload(pload);
         pload->meta_flag = 0;
         pload->is_done = 0;
     }
@@ -182,59 +244,100 @@ static esp_gmf_err_io_t _bt_acquire_read(esp_gmf_io_handle_t handle, void *paylo
 
 static esp_gmf_err_io_t _bt_release_read(esp_gmf_io_handle_t handle, void *payload, int block_ticks)
 {
-    bt_io_cfg_t *cfg = (bt_io_cfg_t *)OBJ_GET_CFG(handle);
     esp_gmf_payload_t *pload = (esp_gmf_payload_t *)payload;
     bt_io_stream_t *bt_io = (bt_io_stream_t *)handle;
-    esp_bt_audio_stream_release_read(cfg->stream, &bt_io->packet);
+    _bt_release_active_packet(bt_io, false);
     pload->buf = NULL;
-    pload->valid_size = 0;
+    pload->buf_length = 0;
     pload->meta_flag = 0;
-    memset(&bt_io->packet, 0, sizeof(esp_bt_audio_stream_packet_t));
     return ESP_GMF_IO_OK;
 }
 
 static esp_gmf_err_io_t _bt_acquire_write(esp_gmf_io_handle_t handle, void *payload, uint32_t wanted_size, int block_ticks)
 {
-    bt_io_cfg_t *cfg = (bt_io_cfg_t *)OBJ_GET_CFG(handle);
     esp_gmf_payload_t *pload = (esp_gmf_payload_t *)payload;
     bt_io_stream_t *bt_io = (bt_io_stream_t *)handle;
-    if (bt_io->discard) {
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    bool discard = bt_io->discard || bt_io->closing || bt_io->binding == NULL;
+    xSemaphoreGive(bt_io->lock);
+    if (discard) {
         return _bt_acquire_discard_packet(bt_io, pload, wanted_size);
     }
+    uint8_t *discard_data = NULL;
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
     if (_bt_owns_packet_data(bt_io)) {
-        _bt_free_owned_packet_data(bt_io);
+        discard_data = bt_io->packet.data;
+        memset(&bt_io->packet, 0, sizeof(bt_io->packet));
     }
-    memset(&bt_io->packet, 0, sizeof(esp_bt_audio_stream_packet_t));
-    esp_err_t ret = esp_bt_audio_stream_acquire_write(cfg->stream, &bt_io->packet, wanted_size);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Stream %p refused a write (ret=%d)", cfg->stream, ret);
+    xSemaphoreGive(bt_io->lock);
+    if (discard_data) {
+        esp_gmf_oal_free(discard_data);
+    }
+    esp_bt_audio_stream_handle_t stream = _bt_retain_binding(bt_io);
+    if (!stream) {
         return _bt_acquire_discard_packet(bt_io, pload, wanted_size);
     }
-    pload->buf = bt_io->packet.data;
-    pload->buf_length = bt_io->packet.size;
-    pload->valid_size = bt_io->packet.size;
+    esp_bt_audio_stream_packet_t packet = {0};
+    esp_err_t ret = esp_bt_audio_stream_acquire_write(stream, &packet, wanted_size);
+    if (ret != ESP_OK) {
+        ESP_LOGD(TAG, "Stream %p refused a write (ret=%d)", stream, ret);
+        esp_bt_audio_stream_release(stream);
+        return _bt_acquire_discard_packet(bt_io, pload, wanted_size);
+    }
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    bool closing = bt_io->closing || bt_io->discard;
+    if (!closing) {
+        bt_io->packet = packet;
+        bt_io->packet_stream = stream;
+    }
+    xSemaphoreGive(bt_io->lock);
+    if (closing) {
+        packet.size = 0;
+        esp_bt_audio_stream_release_write(stream, &packet, 0);
+        esp_bt_audio_stream_release(stream);
+        return _bt_acquire_discard_packet(bt_io, pload, wanted_size);
+    }
+    pload->buf = packet.data;
+    pload->buf_length = packet.size;
+    pload->valid_size = packet.size;
     return ESP_GMF_IO_OK;
 }
 
 static esp_gmf_err_io_t _bt_release_write(esp_gmf_io_handle_t handle, void *payload, int block_ticks)
 {
-    bt_io_cfg_t *cfg = (bt_io_cfg_t *)OBJ_GET_CFG(handle);
     esp_gmf_payload_t *pload = (esp_gmf_payload_t *)payload;
     bt_io_stream_t *bt_io = (bt_io_stream_t *)handle;
-    if (_bt_owns_packet_data(bt_io) || bt_io->packet.data == NULL) {
-        _bt_clear_payload(pload);
-        _bt_pace_discard(bt_io);
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    esp_bt_audio_stream_handle_t stream = bt_io->packet_stream;
+    bool owned = _bt_owns_packet_data(bt_io);
+    bool closing = bt_io->closing;
+    if (stream) {
+        bt_io->packet.size = closing ? 0 : pload->valid_size;
+        bt_io->packet.bad_frame = pload->meta_flag & ESP_GMF_META_FLAG_AUD_RECOVERY_PLC;
+        bt_io->packet.is_done = pload->is_done;
+    }
+    esp_bt_audio_stream_packet_t packet = bt_io->packet;
+    bt_io->packet_stream = NULL;
+    memset(&bt_io->packet, 0, sizeof(bt_io->packet));
+    xSemaphoreGive(bt_io->lock);
+
+    if (owned || !stream) {
+        if (owned) {
+            esp_gmf_oal_free(packet.data);
+        }
+        pload->buf = NULL;
+        pload->buf_length = 0;
         return ESP_GMF_IO_OK;
     }
-    bt_io->packet.size = pload->valid_size;
-    bt_io->packet.bad_frame = pload->meta_flag & ESP_GMF_META_FLAG_AUD_RECOVERY_PLC;
-    bt_io->packet.is_done = pload->is_done;
-    esp_err_t ret = esp_bt_audio_stream_release_write(cfg->stream, &bt_io->packet, pdTICKS_TO_MS(block_ticks));
+    esp_err_t ret = esp_bt_audio_stream_release_write(stream, &packet,
+                                                      closing ? 0 : pdTICKS_TO_MS(block_ticks));
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Stream %p dropped a payload (ret=%d)", cfg->stream, ret);
+        ESP_LOGD(TAG, "Stream %p dropped a payload (ret=%d)", stream, ret);
+        pload->valid_size = 0;
     }
-    _bt_clear_payload(pload);
-    memset(&bt_io->packet, 0, sizeof(esp_bt_audio_stream_packet_t));
+    esp_bt_audio_stream_release(stream);
+    pload->buf = NULL;
+    pload->buf_length = 0;
     return ESP_GMF_IO_OK;
 }
 
@@ -243,10 +346,21 @@ esp_gmf_err_t esp_gmf_io_bt_init(bt_io_cfg_t *config, esp_gmf_io_handle_t *io)
     ESP_GMF_NULL_CHECK(TAG, config, {return ESP_GMF_ERR_INVALID_ARG;});
     ESP_GMF_NULL_CHECK(TAG, io, {return ESP_GMF_ERR_INVALID_ARG;});
     *io = NULL;
+    if (config->dir != ESP_GMF_IO_DIR_WRITER && config->dir != ESP_GMF_IO_DIR_READER) {
+        ESP_LOGW(TAG, "Does not set read or write function");
+        return ESP_GMF_ERR_NOT_SUPPORT;
+    }
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     bt_io_stream_t *bt_io = esp_gmf_oal_calloc(1, sizeof(bt_io_stream_t));
     ESP_GMF_MEM_VERIFY(TAG, bt_io, return ESP_GMF_ERR_MEMORY_LACK,
                        "bt stream", sizeof(bt_io_stream_t));
+    bt_io->lock = xSemaphoreCreateMutex();
+    if (!bt_io->lock) {
+        ESP_LOGE(TAG, "Initialize Bluetooth I/O failed: no memory for mutex");
+        esp_gmf_oal_free(bt_io);
+        return ESP_GMF_ERR_MEMORY_LACK;
+    }
+    bt_io->closing = true;
     bt_io->base.dir = config->dir;
     bt_io->base.type = ESP_GMF_IO_TYPE_BLOCK;
     esp_gmf_obj_t *obj = (esp_gmf_obj_t *)bt_io;
@@ -256,6 +370,7 @@ esp_gmf_err_t esp_gmf_io_bt_init(bt_io_cfg_t *config, esp_gmf_io_handle_t *io)
     ESP_GMF_MEM_VERIFY(TAG, cfg, {ret = ESP_GMF_ERR_MEMORY_LACK; goto _bt_init_fail;},
                        "bt stream configuration", sizeof(*config));
     memcpy(cfg, config, sizeof(*config));
+    cfg->stream = NULL;
     esp_gmf_obj_set_config(obj, cfg, sizeof(*config));
     ret = esp_gmf_obj_set_tag(obj, "io_bt");
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto _bt_init_fail, "Failed to set obj tag");
@@ -263,50 +378,76 @@ esp_gmf_err_t esp_gmf_io_bt_init(bt_io_cfg_t *config, esp_gmf_io_handle_t *io)
     bt_io->base.open = _bt_open;
     bt_io->base.seek = NULL;
     bt_io->base.reset = NULL;
-    esp_gmf_io_init(obj, NULL);
     if (config->dir == ESP_GMF_IO_DIR_WRITER) {
         bt_io->base.acquire_write = _bt_acquire_write;
         bt_io->base.release_write = _bt_release_write;
     } else if (config->dir == ESP_GMF_IO_DIR_READER) {
         bt_io->base.acquire_read = _bt_acquire_read;
         bt_io->base.release_read = _bt_release_read;
-    } else {
-        ESP_LOGW(TAG, "Does not set read or write function");
-        ret = ESP_GMF_ERR_NOT_SUPPORT;
-        goto _bt_init_fail;
+    }
+    ret = esp_gmf_io_init(obj, NULL);
+    if (ret != ESP_GMF_ERR_OK) {
+        goto _bt_parent_fail;
+    }
+    if (config->stream) {
+        ret = esp_gmf_io_bt_set_stream(obj, config->stream);
+        if (ret != ESP_GMF_ERR_OK) {
+            ESP_LOGE(TAG, "Initialize Bluetooth I/O failed: stream binding failed");
+            goto _bt_parent_fail;
+        }
     }
     *io = obj;
     ESP_LOGD(TAG, "Initialization, %s-%p", OBJ_GET_TAG(obj), bt_io);
 
     return ESP_GMF_ERR_OK;
+_bt_parent_fail:
+    esp_gmf_obj_delete(obj);
+    return ret;
 _bt_init_fail:
     if (cfg) {
         esp_gmf_oal_free(cfg);
     }
+    vSemaphoreDelete(bt_io->lock);
+    esp_gmf_oal_free(bt_io);
     return ret;
 }
 
 esp_gmf_err_t esp_gmf_io_bt_set_stream(esp_gmf_io_handle_t io, esp_bt_audio_stream_handle_t stream)
 {
     ESP_GMF_NULL_CHECK(TAG, io, {return ESP_GMF_ERR_INVALID_ARG;});
-    ESP_GMF_NULL_CHECK(TAG, stream, {return ESP_GMF_ERR_INVALID_ARG;});
     bt_io_cfg_t *cfg = (bt_io_cfg_t *)OBJ_GET_CFG(io);
     ESP_GMF_NULL_CHECK(TAG, cfg, {return ESP_GMF_ERR_INVALID_STATE;});
 
-    esp_bt_audio_stream_dir_t dir = ESP_BT_AUDIO_STREAM_DIR_UNKNOWN;
-    if (esp_bt_audio_stream_get_dir(stream, &dir) != ESP_OK) {
-        ESP_LOGE(TAG, "Error set bt io stream, get dir failed, stream=%p", stream);
-        return ESP_GMF_ERR_FAIL;
+    esp_bt_audio_stream_handle_t new_stream = NULL;
+    if (stream) {
+        if (esp_bt_audio_stream_retain(stream) != ESP_OK) {
+            ESP_LOGE(TAG, "Set Bluetooth I/O stream failed: retain failed");
+            return ESP_GMF_ERR_INVALID_STATE;
+        }
+        esp_bt_audio_stream_dir_t dir = ESP_BT_AUDIO_STREAM_DIR_UNKNOWN;
+        if (esp_bt_audio_stream_get_dir(stream, &dir) != ESP_OK) {
+            ESP_LOGE(TAG, "Set Bluetooth I/O stream failed: get direction failed");
+            esp_bt_audio_stream_release(stream);
+            return ESP_GMF_ERR_FAIL;
+        }
+        if (!((dir == ESP_BT_AUDIO_STREAM_DIR_SINK && cfg->dir == ESP_GMF_IO_DIR_READER) ||
+              (dir == ESP_BT_AUDIO_STREAM_DIR_SOURCE && cfg->dir == ESP_GMF_IO_DIR_WRITER))) {
+            ESP_LOGE(TAG, "Set Bluetooth I/O stream failed: incompatible direction %d", dir);
+            esp_bt_audio_stream_release(stream);
+            return ESP_GMF_ERR_FAIL;
+        }
+        new_stream = stream;
     }
 
-    if ((dir == ESP_BT_AUDIO_STREAM_DIR_SINK && cfg->dir == ESP_GMF_IO_DIR_READER) ||
-        (dir == ESP_BT_AUDIO_STREAM_DIR_SOURCE && cfg->dir == ESP_GMF_IO_DIR_WRITER)) {
-        cfg->stream = stream;
-    } else {
-        ESP_LOGE(TAG, "Error set bt io stream, stream = %p, dir = %d", stream, cfg->dir);
-        return ESP_GMF_ERR_FAIL;
+    bt_io_stream_t *bt_io = (bt_io_stream_t *)io;
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    esp_bt_audio_stream_handle_t old_stream = bt_io->binding;
+    bt_io->binding = new_stream;
+    cfg->stream = new_stream;
+    xSemaphoreGive(bt_io->lock);
+    if (old_stream) {
+        esp_bt_audio_stream_release(old_stream);
     }
-
     return ESP_GMF_ERR_OK;
 }
 
@@ -317,25 +458,14 @@ esp_gmf_err_t esp_gmf_io_bt_set_discard(esp_gmf_io_handle_t io, bool enable)
     if (ret != ESP_GMF_ERR_OK) {
         return ret;
     }
-    bt_io_cfg_t *cfg = (bt_io_cfg_t *)OBJ_GET_CFG(io);
-    if (!enable && cfg->stream == NULL) {
+    xSemaphoreTake(bt_io->lock, portMAX_DELAY);
+    if (!enable && bt_io->binding == NULL) {
+        xSemaphoreGive(bt_io->lock);
         ESP_LOGE(TAG, "Set discard failed: no bound stream");
         return ESP_GMF_ERR_INVALID_STATE;
     }
 
     bt_io->discard = enable;
-    bt_io->pace_next_us = 0;
-    return ESP_GMF_ERR_OK;
-}
-
-esp_gmf_err_t esp_gmf_io_bt_set_discard_pace(esp_gmf_io_handle_t io, uint32_t frame_us)
-{
-    bt_io_stream_t *bt_io = NULL;
-    esp_gmf_err_t ret = _bt_writer_io(io, "Set discard pace", &bt_io);
-    if (ret != ESP_GMF_ERR_OK) {
-        return ret;
-    }
-    bt_io->pace_us = frame_us;
-    bt_io->pace_next_us = 0;
+    xSemaphoreGive(bt_io->lock);
     return ESP_GMF_ERR_OK;
 }

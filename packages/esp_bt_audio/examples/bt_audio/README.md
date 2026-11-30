@@ -6,7 +6,7 @@
 
 ## Example Brief
 
-This example initializes Bluetooth audio through the `esp_bt_audio` module and uses `esp-gmf` for Bluetooth audio playback/uplink streaming. When supported by the target and Bluetooth configuration, it can also demonstrate LE Audio unicast and BIS broadcast source/receiver flows. It also provides serial commands to demonstrate Bluetooth audio playback, LE discovery/connection, and voice call control. When `CONFIG_EXAMPLE_BT_UI_ENABLE` is enabled on a board with LCD and touch support, the example additionally provides an on-device LVGL touch-screen UI with a media player, dialer, and volume bar.
+This example initializes the shared Bluetooth host with `esp_bt_hub`, then Bluetooth audio through the `esp_bt_audio` module, and uses `esp-gmf` for Bluetooth audio playback/uplink streaming. When supported by the target and Bluetooth configuration, it can also demonstrate LE Audio unicast and BIS broadcast source/receiver flows. It also provides serial commands to demonstrate Bluetooth audio playback, LE discovery/connection, and voice call control. When `CONFIG_EXAMPLE_BT_UI_ENABLE` is enabled on a board with LCD and touch support, the example additionally provides an on-device LVGL touch-screen UI with a media player, dialer, and volume bar.
 
 ### Typical Scenarios
 
@@ -35,7 +35,7 @@ This example initializes Bluetooth audio through the `esp_bt_audio` module and u
 
 ### Default IDF Branch
 
-This example supports IDF release/v5.5 (>= v5.5.2).
+This example supports IDF release/v5.5 (>= v5.5.2); enabling `CONFIG_EXAMPLE_BT_UI_ENABLE` requires IDF >= v5.5.5.
 
 ### Software Requirements
 
@@ -180,21 +180,21 @@ Exit the monitor with `Ctrl-]`.
 
 ### Functionality and Usage
 
-- **Roles and commands**: The example supports Classic Bluetooth roles (A2DP Sink, A2DP Source, HFP HF/AG, AVRCP Controller/Target) and LE Audio TMAP presets selectable via menuconfig; after building and flashing, type `help` in the serial console to see the command list
+- **Host and roles**: Startup calls `esp_bt_hub_init()` with automatic pairing and Classic PIN `1234`, opens a named host client, then calls `esp_bt_audio_init()`. Classic connectable and discoverable mode is voted with `esp_bt_hub_classic_scan_mode_set()`. Roles cover Classic Bluetooth (A2DP Sink, A2DP Source, HFP HF/AG, AVRCP Controller/Target) and LE Audio TMAP presets selectable via menuconfig; after building and flashing, type `help` in the serial console to see the command list
 - **A2DP Sink**: The device waits for a phone or other source to connect; after connection, use serial commands to control playback: `play`, `pause`, `stop`, `next`, `prev`, and `vol_set <0-100>` for volume
-- **A2DP Source**: Use `start_discovery` and `connect <mac>` to discover and connect to a Bluetooth speaker or headphones; use `start_media` and `stop_media` to control streaming
+- **A2DP Source**: Use `disc_start` and `classic_connect <mac>` to discover and connect to a Bluetooth speaker or headphones, and `start_media` and `stop_media` to control streaming
 - **HFP HF**: Supports answer/reject incoming call, dial, and call/telephony status reporting; the AEC element in the GMF pipeline is used for echo cancellation during calls
-- **HFP AG**: Use `start_discovery` and `ag_connect <mac>` to connect to a Bluetooth HF device such as a headset; use `call_dial [number]`, `call_answer`, and `call_reject` to simulate call state changes and open/close the HFP audio stream; use `ag_disconnect` to disconnect
+- **HFP AG**: Use `disc_start` and `ag_connect <mac>` to connect to a Bluetooth HF device such as a headset; use `call_dial [number]`, `call_answer`, and `call_reject` to simulate call state changes and open/close the HFP audio stream; use `ag_disconnect` to disconnect
 - **PBAP Client**: Use the `pb_fetch` command to retrieve the phonebook and call history
-- **LE Audio**: Use `le_scan_start [timeout_ms]` and `le_scan_stop` to discover LE Audio devices, `le_connect <addr_type> <mac_address> [timeout_ms]` to connect to a peer, and `le_disconnect` to disconnect the current LE ACL link. Media, volume, call, and stream events are reported through the same `esp_bt_audio` event path
+- **LE Audio**: Use `disc_start [-t <timeout_ms>]` and `disc_stop` to discover LE Audio devices, `le_connect <addr_type> <mac_address> [timeout_ms]` to connect to a peer, and `le_disconnect` to disconnect the current LE ACL link. Media, volume, call, and stream events are reported through the same `esp_bt_audio` event path
 - **TMAP UMS / coordinated earbuds**: Connect a LE Audio sink with `le_connect`, then `ums_start` to stream and `ums_stop` to stop. For coordinated earbuds, either member can be connected first; CSIP finds the other, and stereo follows the peers' reported audio locations. Volume commands apply to the whole set.
-- **BIS Source**: Build with an LE Audio defaults file such as `sdkconfig.defaults.esp32s31.nimble` or `sdkconfig.defaults.esp32s31.bluedroid`, then enable `GMF_EXAMPLE_LE_TMAP_ROLE_BMS`. On startup, the example advertises a BIS broadcast using `GMF_EXAMPLE_LE_BSRC_NAME`; run `bms_start` to start the broadcast source stream and `bms_stop` to stop it. `GMF_EXAMPLE_LE_BSRC_STREAM_NUM` selects the broadcast topology: `1` broadcasts one BIG carrying a single mono BIS, while `2` broadcasts one BIG carrying two BIS streams. `GMF_EXAMPLE_LE_BSRC_SAMPLE_RATE` selects the LC3 sample rate used by both topologies: 16 kHz, 44.1 kHz, or 48 kHz. With two streams the media file is decoded once and duplicated by a copier; each branch then extracts one channel (front left or front right), resamples it to the selected BIS sample rate, and encodes it to LC3. The single-stream topology resamples the decoded media to the same rate before LC3 encoding. While the stream is started, local media files `media0.mp3`, `media1.mp3`, and `media2.mp3` from the microSD card are encoded to LC3 and sent in a loop. Use another board running the BMR role, or a compatible LE Audio broadcast receiver, to synchronize to the advertised broadcast
+- **BIS Source**: Build with an LE Audio defaults file such as `sdkconfig.defaults.esp32s31.nimble` or `sdkconfig.defaults.esp32s31.bluedroid`, then enable `GMF_EXAMPLE_LE_TMAP_ROLE_BMS`. On startup, the example advertises a BIS broadcast using `GMF_EXAMPLE_LE_BSRC_NAME`; run `bms_start` to start the broadcast source stream and `bms_stop` to stop it. `GMF_EXAMPLE_LE_BSRC_STREAM_NUM` selects the broadcast topology: `1` broadcasts one BIG carrying a single mono BIS, while `2` broadcasts one BIG carrying two BIS streams. `GMF_EXAMPLE_LE_BSRC_SAMPLE_RATE` selects the LC3 sample rate used by both topologies: 16 kHz, 44.1 kHz, or 48 kHz. The media file is decoded and resampled once on a common stereo timeline. `dual_lc3_enc` then either downmixes stereo to mono for one BIS or extracts front left/right and encodes two mono LC3 streams for two BIS outputs. While the stream is started, local media files `media0.mp3`, `media1.mp3`, and `media2.mp3` from the microSD card are encoded to LC3 and sent in a loop. Use another board running the BMR role, or a compatible LE Audio broadcast receiver, to synchronize to the advertised broadcast
 - **LVGL UI** (when `CONFIG_EXAMPLE_BT_UI_ENABLE=y`): The on-device touch-screen UI shows a splash screen before Bluetooth connection and switches to a tab-based main screen on connection with a **media player** (cover art display, track title/artist, play/pause/prev/next controls, stream-type indicator for CIS/BIS) and a **dialer** (numeric keypad, call start/end, incoming/active call display). An auto-hiding **volume bar** appears on volume-change events
 - **Companion devices**: A2DP Sink needs a phone or other A2DP Source; A2DP Source needs Bluetooth headphones or a speaker; HFP HF needs a phone that supports HFP AG; HFP AG needs a headset or other HFP HF device; LE Audio unicast needs a compatible LE Audio peer; BIS Source/BMR needs a compatible LE Audio broadcast receiver/source
 
 ### Log Output
 
-The following is a sample of key log lines during startup (board and GMF init, Bluetooth and pipeline ready):
+The following is a sample of key log lines during startup (board and GMF init, Bluetooth and pipeline ready). Shared-host bring-up prints `ESP_BT_HUB: Init 'host': success` and either `ESP_BT_HUB_BDROID: Init 'bluedroid': success` or `ESP_BT_HUB_NIMBLE: Init 'nimble': success`.
 
 ```c
 I (1398) main_task: Calling app_main()
@@ -273,18 +273,14 @@ I (2051) BTDM_INIT: BT controller compile version [045a658]
 I (2064) BTDM_INIT: Using main XTAL as clock source
 I (2069) BTDM_INIT: Bluetooth MAC: a8:42:e3:66:1f:da
 I (2075) phy_init: phy_version 4863,a3a4459,Oct 28 2025,14:30:06
-I (2564) BT_AUD_HOST: Setting bluedroid discovery operations
+I (2564) ESP_BT_HUB: Init 'host': success
+I (2565) ESP_BT_HUB_BDROID: Init 'bluedroid': success
 I (2566) BT_AUD_AVRC_CT: CT init success
 I (2568) BT_AUD_AVRC_TG: TG init success
 W (2571) BT_BTC: A2DP Enable with AVRC
-I (2576) BT_AUD_HOST: GAP event: 10
-I (2578) BT_AUD_HOST: GAP event: 10
-I (2579) BT_AUD_HOST: GAP event: 10
 I (2581) BT_AUD_A2D_SINK: bt_a2d_event_cb unhandled event: 5
 I (2586) BT_AUD_A2D_SINK: A2DP sink: initialized
-I (2594) BT_AUD_HOST: GAP event: 10
 I (2596) BT_AUD_HFP_HF: HF client init success
-I (2599) BT_AUD_HOST: Setting bluedroid scan mode: connectable true, discoverable true
 I (2606) BT_AUD_AVRC_CT: CT: Register notifications mask 0xff
 
 Type 'help' to get the list of commands.

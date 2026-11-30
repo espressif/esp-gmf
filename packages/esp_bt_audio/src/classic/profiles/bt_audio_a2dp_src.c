@@ -7,13 +7,13 @@
 
 #include <stdint.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <string.h>
-#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/projdefs.h"
 #include "freertos/queue.h"
-#include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "esp_log.h"
@@ -21,7 +21,6 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_random.h"
-#include "hal/efuse_hal.h"
 
 #include "esp_sbc_enc.h"
 #include "esp_sbc_def.h"
@@ -33,18 +32,18 @@
 #include "esp_gap_bt_api.h"
 
 #include "esp_bt_audio_defs.h"
+#include "bt_audio_a2dp.h"
 #include "bt_audio_classic_stream.h"
-#include "bt_audio_ops.h"
-#include "bt_audio_evt_dispatcher.h"
-
-#define A2DP_SRC_EVT_TIMER_EXPIRED  (BIT0)
-#define A2DP_SRC_EVT_EXITING        (BIT1)
-#define A2DP_SRC_EVT_EXITED         (BIT2)
+#include "bt_audio_event_notify.h"
+#include "bt_audio_idf_compat.h"
 
 #define A2DP_SRC_BITPOOL_MONO_DEFAULT    (32)
 #define A2DP_SRC_BITPOOL_STEREO_DEFAULT  (53)
 #define A2DP_SRC_MTU_OVERHEAD_BYTES      (50)
 #define A2DP_SRC_SEND_INTERVAL_MS        (20)
+#define A2DP_SRC_SEND_RETRY_DELAY_MS     (10)
+#define A2DP_SRC_SEND_MAX_RETRY_COUNT    (10)
+#define A2DP_SRC_DEINIT_TIMEOUT_MS       (5000)
 #if CONFIG_BT_A2DP_CODEC_AAC_ENABLED
 #define A2DP_SRC_AAC_SAMPLES_PER_FRAME   (1024)
 #define A2DP_SRC_AAC_DEFAULT_BITRATE     (96000)
@@ -60,25 +59,29 @@ typedef enum {
     A2DP_MEDIA_STATE_ERROR    = 4,
 } a2dp_media_state_t;
 
+/**
+ * @brief  A2DP source runtime context
+ */
 typedef struct {
     esp_a2d_conn_hdl_t                conn_hdl;           /*!< A2DP connection handle */
+    esp_bd_addr_t                     peer_bda;           /*!< Connected peer address */
     uint16_t                          audio_mtu;          /*!< Media MTU for audio packets */
     bt_audio_classic_stream_t        *stream;             /*!< Classic stream instance; created on STARTED */
     esp_bt_audio_stream_codec_info_t  a2d_codec;          /*!< Active/negotiated A2DP codec info */
-    a2dp_media_state_t                media_state;        /*!< A2DP media state (A2DP_MEDIA_STATE_*) */
-    esp_timer_handle_t                timer;              /*!< Periodic timer driving source pacing */
-    uint32_t                          tick;               /*!< Timer tick counter */
-    uint32_t                          sent_frames;        /*!< Total number of frames sent since start */
-    float                             frames_per_tick;    /*!< Target frames to send per timer tick */
+    _Atomic(a2dp_media_state_t)       media_state;        /*!< A2DP media state (A2DP_MEDIA_STATE_*) */
     uint32_t                          max_batch_size;     /*!< Maximum frames to send per batch */
+    uint32_t                          batch_size;         /*!< Target frames to send in each batch */
     uint32_t                          rtp_ts;             /*!< Current RTP timestamp (in samples) */
     uint32_t                          samples_per_frame;  /*!< PCM samples represented by one SBC frame */
+    int64_t                           next_send_us;       /*!< Scheduled send time for the next batch */
+    SemaphoreHandle_t                 send_lock;          /*!< Lock serializing send and stop operations */
+    atomic_bool                       send_enabled;       /*!< True while source data sending is enabled */
+    atomic_bool                       deinit_pending;     /*!< True after stack deinit is accepted */
+    atomic_bool                       deinit_done;        /*!< Latched when stack deinit succeeds */
+    atomic_uint                       callback_active;    /*!< A2DP callbacks currently executing */
+    StaticSemaphore_t                 deinit_sem_buf;     /*!< Storage for deinit completion */
+    SemaphoreHandle_t                 deinit_sem;         /*!< Wakes any task waiting for deinit */
     esp_a2d_cie_sbc_t                 sbc;                /*!< Negotiated SBC codec capabilities/config */
-    EventGroupHandle_t                events;             /*!< Event group used for task synchronization */
-    TaskHandle_t                      task;               /*!< FreeRTOS task handle for send task */
-    uint8_t                           core_id;            /*!< Send task core ID (0 or 1) */
-    uint8_t                           prio;               /*!< Send task priority */
-    uint32_t                          stack_size;         /*!< Send task stack size in bytes */
 #if CONFIG_BT_A2DP_CODEC_AAC_ENABLED
     esp_a2d_cie_m24_t                 m24;                /*!< Negotiated AAC codec capabilities/config */
 #endif  /* CONFIG_BT_A2DP_CODEC_AAC_ENABLED */
@@ -90,22 +93,13 @@ static const char *s_a2d_audio_state_str[] = {"Suspended", "Started"};
 
 static a2dp_src_ctx_t *a2dp_src = NULL;
 
-static inline bool _spiram_stack_is_enabled(void)
+static esp_err_t a2dp_src_media_ctrl(esp_a2d_media_ctrl_t ctrl)
 {
-#if defined(CONFIG_SPIRAM_BOOT_INIT) && (CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM)
-    bool ret = true;
-#if defined(CONFIG_IDF_TARGET_ESP32)
-    uint32_t chip_ver = 0;
-    chip_ver = efuse_hal_chip_revision();
-    if (chip_ver < 3) {
-        ESP_LOGW("ESP_GMF_MEM", "Can't support stack on external memory due to ESP32 chip is %d", (int)chip_ver);
-        ret = false;
-    }
-#endif  // defined(CONFIG_IDF_TARGET_ESP32)
-    return ret;
-#else   // defined(CONFIG_SPIRAM_BOOT_INIT)
-    return false;
-#endif  /* defined(CONFIG_SPIRAM_BOOT_INIT) && (CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM) */
+#if BT_AUDIO_IDF_CLASSIC_LEGACY_API
+    return esp_a2d_media_ctrl(ctrl);
+#else
+    return esp_a2d_media_ctrl_by_handle(a2dp_src->conn_hdl, ctrl);
+#endif  /* BT_AUDIO_IDF_CLASSIC_LEGACY_API */
 }
 
 static void a2dp_src_clear_packets(void)
@@ -185,15 +179,17 @@ static uint32_t calc_max_frames_per_batch(uint16_t audio_mtu, size_t frame_size)
     return max_frames;
 }
 
-static uint32_t calc_frames_to_send(uint32_t tick,
-                                    float frames_per_tick,
-                                    uint32_t sent_frames)
+static uint32_t calc_target_frames_per_batch(uint32_t sample_rate,
+                                             uint32_t samples_per_frame,
+                                             uint32_t max_batch_size)
 {
-    if (tick == 0 || frames_per_tick <= 0.0f) {
+    if (sample_rate == 0 || samples_per_frame == 0 || max_batch_size == 0) {
         return 0;
     }
-    uint32_t should_send = (uint32_t)ceilf(tick * frames_per_tick);
-    return (should_send > sent_frames) ? (should_send - sent_frames) : 0;
+
+    uint32_t samples_per_interval = (sample_rate * A2DP_SRC_SEND_INTERVAL_MS) / 1000;
+    uint32_t target_frames = (samples_per_interval + samples_per_frame - 1) / samples_per_frame;
+    return target_frames < max_batch_size ? target_frames : max_batch_size;
 }
 
 static int get_sample_rate_from_sbc_info(esp_a2d_cie_sbc_t *sbc_info)
@@ -368,19 +364,11 @@ static esp_err_t a2dp_src_register_sbc_sep(uint8_t seid)
 {
     esp_a2d_mcc_t mcc_sbc = {0};
     mcc_sbc.type = ESP_A2D_MCT_SBC;
-    mcc_sbc.cie.sbc_info.samp_freq = ESP_A2D_SBC_CIE_SF_16K |
-                                     ESP_A2D_SBC_CIE_SF_32K |
-                                     ESP_A2D_SBC_CIE_SF_44K |
-                                     ESP_A2D_SBC_CIE_SF_48K;
-    mcc_sbc.cie.sbc_info.ch_mode = ESP_A2D_SBC_CIE_CH_MODE_STEREO;
-    mcc_sbc.cie.sbc_info.block_len = ESP_A2D_SBC_CIE_BLOCK_LEN_4 |
-                                     ESP_A2D_SBC_CIE_BLOCK_LEN_8 |
-                                     ESP_A2D_SBC_CIE_BLOCK_LEN_12 |
-                                     ESP_A2D_SBC_CIE_BLOCK_LEN_16;
-    mcc_sbc.cie.sbc_info.num_subbands = ESP_A2D_SBC_CIE_NUM_SUBBANDS_4 |
-                                        ESP_A2D_SBC_CIE_NUM_SUBBANDS_8;
-    mcc_sbc.cie.sbc_info.alloc_mthd = ESP_A2D_SBC_CIE_ALLOC_MTHD_SNR |
-                                      ESP_A2D_SBC_CIE_ALLOC_MTHD_LOUDNESS;
+    mcc_sbc.cie.sbc_info.samp_freq = ESP_A2D_SBC_CIE_SF_16K | ESP_A2D_SBC_CIE_SF_32K | ESP_A2D_SBC_CIE_SF_44K | ESP_A2D_SBC_CIE_SF_48K;
+    mcc_sbc.cie.sbc_info.ch_mode = ESP_A2D_SBC_CIE_CH_MODE_MONO | ESP_A2D_SBC_CIE_CH_MODE_STEREO;
+    mcc_sbc.cie.sbc_info.block_len = ESP_A2D_SBC_CIE_BLOCK_LEN_4 | ESP_A2D_SBC_CIE_BLOCK_LEN_8 | ESP_A2D_SBC_CIE_BLOCK_LEN_12 | ESP_A2D_SBC_CIE_BLOCK_LEN_16;
+    mcc_sbc.cie.sbc_info.num_subbands = ESP_A2D_SBC_CIE_NUM_SUBBANDS_4 | ESP_A2D_SBC_CIE_NUM_SUBBANDS_8;
+    mcc_sbc.cie.sbc_info.alloc_mthd = ESP_A2D_SBC_CIE_ALLOC_MTHD_SNR | ESP_A2D_SBC_CIE_ALLOC_MTHD_LOUDNESS;
     mcc_sbc.cie.sbc_info.max_bitpool = 250;
     mcc_sbc.cie.sbc_info.min_bitpool = 2;
     return esp_a2d_source_register_stream_endpoint(seid, &mcc_sbc);
@@ -639,6 +627,42 @@ static int a2dp_src_collect_frames(bt_audio_classic_stream_t *stream,
     return collected;
 }
 
+static bool a2dp_src_wait_for_send_time(void)
+{
+    while (atomic_load(&a2dp_src->send_enabled)) {
+        int64_t now_us = esp_timer_get_time();
+        if (a2dp_src->next_send_us == 0) {
+            a2dp_src->next_send_us = now_us;
+            return true;
+        }
+
+        int64_t wait_us = a2dp_src->next_send_us - now_us;
+        if (wait_us <= 0) {
+            return true;
+        }
+        int64_t wait_slice_us = wait_us > A2DP_SRC_SEND_RETRY_DELAY_MS * 1000 ? A2DP_SRC_SEND_RETRY_DELAY_MS * 1000 : wait_us;
+        TickType_t wait_ticks = pdMS_TO_TICKS((wait_slice_us + 999) / 1000);
+        vTaskDelay(wait_ticks ? wait_ticks : 1);
+    }
+    return false;
+}
+
+static void a2dp_src_advance_send_time(uint32_t frame_count)
+{
+    uint32_t sample_rate = a2dp_src->stream->base.codec_info.sample_rate;
+    if (sample_rate == 0) {
+        return;
+    }
+    uint64_t sample_count = (uint64_t)a2dp_src->samples_per_frame * frame_count;
+    int64_t duration_us = (int64_t)((sample_count * 1000000 + sample_rate - 1) / sample_rate);
+    int64_t now_us = esp_timer_get_time();
+
+    a2dp_src->next_send_us += duration_us;
+    if (a2dp_src->next_send_us <= now_us) {
+        a2dp_src->next_send_us = now_us + duration_us;
+    }
+}
+
 static esp_err_t a2dp_src_send_batch(esp_a2d_audio_buff_t **audio_buffers,
                                      int collected_count,
                                      size_t total_size)
@@ -664,14 +688,32 @@ static esp_err_t a2dp_src_send_batch(esp_a2d_audio_buff_t **audio_buffers,
     combined_buf->number_frame = collected_count;
     combined_buf->timestamp = a2dp_src->rtp_ts;
 
-    esp_err_t ret = esp_a2d_source_audio_data_send(a2dp_src->conn_hdl, combined_buf);
-    if (ret != ESP_OK) {
+    if (!a2dp_src_wait_for_send_time()) {
         esp_a2d_audio_buff_free(combined_buf);
-        return ret;
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = ESP_FAIL;
+    uint32_t retry_count = 0;
+    while (atomic_load(&a2dp_src->send_enabled) &&
+           atomic_load(&a2dp_src->media_state) == A2DP_MEDIA_STATE_STARTED) {
+        ret = esp_a2d_source_audio_data_send(a2dp_src->conn_hdl, combined_buf);
+        if (ret == ESP_OK) {
+            a2dp_src->rtp_ts += a2dp_src->samples_per_frame * (uint32_t)collected_count;
+            a2dp_src_advance_send_time((uint32_t)collected_count);
+            return ESP_OK;
+        }
+        if (ret != ESP_FAIL) {
+            break;
+        }
+        if (retry_count++ >= A2DP_SRC_SEND_MAX_RETRY_COUNT) {
+            ret = ESP_ERR_TIMEOUT;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(A2DP_SRC_SEND_RETRY_DELAY_MS));
     }
 
-    a2dp_src->rtp_ts += a2dp_src->samples_per_frame * (uint32_t)collected_count;
-    return ESP_OK;
+    esp_a2d_audio_buff_free(combined_buf);
+    return ret;
 }
 
 static bool a2dp_src_payload_fits_mtu(size_t data_size)
@@ -682,29 +724,17 @@ static bool a2dp_src_payload_fits_mtu(size_t data_size)
 static void a2dp_src_send_data(bt_audio_classic_stream_t *stream)
 {
     if (!a2dp_src || !stream || !stream->base.data_q ||
-        a2dp_src->media_state != A2DP_MEDIA_STATE_STARTED) {
+        !atomic_load(&a2dp_src->send_enabled) ||
+        atomic_load(&a2dp_src->media_state) != A2DP_MEDIA_STATE_STARTED ||
+        a2dp_src->batch_size == 0) {
         a2dp_src_clear_packets();
         return;
     }
 
-    if (uxQueueMessagesWaiting((QueueHandle_t)stream->base.data_q) < a2dp_src->max_batch_size) {
-        return;
-    }
-
-    if ((++a2dp_src->tick) >= (UINT32_MAX * 4) / 5) {
-        ESP_LOGI(TAG, "Resetting counters to prevent overflow");
-        a2dp_src->tick = 1;
-        a2dp_src->sent_frames = 0;
-    }
-
-    uint32_t remaining = calc_frames_to_send(a2dp_src->tick, a2dp_src->frames_per_tick, a2dp_src->sent_frames);
-    uint32_t cur_sent = 0;
-
-    while (remaining > 0) {
-        uint32_t cur_batch_size = (remaining > a2dp_src->max_batch_size) ? a2dp_src->max_batch_size : remaining;
-        esp_a2d_audio_buff_t *frames[cur_batch_size];
+    while (uxQueueMessagesWaiting((QueueHandle_t)stream->base.data_q) >= a2dp_src->batch_size) {
+        esp_a2d_audio_buff_t *frames[a2dp_src->batch_size];
         size_t data_size = 0;
-        int collected = a2dp_src_collect_frames(stream, cur_batch_size, frames, &data_size);
+        int collected = a2dp_src_collect_frames(stream, a2dp_src->batch_size, frames, &data_size);
         if (collected <= 0) {
             break;
         }
@@ -718,9 +748,13 @@ static void a2dp_src_send_data(bt_audio_classic_stream_t *stream)
         esp_err_t ret = ESP_OK;
         bool dropped = false;
         if (!a2dp_src_payload_fits_mtu(data_size)) {
-            cur_sent += collected;
-            a2dp_src->rtp_ts += a2dp_src->samples_per_frame * (uint32_t)collected;
-            dropped = true;
+            if (a2dp_src_wait_for_send_time()) {
+                a2dp_src->rtp_ts += a2dp_src->samples_per_frame * (uint32_t)collected;
+                a2dp_src_advance_send_time((uint32_t)collected);
+                dropped = true;
+            } else {
+                ret = ESP_ERR_INVALID_STATE;
+            }
         } else {
             ret = a2dp_src_send_batch(frames, collected, data_size);
         }
@@ -728,98 +762,105 @@ static void a2dp_src_send_data(bt_audio_classic_stream_t *stream)
         if (dropped) {
             ESP_LOGW(TAG, "Drop oversized frame batch: %zu bytes exceeds MTU %d", data_size, a2dp_src->audio_mtu);
         } else if (ret == ESP_OK) {
-            cur_sent += collected;
             ESP_LOGD(TAG, "Sent batch: %d frames, %zu bytes (MTU: %d)", collected, data_size, a2dp_src->audio_mtu);
-        } else if (ret == ESP_ERR_INVALID_SIZE) {
-            ESP_LOGW(TAG, "Drop invalid-size frame batch: %zu bytes, MTU: %d", data_size, a2dp_src->audio_mtu);
-            cur_sent += collected;
+        } else if (ret == ESP_ERR_TIMEOUT) {
             a2dp_src->rtp_ts += a2dp_src->samples_per_frame * (uint32_t)collected;
-            ret = ESP_OK;
+            a2dp_src_advance_send_time((uint32_t)collected);
+            ESP_LOGW(TAG, "Drop frame batch after send timeout: %d frames, %zu bytes", collected, data_size);
+        } else if (!atomic_load(&a2dp_src->send_enabled) ||
+                   atomic_load(&a2dp_src->media_state) != A2DP_MEDIA_STATE_STARTED) {
+            ESP_LOGD(TAG, "Stop sending frame batch: media is no longer started");
         } else {
             ESP_LOGW(TAG, "Failed to send frame batch: %s, data_len: %zu, MTU: %d", esp_err_to_name(ret), data_size, a2dp_src->audio_mtu);
-            a2dp_src->media_state = A2DP_MEDIA_STATE_ERROR;
-            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+            atomic_store(&a2dp_src->media_state, A2DP_MEDIA_STATE_ERROR);
+            a2dp_src_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
         }
 
         for (int i = 0; i < collected; i++) {
             esp_a2d_audio_buff_free(frames[i]);
         }
 
-        remaining -= collected;
-        if (ret != ESP_OK) {
+        if (ret != ESP_OK && ret != ESP_ERR_TIMEOUT) {
             break;
         }
     }
-
-    if (cur_sent > 0) {
-        a2dp_src->sent_frames += cur_sent;
-    }
 }
 
-static void a2dp_src_timer_cb(void *arg)
+static void *a2dp_src_stream_buff_alloc(uint32_t size)
 {
-    if (!a2dp_src || !a2dp_src->events) {
-        return;
-    }
-    xEventGroupSetBits(a2dp_src->events, A2DP_SRC_EVT_TIMER_EXPIRED);
+    return esp_a2d_audio_buff_alloc(size);
 }
 
-static void a2dp_src_send_task(void *arg)
+static void a2dp_src_stream_buff_free(void *audio_buf)
 {
-    bt_audio_classic_stream_t *stream = (bt_audio_classic_stream_t *)arg;
-    if (!a2dp_src || !a2dp_src->events) {
-        vTaskDelete(NULL);
-        return;
-    }
-
-    while (true) {
-        EventBits_t bits = xEventGroupWaitBits(a2dp_src->events,
-                                               A2DP_SRC_EVT_TIMER_EXPIRED | A2DP_SRC_EVT_EXITING,
-                                               pdTRUE,
-                                               pdFALSE,
-                                               portMAX_DELAY);
-        if (bits & A2DP_SRC_EVT_EXITING) {
-            break;
-        }
-        if (bits & A2DP_SRC_EVT_TIMER_EXPIRED) {
-            a2dp_src_send_data(stream);
-        }
-    }
-
-    xEventGroupSetBits(a2dp_src->events, A2DP_SRC_EVT_EXITED);
-    a2dp_src->task = NULL;
-    vTaskDelete(NULL);
+    esp_a2d_audio_buff_free(audio_buf);
 }
 
-static void a2dp_src_stop_send()
+static uint8_t *a2dp_src_stream_buff_get_data(void *audio_buf)
+{
+    return ((esp_a2d_audio_buff_t *)audio_buf)->data;
+}
+
+static void a2dp_src_stream_buff_set_data_len(void *audio_buf, uint32_t len)
+{
+    ((esp_a2d_audio_buff_t *)audio_buf)->data_len = len;
+}
+
+static esp_err_t a2dp_src_stream_data_send(uint32_t conn_handle, void *audio_buf)
+{
+    if (!a2dp_src || !a2dp_src->send_lock || !audio_buf) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(a2dp_src->send_lock, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (!atomic_load(&a2dp_src->send_enabled) || !a2dp_src->stream ||
+        !a2dp_src->stream->base.data_q || conn_handle != a2dp_src->conn_hdl) {
+        xSemaphoreGive(a2dp_src->send_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_a2d_audio_buff_t *a2dp_buf = (esp_a2d_audio_buff_t *)audio_buf;
+    esp_bt_audio_stream_packet_t packet = {
+        .data = a2dp_buf->data,
+        .size = a2dp_buf->data_len,
+        .data_owner = a2dp_buf,
+    };
+    if (xQueueSend(a2dp_src->stream->base.data_q, &packet, 0) != pdTRUE) {
+        xSemaphoreGive(a2dp_src->send_lock);
+        return ESP_ERR_TIMEOUT;
+    }
+    a2dp_src_send_data(a2dp_src->stream);
+    xSemaphoreGive(a2dp_src->send_lock);
+    return ESP_OK;
+}
+
+static const bt_audio_classic_stream_data_ops_t a2dp_src_stream_data_ops = {
+    .audio_buff_alloc        = a2dp_src_stream_buff_alloc,
+    .audio_buff_free         = a2dp_src_stream_buff_free,
+    .audio_buff_get_data     = a2dp_src_stream_buff_get_data,
+    .audio_buff_set_data_len = a2dp_src_stream_buff_set_data_len,
+    .audio_data_send         = a2dp_src_stream_data_send,
+};
+
+static void a2dp_src_stop_send(void)
 {
     if (!a2dp_src) {
         ESP_LOGE(TAG, "A2DP source not initialized or not in source mode");
         return;
     }
-    if (a2dp_src->timer) {
-        ESP_LOGI(TAG, "A2DP source stop timer");
-        esp_timer_stop(a2dp_src->timer);
-        esp_timer_delete(a2dp_src->timer);
-        a2dp_src->timer = NULL;
-        a2dp_src->tick = 0;
-        a2dp_src->sent_frames = 0;
-        a2dp_src->frames_per_tick = 0;
-        a2dp_src->max_batch_size = 0;
-        a2dp_src->rtp_ts = 0;
-        a2dp_src->samples_per_frame = 0;
+    atomic_store(&a2dp_src->send_enabled, false);
+    if (a2dp_src->send_lock) {
+        xSemaphoreTake(a2dp_src->send_lock, portMAX_DELAY);
     }
-
-    if (a2dp_src->events) {
-        xEventGroupSetBits(a2dp_src->events, A2DP_SRC_EVT_EXITING);
-        xEventGroupWaitBits(a2dp_src->events, A2DP_SRC_EVT_EXITED,
-                            pdTRUE, pdTRUE, pdMS_TO_TICKS(2000));
-        if (a2dp_src->task) {
-            vTaskDelete(a2dp_src->task);
-            a2dp_src->task = NULL;
-        }
-        vEventGroupDelete(a2dp_src->events);
-        a2dp_src->events = NULL;
+    a2dp_src_clear_packets();
+    a2dp_src->max_batch_size = 0;
+    a2dp_src->batch_size = 0;
+    a2dp_src->rtp_ts = 0;
+    a2dp_src->samples_per_frame = 0;
+    a2dp_src->next_send_us = 0;
+    if (a2dp_src->send_lock) {
+        xSemaphoreGive(a2dp_src->send_lock);
     }
 }
 
@@ -830,39 +871,6 @@ static esp_err_t a2dp_src_start_send(void)
         ESP_LOGE(TAG, "A2DP source not initialized or not in source mode");
         return ESP_ERR_INVALID_STATE;
     }
-    if (!a2dp_src->events) {
-        a2dp_src->events = xEventGroupCreate();
-        if (!a2dp_src->events) {
-            ESP_LOGE(TAG, "Failed to create A2DP src event group");
-            return ESP_ERR_NO_MEM;
-        }
-    }
-    if (!a2dp_src->task) {
-        BaseType_t ret = pdFAIL;
-        uint8_t core_id = a2dp_src->core_id;
-        uint8_t prio = a2dp_src->prio;
-        uint32_t stack_size = a2dp_src->stack_size;
-        if (_spiram_stack_is_enabled()) {
-            ret = xTaskCreatePinnedToCoreWithCaps(a2dp_src_send_task, "a2dp_src_send",
-                                                  stack_size, a2dp_src->stream,
-                                                  prio, &a2dp_src->task,
-                                                  core_id, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            ESP_LOGI(TAG, "Created A2DP src send task in SPIRAM");
-        } else {
-            ret = xTaskCreatePinnedToCore(a2dp_src_send_task, "a2dp_src_send",
-                                          stack_size, a2dp_src->stream,
-                                          prio, &a2dp_src->task,
-                                          core_id);
-            ESP_LOGI(TAG, "Created A2DP src send task in RAM");
-        }
-        if (ret != pdPASS) {
-            ESP_LOGE(TAG, "Failed to create A2DP src send task");
-            vEventGroupDelete(a2dp_src->events);
-            a2dp_src->events = NULL;
-            return ESP_FAIL;
-        }
-    }
-    xEventGroupClearBits(a2dp_src->events, A2DP_SRC_EVT_TIMER_EXPIRED | A2DP_SRC_EVT_EXITING | A2DP_SRC_EVT_EXITED);
 
     void *codec_cfg = NULL;
     uint32_t cfg_size = 0;
@@ -877,38 +885,22 @@ static esp_err_t a2dp_src_start_send(void)
     a2dp_src->stream->base.codec_info.codec_cfg = codec_cfg;
     a2dp_src->stream->base.codec_info.cfg_size = cfg_size;
 
-    int samples_per_interval = (A2DP_SRC_SEND_INTERVAL_MS * a2dp_src->stream->base.codec_info.sample_rate) / 1000;
-
-    a2dp_src->tick = 0;
-    a2dp_src->sent_frames = 0;
-    a2dp_src->frames_per_tick = (float)samples_per_interval / (float)samples_per_frame;
     a2dp_src->samples_per_frame = (uint32_t)samples_per_frame;
+    a2dp_src->batch_size = calc_target_frames_per_batch(a2dp_src->stream->base.codec_info.sample_rate,
+                                                        a2dp_src->samples_per_frame,
+                                                        a2dp_src->max_batch_size);
+    if (a2dp_src->batch_size == 0) {
+        ESP_LOGE(TAG, "Failed to calculate A2DP source batch size");
+        ret = ESP_ERR_INVALID_STATE;
+        goto error;
+    }
     a2dp_src->rtp_ts = esp_random();
+    a2dp_src->next_send_us = 0;
+    atomic_store(&a2dp_src->send_enabled, true);
 
-    ESP_LOGI(TAG, "A2DP Source: %dHz, %.2f frames/%dms, max batch %u",
-             a2dp_src->stream->base.codec_info.sample_rate, a2dp_src->frames_per_tick, A2DP_SRC_SEND_INTERVAL_MS, a2dp_src->max_batch_size);
-
-    if (a2dp_src->timer) {
-        ESP_LOGI(TAG, "A2DP source stop existing timer");
-        esp_timer_stop(a2dp_src->timer);
-        esp_timer_delete(a2dp_src->timer);
-        a2dp_src->timer = NULL;
-    }
-
-    esp_timer_create_args_t timer_args = {
-        .callback = a2dp_src_timer_cb,
-        .arg = a2dp_src->stream,
-        .name = "a2dp_send_timer"};
-    ret = esp_timer_create(&timer_args, &a2dp_src->timer);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to create timer: %s", esp_err_to_name(ret));
-        goto error;
-    }
-    ret = esp_timer_start_periodic(a2dp_src->timer, A2DP_SRC_SEND_INTERVAL_MS * 1000);  /* esp_timer uses microseconds */
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start timer: %s", esp_err_to_name(ret));
-        goto error;
-    }
+    ESP_LOGI(TAG, "A2DP Source: %dHz, batch %u frames/%dms, max batch %u",
+             a2dp_src->stream->base.codec_info.sample_rate, a2dp_src->batch_size,
+             A2DP_SRC_SEND_INTERVAL_MS, a2dp_src->max_batch_size);
     return ESP_OK;
 
 error:
@@ -929,42 +921,91 @@ static void a2dp_src_release_stream(void)
         return;
     }
 
-    esp_bt_audio_event_stream_st_t event_data = {
-        .stream_handle = a2dp_src->stream,
-    };
-    event_data.state = ESP_BT_AUDIO_STREAM_STATE_STOPPED;
-    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
+    atomic_store(&a2dp_src->send_enabled, false);
     a2dp_src_stop_send();
-    event_data.state = ESP_BT_AUDIO_STREAM_STATE_RELEASED;
-    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
-    bt_audio_classic_stream_destroy(a2dp_src->stream);
+    bt_audio_classic_stream_t *stream = NULL;
+    if (a2dp_src->send_lock) {
+        xSemaphoreTake(a2dp_src->send_lock, portMAX_DELAY);
+    }
+    stream = a2dp_src->stream;
     a2dp_src->stream = NULL;
+    if (a2dp_src->send_lock) {
+        xSemaphoreGive(a2dp_src->send_lock);
+    }
+    bt_audio_classic_stream_notify_release(stream);
 }
 
-static esp_err_t a2dp_src_media_start(void *config)
+esp_err_t bt_audio_a2dp_src_media_start(void *config)
 {
-    if (!a2dp_src || a2dp_src->media_state != A2DP_MEDIA_STATE_IDLE) {
+    if (!a2dp_src) {
         return ESP_ERR_INVALID_STATE;
     }
+
+    a2dp_media_state_t expected = A2DP_MEDIA_STATE_IDLE;
+    if (!atomic_compare_exchange_strong(&a2dp_src->media_state, &expected, A2DP_MEDIA_STATE_STARTING)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     ESP_LOGI(TAG, "A2DP source media start");
-    a2dp_src->media_state = A2DP_MEDIA_STATE_STARTING;
-    return esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
+    esp_err_t ret = a2dp_src_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
+    if (ret != ESP_OK) {
+        expected = A2DP_MEDIA_STATE_STARTING;
+        atomic_compare_exchange_strong(&a2dp_src->media_state, &expected, A2DP_MEDIA_STATE_IDLE);
+    }
+    return ret;
 }
 
-static esp_err_t a2dp_src_media_stop()
+esp_err_t bt_audio_a2dp_src_media_stop(void)
 {
-    if (!a2dp_src || a2dp_src->media_state != A2DP_MEDIA_STATE_STARTED) {
+    if (!a2dp_src || atomic_load(&a2dp_src->media_state) != A2DP_MEDIA_STATE_STARTED) {
         return ESP_ERR_INVALID_STATE;
     }
     ESP_LOGI(TAG, "A2DP source media stop");
-    a2dp_src->media_state = A2DP_MEDIA_STATE_STOPPING;
-    a2dp_src_clear_packets();
-    return esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+    atomic_store(&a2dp_src->media_state, A2DP_MEDIA_STATE_STOPPING);
+    a2dp_src_stop_send();
+    return a2dp_src_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+}
+
+static void a2dp_src_signal_deinit_done(a2dp_src_ctx_t *ctx)
+{
+    if (!ctx || !atomic_load(&ctx->deinit_pending) || !ctx->deinit_sem) {
+        return;
+    }
+
+    atomic_store(&ctx->deinit_done, true);
+    xSemaphoreGive(ctx->deinit_sem);
 }
 
 static void bt_a2d_event_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p_param)
 {
+    a2dp_src_ctx_t *ctx = a2dp_src;
+    if (ctx != NULL) {
+        atomic_fetch_add(&ctx->callback_active, 1);
+    }
+
     ESP_LOGD(TAG, "%s event: %d", __func__, event);
+
+    if (ESP_A2D_PROF_STATE_EVT == event) {
+        esp_a2d_cb_param_t *prof = (esp_a2d_cb_param_t *)p_param;
+        if (!prof) {
+            ESP_LOGE(TAG, "A2DP profile state failed: parameter is NULL");
+            goto cb_exit;
+        }
+        if (ESP_A2D_INIT_SUCCESS == prof->a2d_prof_stat.init_state) {
+            ESP_LOGI(TAG, "A2DP PROF STATE: Init Complete");
+        } else {
+            ESP_LOGI(TAG, "A2DP PROF STATE: Deinit Complete");
+            if (ESP_A2D_DEINIT_SUCCESS == prof->a2d_prof_stat.init_state) {
+                a2dp_src_signal_deinit_done(ctx);
+            }
+        }
+        goto cb_exit;
+    }
+
+    if (!a2dp_src) {
+        ESP_LOGW(TAG, "A2DP source event %d: source not initialized, event dropped", event);
+        goto cb_exit;
+    }
 
     esp_a2d_cb_param_t *a2d = NULL;
 
@@ -974,28 +1015,32 @@ static void bt_a2d_event_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p_para
             uint8_t *bda = a2d->conn_stat.remote_bda;
             ESP_LOGI(TAG, "A2DP connection state: %s, addr[%02x:%02x:%02x:%02x:%02x:%02x]",
                      s_a2d_conn_state_str[a2d->conn_stat.state], bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
-            esp_bt_audio_event_connection_st_t event_data = {0};
-            event_data.tech = ESP_BT_AUDIO_TECH_CLASSIC;
+            esp_bt_audio_event_classic_profile_st_t event_data = {
+                .role = ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SRC,
+            };
+            memcpy(event_data.addr, bda, ESP_BD_ADDR_LEN);
             switch (a2d->conn_stat.state) {
+                case ESP_A2D_CONNECTION_STATE_CONNECTING:
+                    event_data.state = ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_CONNECTING;
+                    break;
                 case ESP_A2D_CONNECTION_STATE_CONNECTED:
                     a2dp_src->conn_hdl = a2d->conn_stat.conn_hdl;
                     a2dp_src->audio_mtu = a2d->conn_stat.audio_mtu;
+                    memcpy(a2dp_src->peer_bda, bda, ESP_BD_ADDR_LEN);
                     ESP_LOGI(TAG, "A2DP connection handle saved: %d, audio_mtu: %d", a2dp_src->conn_hdl, a2dp_src->audio_mtu);
 
-                    esp_bt_audio_media_ops_t a2dp_src_media_ops = {
-                        .a2d_media_start = a2dp_src_media_start,
-                        .a2d_media_stop = a2dp_src_media_stop,
-                    };
-                    bt_audio_ops_set_media(&a2dp_src_media_ops);
-                    event_data.connected = true;
-                    memcpy(&event_data.addr, bda, ESP_BD_ADDR_LEN);
-                    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG, &event_data);
+                    event_data.state = ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_CONNECTED;
+                    break;
+                case ESP_A2D_CONNECTION_STATE_DISCONNECTING:
+                    event_data.state = ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_DISCONNECTING;
                     break;
                 case ESP_A2D_CONNECTION_STATE_DISCONNECTED:
+                    event_data.reason = a2d->conn_stat.disc_rsn;
                     a2dp_src_release_stream();
                     a2dp_src->conn_hdl = 0;
                     a2dp_src->audio_mtu = 0;
-                    a2dp_src->media_state = A2DP_MEDIA_STATE_IDLE;
+                    memset(a2dp_src->peer_bda, 0, ESP_BD_ADDR_LEN);
+                    atomic_store(&a2dp_src->media_state, A2DP_MEDIA_STATE_IDLE);
                     memset(&a2dp_src->a2d_codec, 0, sizeof(esp_bt_audio_stream_codec_info_t));
                     memset(&a2dp_src->sbc, 0, sizeof(esp_a2d_cie_sbc_t));
 #if CONFIG_BT_A2DP_CODEC_AAC_ENABLED
@@ -1003,14 +1048,12 @@ static void bt_a2d_event_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p_para
 #endif  /* CONFIG_BT_A2DP_CODEC_AAC_ENABLED */
                     ESP_LOGI(TAG, "A2DP connection handle cleared");
 
-                    bt_audio_ops_set_media((esp_bt_audio_media_ops_t *)NULL);
-                    event_data.connected = false;
-                    memcpy(&event_data.addr, bda, ESP_BD_ADDR_LEN);
-                    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG, &event_data);
+                    event_data.state = ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_DISCONNECTED;
                     break;
                 default:
-                    break;
+                    goto cb_exit;
             }
+            bt_audio_event_notify(ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG, &event_data);
 
             break;
         }
@@ -1026,6 +1069,7 @@ static void bt_a2d_event_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p_para
                 a2dp_src->stream->base.profile = ESP_BT_AUDIO_STREAM_PROFILE_CLASSIC_A2DP;
                 a2dp_src->stream->base.context = ESP_BT_AUDIO_STREAM_CONTEXT_MEDIA;
                 a2dp_src->stream->conn_handle = a2dp_src->conn_hdl;
+                a2dp_src->stream->data_ops = &a2dp_src_stream_data_ops;
             }
             esp_bt_audio_event_stream_st_t event_data = {0};
             event_data.stream_handle = a2dp_src->stream;
@@ -1041,12 +1085,12 @@ static void bt_a2d_event_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p_para
                     break;
                 }
                 event_data.state = ESP_BT_AUDIO_STREAM_STATE_ALLOCATED;
-                bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
+                bt_audio_event_notify(ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
                 event_data.state = ESP_BT_AUDIO_STREAM_STATE_STARTED;
-                bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
+                bt_audio_event_notify(ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
             } else if (ESP_A2D_AUDIO_STATE_SUSPEND == a2d->audio_stat.state) {
                 a2dp_src_release_stream();
-                a2dp_src->media_state = A2DP_MEDIA_STATE_IDLE;
+                atomic_store(&a2dp_src->media_state, A2DP_MEDIA_STATE_IDLE);
             }
             break;
         }
@@ -1055,26 +1099,24 @@ static void bt_a2d_event_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p_para
             a2dp_src_handle_audio_cfg(&a2d->audio_cfg.mcc);
             break;
         }
-        case ESP_A2D_PROF_STATE_EVT: {
-            a2d = (esp_a2d_cb_param_t *)(p_param);
-            if (ESP_A2D_INIT_SUCCESS == a2d->a2d_prof_stat.init_state) {
-                ESP_LOGI(TAG, "A2DP PROF STATE: Init Complete");
-            } else {
-                ESP_LOGI(TAG, "A2DP PROF STATE: Deinit Complete");
-            }
-            break;
-        }
         case ESP_A2D_MEDIA_CTRL_ACK_EVT: {
             a2d = (esp_a2d_cb_param_t *)(p_param);
             if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START) {
+                a2dp_media_state_t expected = A2DP_MEDIA_STATE_STARTING;
+                a2dp_media_state_t next = A2DP_MEDIA_STATE_IDLE;
                 if (a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
-                    a2dp_src->media_state = A2DP_MEDIA_STATE_STARTED;
+                    next = A2DP_MEDIA_STATE_STARTED;
+                }
+                if (!atomic_compare_exchange_strong(&a2dp_src->media_state, &expected, next)) {
+                    ESP_LOGW(TAG, "Ignore stale A2DP media start ACK: status %d, state %d",
+                             a2d->media_ctrl_stat.status, expected);
+                } else if (next == A2DP_MEDIA_STATE_STARTED) {
                     ESP_LOGI(TAG, "A2DP media start successfully.");
                 } else {
                     ESP_LOGI(TAG, "A2DP media start failed.");
                 }
             } else if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_SUSPEND) {
-                a2dp_src->media_state = A2DP_MEDIA_STATE_IDLE;
+                atomic_store(&a2dp_src->media_state, A2DP_MEDIA_STATE_IDLE);
                 if (a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
                     ESP_LOGI(TAG, "A2DP media suspend successfully.");
                 } else {
@@ -1084,14 +1126,30 @@ static void bt_a2d_event_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p_para
             }
             break;
         }
+        case ESP_A2D_SEP_REG_STATE_EVT: {
+            a2d = (esp_a2d_cb_param_t *)(p_param);
+            if (a2d->a2d_sep_reg_stat.reg_state != ESP_A2D_SEP_REG_SUCCESS) {
+                ESP_LOGW(TAG, "A2DP SEP %d register failed: %d", a2d->a2d_sep_reg_stat.seid, a2d->a2d_sep_reg_stat.reg_state);
+            }
+            break;
+        }
         default:
             ESP_LOGI(TAG, "%s unhandled event: %d", __func__, event);
             break;
     }
+
+cb_exit:
+    if (ctx != NULL) {
+        atomic_fetch_sub(&ctx->callback_active, 1);
+    }
 }
 
-static esp_err_t a2dp_src_connect(uint8_t *bda)
+esp_err_t bt_audio_a2dp_src_connect(uint8_t *bda)
 {
+    if (!a2dp_src) {
+        ESP_LOGE(TAG, "Connect failed: A2DP source is not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!bda) {
         ESP_LOGE(TAG, "Invalid BDA for connection");
         return ESP_ERR_INVALID_ARG;
@@ -1107,8 +1165,12 @@ static esp_err_t a2dp_src_connect(uint8_t *bda)
     return ret;
 }
 
-static esp_err_t a2dp_src_disconnect(uint8_t *bda)
+esp_err_t bt_audio_a2dp_src_disconnect(uint8_t *bda)
 {
+    if (!a2dp_src) {
+        ESP_LOGE(TAG, "Disconnect failed: A2DP source is not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!bda) {
         ESP_LOGE(TAG, "Invalid BDA for disconnection");
         return ESP_ERR_INVALID_ARG;
@@ -1117,11 +1179,38 @@ static esp_err_t a2dp_src_disconnect(uint8_t *bda)
     ESP_LOGI(TAG, "A2DP Src: Disconnecting from peer: %02x:%02x:%02x:%02x:%02x:%02x",
              bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
 
-    esp_err_t ret = esp_a2d_source_disconnect(bda);
+    esp_err_t ret;
+#if BT_AUDIO_IDF_CLASSIC_LEGACY_API
+    ret = esp_a2d_source_disconnect(bda);
+#else
+    ret = esp_a2d_source_disconnect_by_handle(a2dp_src->conn_hdl);
+#endif  /* BT_AUDIO_IDF_CLASSIC_LEGACY_API */
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to disconnect from A2DP sink: %s", esp_err_to_name(ret));
     }
     return ret;
+}
+
+static void a2dp_src_wait_callback_idle(a2dp_src_ctx_t *ctx)
+{
+    while (atomic_load(&ctx->callback_active) != 0) {
+        vTaskDelay(1);
+    }
+}
+
+static void a2dp_src_free_ctx(void)
+{
+    a2dp_src_ctx_t *ctx = a2dp_src;
+    if (!ctx) {
+        return;
+    }
+
+    a2dp_src_wait_callback_idle(ctx);
+    a2dp_src = NULL;
+    if (ctx->send_lock) {
+        vSemaphoreDelete(ctx->send_lock);
+    }
+    free(ctx);
 }
 
 esp_err_t bt_audio_a2dp_src_init(const esp_bt_audio_classic_cfg_t *classic_cfg)
@@ -1133,56 +1222,116 @@ esp_err_t bt_audio_a2dp_src_init(const esp_bt_audio_classic_cfg_t *classic_cfg)
     if (!classic_cfg) {
         return ESP_ERR_INVALID_ARG;
     }
-    ESP_RETURN_ON_FALSE(classic_cfg->a2dp_src_send_task_core_id < 2, ESP_ERR_INVALID_ARG, TAG, "Invalid A2DP source send task core ID: %d", classic_cfg->a2dp_src_send_task_core_id);
-    ESP_RETURN_ON_FALSE(classic_cfg->a2dp_src_send_task_prio < 24, ESP_ERR_INVALID_ARG, TAG, "Invalid A2DP source send task priority: %d", classic_cfg->a2dp_src_send_task_prio);
-    ESP_RETURN_ON_FALSE(classic_cfg->a2dp_src_send_task_stack_size > 0, ESP_ERR_INVALID_ARG, TAG, "Invalid A2DP source send task stack size: %d", classic_cfg->a2dp_src_send_task_stack_size);
 
     a2dp_src = heap_caps_calloc_prefer(1, sizeof(a2dp_src_ctx_t), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     ESP_RETURN_ON_FALSE(a2dp_src, ESP_ERR_NO_MEM, TAG, "Failed to malloc space for a2dp_src");
-    a2dp_src->media_state = A2DP_MEDIA_STATE_IDLE;
-    a2dp_src->core_id = classic_cfg->a2dp_src_send_task_core_id;
-    a2dp_src->prio = classic_cfg->a2dp_src_send_task_prio;
-    a2dp_src->stack_size = classic_cfg->a2dp_src_send_task_stack_size;
+    atomic_init(&a2dp_src->media_state, A2DP_MEDIA_STATE_IDLE);
+    atomic_init(&a2dp_src->send_enabled, false);
+    atomic_init(&a2dp_src->deinit_pending, false);
+    atomic_init(&a2dp_src->deinit_done, false);
+    atomic_init(&a2dp_src->callback_active, 0);
+    a2dp_src->deinit_sem = xSemaphoreCreateBinaryStatic(&a2dp_src->deinit_sem_buf);
+    a2dp_src->send_lock = xSemaphoreCreateMutex();
+    if (!a2dp_src->send_lock) {
+        ESP_LOGE(TAG, "Failed to create A2DP source send lock");
+        free(a2dp_src);
+        a2dp_src = NULL;
+        return ESP_ERR_NO_MEM;
+    }
 
-    ESP_ERROR_CHECK(esp_a2d_source_init());
-    ESP_ERROR_CHECK(esp_a2d_register_callback(&bt_a2d_event_cb));
+    esp_err_t ret = esp_a2d_register_callback(&bt_a2d_event_cb);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "A2DP source callback registration failed: %s", esp_err_to_name(ret));
+        a2dp_src_free_ctx();
+        return ret;
+    }
+    ret = esp_a2d_source_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "A2DP source init failed: %s", esp_err_to_name(ret));
+        a2dp_src_free_ctx();
+        return ret;
+    }
     uint8_t seid = 0;
 #if CONFIG_BT_A2DP_CODEC_AAC_ENABLED
-    ESP_ERROR_CHECK(a2dp_src_register_aac_sep(seid++));
+    ESP_GOTO_ON_ERROR(a2dp_src_register_aac_sep(seid++), fail, TAG, "a2dp_src_register_aac_sep failed");
 #else
     ESP_LOGW(TAG, "A2DP AAC codec is disabled. Enable CONFIG_BT_A2DP_CODEC_AAC_ENABLED to advertise AAC");
 #endif  /* CONFIG_BT_A2DP_CODEC_AAC_ENABLED */
 
-    ESP_ERROR_CHECK(a2dp_src_register_sbc_sep(seid));
+    ESP_GOTO_ON_ERROR(a2dp_src_register_sbc_sep(seid), fail, TAG, "a2dp_src_register_sbc_sep failed");
 
-    esp_bt_audio_classic_ops_t a2dp_src_ops = {0};
-    bt_audio_ops_get_classic(&a2dp_src_ops);
-    a2dp_src_ops.a2d_src_connect = a2dp_src_connect;
-    a2dp_src_ops.a2d_src_disconnect = a2dp_src_disconnect;
-    ESP_LOGI(TAG, "Setting A2DP source operations");
-    ESP_ERROR_CHECK(bt_audio_ops_set_classic(&a2dp_src_ops));
     ESP_LOGI(TAG, "A2DP source initialized");
     return ESP_OK;
+
+fail:
+    if (bt_audio_a2dp_src_deinit() != ESP_OK) {
+        a2dp_src_free_ctx();
+    }
+    return ret;
 }
 
-esp_err_t bt_audio_a2dp_src_deinit()
+static bool a2dp_src_wait_deinit_done(void)
+{
+    if (atomic_load(&a2dp_src->deinit_done)) {
+        return true;
+    }
+    if (xSemaphoreTake(a2dp_src->deinit_sem, pdMS_TO_TICKS(A2DP_SRC_DEINIT_TIMEOUT_MS)) == pdTRUE) {
+        return true;
+    }
+    return atomic_load(&a2dp_src->deinit_done);
+}
+
+static void a2dp_src_disconnect_active(void)
+{
+    if (!a2dp_src || a2dp_src->conn_hdl == 0) {
+        return;
+    }
+
+    esp_err_t ret = bt_audio_a2dp_src_disconnect(a2dp_src->peer_bda);
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "A2DP source disconnect before deinit failed: %s", esp_err_to_name(ret));
+    }
+
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(A2DP_SRC_DEINIT_TIMEOUT_MS);
+    while (a2dp_src && a2dp_src->conn_hdl != 0) {
+        if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) {
+            ESP_LOGW(TAG, "A2DP source disconnect: peer still connected after %d ms",
+                     A2DP_SRC_DEINIT_TIMEOUT_MS);
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+esp_err_t bt_audio_a2dp_src_deinit(void)
 {
     if (!a2dp_src) {
+        ESP_LOGE(TAG, "A2DP source deinit failed: source is not initialized");
         return ESP_ERR_INVALID_STATE;
     }
 
-    a2dp_src_stop_send();
-    if (a2dp_src->stream) {
-        bt_audio_classic_stream_destroy(a2dp_src->stream);
-        a2dp_src->stream = NULL;
+    if (!atomic_load(&a2dp_src->deinit_pending)) {
+        a2dp_src_disconnect_active();
+        a2dp_src_release_stream();
+
+        atomic_store(&a2dp_src->deinit_done, false);
+        xSemaphoreTake(a2dp_src->deinit_sem, 0);
+        atomic_store(&a2dp_src->deinit_pending, true);
+
+        esp_err_t ret = esp_a2d_source_deinit();
+        if (ret != ESP_OK) {
+            atomic_store(&a2dp_src->deinit_pending, false);
+            ESP_LOGE(TAG, "A2DP source deinit failed: %s", esp_err_to_name(ret));
+            return ret;
+        }
     }
 
-    esp_a2d_source_deinit();
-    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+    if (!a2dp_src_wait_deinit_done()) {
+        ESP_LOGW(TAG, "A2DP source deinit: completion not reported within %d ms", A2DP_SRC_DEINIT_TIMEOUT_MS);
+        return ESP_ERR_TIMEOUT;
+    }
 
-    free(a2dp_src);
-    a2dp_src = NULL;
-
+    a2dp_src_free_ctx();
     ESP_LOGI(TAG, "A2DP source deinitialized");
     return ESP_OK;
 }

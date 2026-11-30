@@ -9,7 +9,6 @@
 
 #include "esp_err.h"
 #include "esp_bt_audio_defs.h"
-#include "esp_bt_audio_host.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -17,6 +16,11 @@ extern "C" {
 
 /** @brief  Maximum number of calls that can be tracked */
 #define ESP_BT_AUDIO_CALL_MAX_NUM  (8)
+
+/**
+ * @brief  Buffer size of an operator name, including the NUL terminator
+ */
+#define ESP_BT_AUDIO_TEL_OPERATOR_NAME_LEN  32
 
 /** @brief  Maximum length of call URI/number string */
 #define ESP_BT_AUDIO_CALL_URI_MAX_LEN  (95)
@@ -99,7 +103,7 @@ typedef struct {
  * @brief  Operator name event payload
  */
 typedef struct {
-    char  name[ESP_BT_AUDIO_HOST_MAX_DEV_NAME_LEN];  /*!< Operator name string (null-terminated) */
+    char  name[ESP_BT_AUDIO_TEL_OPERATOR_NAME_LEN];  /*!< Operator name, NUL-terminated */
 } esp_bt_audio_tel_status_operator_t;
 
 /**
@@ -147,11 +151,17 @@ esp_err_t esp_bt_audio_call_reject(uint8_t idx);
 /**
  * @brief  Place a call with a specified number
  *
- * @param[in]  number  Number string
+ * @param[in]  number  Number or URI. NULL or an empty string redials. Classic
+ *                     Bluetooth uses the hands-free redial command. LE Audio
+ *                     originates the URI of the last outgoing call reported
+ *                     in the call list of the current bearer, and returns
+ *                     ESP_ERR_INVALID_STATE when that URI is not available.
  *
  * @return
- *       - ESP_OK  On success
- *       - Others  On failure
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_STATE  LE Audio has no previous URI to redial, or an
+ *                                originate call is already in progress
+ *       - Others                 On failure
  */
 esp_err_t esp_bt_audio_call_dial(const char *number);
 

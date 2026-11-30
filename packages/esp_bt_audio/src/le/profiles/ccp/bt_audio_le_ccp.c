@@ -5,6 +5,7 @@
  * See LICENSE file for details.
  */
 
+#include <errno.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -18,12 +19,13 @@
 #include "esp_ble_iso_common_api.h"
 #include "esp_ble_audio_tbs_api.h"
 #include "bt_audio_ops.h"
-#include "bt_audio_evt_dispatcher.h"
+#include "bt_audio_event_notify.h"
 
 #include "esp_bt_audio_defs.h"
 #include "esp_bt_audio_event.h"
 #include "esp_bt_audio_tel.h"
 
+#include "bt_audio_le.h"
 #include "bt_audio_le_ccp.h"
 
 #define BT_AUDIO_LE_CCP_CONN_HANDLE_NONE    UINT16_MAX
@@ -56,25 +58,25 @@ typedef struct bt_audio_le_ccp_op_node {
  * @brief  Runtime context for the Call Control Profile client.
  */
 typedef struct {
-    uint16_t                    conn_handle;                                     /*!< Discovered TBS connection handle */
-    uint8_t                     tbs_count;                                       /*!< Number of discovered TBS instances */
-    uint8_t                     ccid;                                            /*!< TBS content control ID */
-    bool                        gtbs_found;                                      /*!< True when GTBS was discovered */
-    char                        uri_scheme[BT_AUDIO_LE_CCP_URI_SCHEME_MAX_LEN];  /*!< First supported URI scheme */
-    uint8_t                     tracked_idx[ESP_BT_AUDIO_CALL_MAX_NUM];          /*!< Calls seen in last notification */
-    uint8_t                     tracked_count;                                   /*!< Number of entries in tracked_idx */
-    bt_audio_le_ccp_ready_cb_t  ready_cb;                                        /*!< Optional discovery-ready callback */
-    void                       *ready_user_ctx;                                  /*!< User context passed to ready_cb */
-    bool                        op_busy;                                        /*!< A TBS operation is waiting for completion */
-    bt_audio_le_ccp_op_type_t   active_op_type;                                 /*!< Current TBS operation type */
-    uint16_t                    active_op_conn_handle;                          /*!< Current TBS operation connection handle */
-    uint8_t                     active_op_call_index;                           /*!< Current TBS operation call index */
-    int64_t                     active_op_started_us;                           /*!< Active TBS operation start time */
-    bt_audio_le_ccp_op_node_t  *op_head;                                        /*!< Pending TBS operation list head */
-    bt_audio_le_ccp_op_node_t  *op_tail;                                        /*!< Pending TBS operation list tail */
-    SemaphoreHandle_t           op_lock;                                        /*!< Protects the pending TBS operation list */
-    esp_timer_handle_t          op_timeout_timer;                               /*!< Watchdog timer for active TBS operation */
-    esp_timer_handle_t          op_kick_timer;                                  /*!< Defers the next operation outside TBS callbacks */
+    uint16_t                   conn_handle;                                     /*!< Discovered TBS connection handle */
+    uint8_t                    tbs_count;                                       /*!< Number of discovered TBS instances */
+    uint8_t                    ccid;                                            /*!< TBS content control ID */
+    bool                       gtbs_found;                                      /*!< True when GTBS was discovered */
+    char                       uri_scheme[BT_AUDIO_LE_CCP_URI_SCHEME_MAX_LEN];  /*!< First supported URI scheme */
+    char                       last_uri[CONFIG_BT_TBS_MAX_URI_LENGTH + 1];      /*!< URI of the last outgoing call in the bearer's call list */
+    uint8_t                    tracked_idx[ESP_BT_AUDIO_CALL_MAX_NUM];          /*!< Calls seen in last notification */
+    uint8_t                    tracked_count;                                   /*!< Number of entries in tracked_idx */
+    bool                       op_busy;                                         /*!< A TBS operation is waiting for completion */
+    bt_audio_le_ccp_op_type_t  active_op_type;                                  /*!< Current TBS operation type */
+    uint16_t                   active_op_conn_handle;                           /*!< Current TBS operation connection handle */
+    uint8_t                    active_op_call_index;                            /*!< Current TBS operation call index */
+    int64_t                    active_op_started_us;                            /*!< Active TBS operation start time */
+    bt_audio_le_ccp_op_node_t *op_head;                                         /*!< Pending TBS operation list head */
+    bt_audio_le_ccp_op_node_t *op_tail;                                         /*!< Pending TBS operation list tail */
+    SemaphoreHandle_t          op_lock;                                         /*!< Protects the pending TBS operation list */
+    esp_timer_handle_t         op_timeout_timer;                                /*!< Watchdog timer for active TBS operation */
+    esp_timer_handle_t         op_kick_timer;                                   /*!< Defers the next operation outside TBS callbacks */
+    bool                       stopped;                                         /*!< Teardown in progress; entry points reject new work */
 } bt_audio_le_ccp_ctx_t;
 
 static const char *TAG = "BT_AUD_LE_CCP";
@@ -127,7 +129,7 @@ static void bt_audio_le_ccp_dispatch_inactive(uint8_t call_idx, const char *reas
     ev.idx = call_idx;
     ev.state = ESP_BT_AUDIO_CALL_STATE_INACTIVE;
     ESP_LOGI(TAG, "Call %u ended%s%s", call_idx, reason ? ": " : "", reason ? reason : "");
-    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_CALL_STATE_CHG, &ev);
+    bt_audio_event_notify(ESP_BT_AUDIO_EVENT_CALL_STATE_CHG, &ev);
 }
 
 static esp_err_t bt_audio_le_ccp_execute_op(const bt_audio_le_ccp_op_node_t *op)
@@ -188,7 +190,7 @@ static void bt_audio_le_ccp_clear_pending_ops(void)
     }
 }
 
-static void bt_audio_le_ccp_release_context(bool stop_timers)
+static void bt_audio_le_ccp_free_context(bool stop_timers)
 {
     if (!s_ccp) {
         return;
@@ -248,7 +250,8 @@ static inline void bt_audio_le_ccp_start_timeout_timer(bt_audio_le_ccp_op_type_t
         ESP_LOGE(TAG, "Take TBS operation lock failed");
         return;
     }
-    if (!s_ccp->op_busy ||
+    if (s_ccp->stopped ||
+        !s_ccp->op_busy ||
         s_ccp->active_op_type != type ||
         s_ccp->active_op_conn_handle != conn_handle ||
         s_ccp->active_op_call_index != call_index) {
@@ -298,7 +301,7 @@ static void bt_audio_le_ccp_try_execute_next(void)
             return;
         }
 
-        if (s_ccp->op_busy || s_ccp->op_head == NULL) {
+        if (s_ccp->stopped || s_ccp->op_busy || s_ccp->op_head == NULL) {
             xSemaphoreGive(s_ccp->op_lock);
             return;
         }
@@ -343,7 +346,7 @@ static void bt_audio_le_ccp_complete_op(bt_audio_le_ccp_op_type_t type)
         ESP_LOGE(TAG, "Take TBS operation lock failed");
         return;
     }
-    if (!s_ccp->op_busy || s_ccp->active_op_type != type) {
+    if (s_ccp->stopped || !s_ccp->op_busy || s_ccp->active_op_type != type) {
         xSemaphoreGive(s_ccp->op_lock);
         return;
     }
@@ -365,16 +368,29 @@ static void bt_audio_le_ccp_timeout_timer_cb(void *arg)
         return;
     }
 
-    if (s_ccp->op_busy &&
+    uint16_t timed_out_handle = BT_AUDIO_LE_CCP_CONN_HANDLE_NONE;
+    bool discovery_read_timed_out = false;
+    bool module_stopped = s_ccp->stopped;
+    if (!module_stopped && s_ccp->op_busy &&
         s_ccp->active_op_started_us > 0 &&
         esp_timer_get_time() - s_ccp->active_op_started_us >= BT_AUDIO_LE_CCP_OP_TIMEOUT_US) {
         ESP_LOGW(TAG, "TBS operation timeout: type %d, conn_handle %u, call %u",
                  s_ccp->active_op_type, s_ccp->active_op_conn_handle, s_ccp->active_op_call_index);
+        timed_out_handle = s_ccp->active_op_conn_handle;
+        discovery_read_timed_out =
+            s_ccp->active_op_type == BT_AUDIO_LE_CCP_OP_READ_CCID || s_ccp->active_op_type == BT_AUDIO_LE_CCP_OP_READ_URI_LIST;
         bt_audio_le_ccp_reset_active_op();
     }
     xSemaphoreGive(s_ccp->op_lock);
 
-    bt_audio_le_ccp_schedule_next();
+    if (!module_stopped) {
+        bt_audio_le_ccp_schedule_next();
+    }
+    if (discovery_read_timed_out) {
+        bt_audio_le_profile_discovery_complete(
+            timed_out_handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_TBS_SERVER,
+            ESP_ERR_TIMEOUT);
+    }
 }
 
 static void bt_audio_le_ccp_kick_timer_cb(void *arg)
@@ -404,6 +420,11 @@ static esp_err_t bt_audio_le_ccp_queue_op(bt_audio_le_ccp_op_type_t type, uint16
         heap_caps_free(node);
         ESP_LOGE(TAG, "Take TBS operation lock failed");
         return ESP_FAIL;
+    }
+    if (s_ccp->stopped) {
+        heap_caps_free(node);
+        xSemaphoreGive(s_ccp->op_lock);
+        return ESP_ERR_INVALID_STATE;
     }
 
     bt_audio_le_ccp_insert_pending_op(node);
@@ -444,15 +465,31 @@ static esp_err_t bt_audio_le_ccp_reject_call(uint8_t idx)
     return ret;
 }
 
+static bool bt_audio_le_ccp_originate_in_flight(void)
+{
+    if (s_ccp->op_busy && s_ccp->active_op_type == BT_AUDIO_LE_CCP_OP_ORIGINATE_CALL) {
+        return true;
+    }
+    for (bt_audio_le_ccp_op_node_t *node = s_ccp->op_head; node; node = node->next) {
+        if (node->type == BT_AUDIO_LE_CCP_OP_ORIGINATE_CALL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static esp_err_t bt_audio_le_ccp_dial(const char *number)
 {
-    ESP_RETURN_ON_FALSE(s_ccp && s_ccp->conn_handle != BT_AUDIO_LE_CCP_CONN_HANDLE_NONE,
+    ESP_RETURN_ON_FALSE(s_ccp && !s_ccp->stopped && s_ccp->conn_handle != BT_AUDIO_LE_CCP_CONN_HANDLE_NONE,
                         ESP_ERR_INVALID_STATE, TAG, "CCP not discovered");
-    ESP_RETURN_ON_FALSE(number && number[0], ESP_ERR_INVALID_ARG, TAG, "Dial number is empty");
 
     char uri_buf[CONFIG_BT_TBS_MAX_URI_LENGTH + 1];
     const char *uri = number;
-    if (strchr(number, ':') == NULL) {
+    if (number == NULL || number[0] == '\0') {
+        ESP_RETURN_ON_FALSE(s_ccp->last_uri[0] != '\0', ESP_ERR_INVALID_STATE, TAG,
+                            "No previous call URI to redial");
+        uri = s_ccp->last_uri;
+    } else if (strchr(number, ':') == NULL) {
         const char *scheme = s_ccp->uri_scheme[0] ? s_ccp->uri_scheme : "tel";
         int len = snprintf(uri_buf, sizeof(uri_buf), "%s:%s", scheme, number);
         if (len <= 0 || len >= (int)sizeof(uri_buf)) {
@@ -461,6 +498,15 @@ static esp_err_t bt_audio_le_ccp_dial(const char *number)
         }
         uri = uri_buf;
     }
+    if (strlen(uri) > CONFIG_BT_TBS_MAX_URI_LENGTH) {
+        ESP_LOGE(TAG, "Dial failed: URI too long (%d chars, max %d)", (int)strlen(uri), CONFIG_BT_TBS_MAX_URI_LENGTH);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    xSemaphoreTake(s_ccp->op_lock, portMAX_DELAY);
+    bool busy = bt_audio_le_ccp_originate_in_flight();
+    xSemaphoreGive(s_ccp->op_lock);
+    ESP_RETURN_ON_FALSE(!busy, ESP_ERR_INVALID_STATE, TAG, "Originate call already in progress");
 
     esp_err_t ret = bt_audio_le_ccp_queue_op(BT_AUDIO_LE_CCP_OP_ORIGINATE_CALL, s_ccp->conn_handle, 0, uri);
     if (ret != ESP_OK) {
@@ -479,22 +525,35 @@ static inline void bt_audio_le_ccp_install_call_ops(void)
     bt_audio_ops_set_call(&call_ops);
 }
 
+static void bt_audio_le_ccp_discovery_ready(uint16_t conn_handle)
+{
+    bt_audio_le_profile_discovery_complete(
+        conn_handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_TBS_SERVER, ESP_OK);
+}
+
 static inline void bt_audio_le_ccp_read_uri_list(uint16_t conn_handle)
 {
     esp_err_t ret = bt_audio_le_ccp_queue_read_op(BT_AUDIO_LE_CCP_OP_READ_URI_LIST, conn_handle);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Queue URI list read failed: %s", esp_err_to_name(ret));
+        bt_audio_le_ccp_discovery_ready(conn_handle);
     }
 }
 
 static void bt_audio_le_ccp_discover_cb(esp_ble_conn_t *conn, int err, uint8_t tbs_count, bool gtbs_found)
 {
-    if (!s_ccp || !conn) {
+    if (!s_ccp || s_ccp->stopped || !conn) {
         return;
     }
 
     ESP_LOGI(TAG, "TBS discovery complete, err %d, conn_handle %u, tbs_count %u, gtbs %u",
              err, conn->handle, tbs_count, gtbs_found);
+    bool unavailable = err == -ENOENT || err == -ENODATA;
+    esp_bt_audio_le_capability_state_t capability_state =
+        unavailable ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_UNAVAILABLE : err ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED
+                                                                         : (tbs_count || gtbs_found ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_AVAILABLE : ESP_BT_AUDIO_LE_CAPABILITY_STATE_UNAVAILABLE);
+    bt_audio_le_remote_capability_update(conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_TBS_SERVER,
+                                         capability_state, unavailable ? 0 : err);
     if (err == 0) {
         s_ccp->conn_handle = conn->handle;
         s_ccp->tbs_count = tbs_count;
@@ -508,11 +567,14 @@ static void bt_audio_le_ccp_discover_cb(esp_ble_conn_t *conn, int err, uint8_t t
             }
         }
     }
+    if (err || !gtbs_found) {
+        bt_audio_le_ccp_discovery_ready(conn->handle);
+    }
 }
 
 static void bt_audio_le_ccp_ccid_cb(esp_ble_conn_t *conn, int err, uint8_t inst_index, uint32_t value)
 {
-    if (!s_ccp || !conn) {
+    if (!s_ccp || s_ccp->stopped || !conn) {
         bt_audio_le_ccp_complete_op(BT_AUDIO_LE_CCP_OP_READ_CCID);
         return;
     }
@@ -524,6 +586,7 @@ static void bt_audio_le_ccp_ccid_cb(esp_ble_conn_t *conn, int err, uint8_t inst_
     }
     if (inst_index != BT_AUDIO_LE_CCP_DEFAULT_TBS_INST) {
         ESP_LOGW(TAG, "Unexpected TBS instance index %u", inst_index);
+        bt_audio_le_ccp_discovery_ready(conn->handle);
         bt_audio_le_ccp_complete_op(BT_AUDIO_LE_CCP_OP_READ_CCID);
         return;
     }
@@ -535,17 +598,19 @@ static void bt_audio_le_ccp_ccid_cb(esp_ble_conn_t *conn, int err, uint8_t inst_
 
 static void bt_audio_le_ccp_uri_list_cb(esp_ble_conn_t *conn, int err, uint8_t inst_index, const char *value)
 {
-    if (!s_ccp || !conn) {
+    if (!s_ccp || s_ccp->stopped || !conn) {
         bt_audio_le_ccp_complete_op(BT_AUDIO_LE_CCP_OP_READ_URI_LIST);
         return;
     }
     if (err) {
         ESP_LOGE(TAG, "Read URI schemes string failed, err %d", err);
+        bt_audio_le_ccp_discovery_ready(conn->handle);
         bt_audio_le_ccp_complete_op(BT_AUDIO_LE_CCP_OP_READ_URI_LIST);
         return;
     }
     if (inst_index != BT_AUDIO_LE_CCP_DEFAULT_TBS_INST) {
         ESP_LOGW(TAG, "Unexpected TBS instance index %u", inst_index);
+        bt_audio_le_ccp_discovery_ready(conn->handle);
         bt_audio_le_ccp_complete_op(BT_AUDIO_LE_CCP_OP_READ_URI_LIST);
         return;
     }
@@ -558,9 +623,7 @@ static void bt_audio_le_ccp_uri_list_cb(esp_ble_conn_t *conn, int err, uint8_t i
         s_ccp->uri_scheme[len] = '\0';
         ESP_LOGI(TAG, "TBS URI scheme: %s (from \"%s\")", s_ccp->uri_scheme, value);
     }
-    if (s_ccp->ready_cb) {
-        s_ccp->ready_cb(conn->handle, s_ccp->ready_user_ctx);
-    }
+    bt_audio_le_ccp_discovery_ready(conn->handle);
     bt_audio_le_ccp_complete_op(BT_AUDIO_LE_CCP_OP_READ_URI_LIST);
     esp_err_t sync_ret = bt_audio_le_ccp_queue_read_op(BT_AUDIO_LE_CCP_OP_READ_CALL_STATE, conn->handle);
     if (sync_ret != ESP_OK) {
@@ -576,7 +639,7 @@ static void bt_audio_le_ccp_originate_cb(esp_ble_conn_t *conn, int err, uint8_t 
         return;
     }
     ESP_LOGD(TAG, "Call originated, inst %u, call_idx %u", inst_index, call_index);
-    if (s_ccp && call_index != 0 && inst_index == BT_AUDIO_LE_CCP_DEFAULT_TBS_INST) {
+    if (s_ccp && !s_ccp->stopped && call_index != 0 && inst_index == BT_AUDIO_LE_CCP_DEFAULT_TBS_INST) {
         bool already_tracked = false;
         for (uint8_t i = 0; i < s_ccp->tracked_count; i++) {
             if (s_ccp->tracked_idx[i] == call_index) {
@@ -595,7 +658,7 @@ static void bt_audio_le_ccp_originate_cb(esp_ble_conn_t *conn, int err, uint8_t 
 static void bt_audio_le_ccp_terminate_cb(esp_ble_conn_t *conn, int err, uint8_t inst_index, uint8_t call_index)
 {
     ESP_LOGD(TAG, "Terminate CP: err %d, inst %u, call_idx %u", err, inst_index, call_index);
-    if (err || inst_index != BT_AUDIO_LE_CCP_DEFAULT_TBS_INST || !s_ccp) {
+    if (err || inst_index != BT_AUDIO_LE_CCP_DEFAULT_TBS_INST || !s_ccp || s_ccp->stopped) {
         bt_audio_le_ccp_complete_op(BT_AUDIO_LE_CCP_OP_TERMINATE_CALL);
         return;
     }
@@ -635,7 +698,7 @@ static void bt_audio_le_ccp_current_calls_cb(esp_ble_conn_t *conn, int err, uint
                                              uint8_t call_count,
                                              const esp_ble_audio_tbs_client_call_t *calls)
 {
-    if (!s_ccp || !conn) {
+    if (!s_ccp || s_ccp->stopped || !conn) {
         bt_audio_le_ccp_complete_op(BT_AUDIO_LE_CCP_OP_READ_CURRENT_CALLS);
         return;
     }
@@ -671,9 +734,12 @@ static void bt_audio_le_ccp_current_calls_cb(esp_ble_conn_t *conn, int err, uint
         ev.state = bt_audio_le_ccp_tbs_to_call_state(call->call_info.state);
         if (call->remote_uri) {
             strncpy(ev.uri, call->remote_uri, sizeof(ev.uri) - 1);
+            if (ev.dir == ESP_BT_AUDIO_CALL_DIR_OUTGOING && call->remote_uri[0] != '\0') {
+                strlcpy(s_ccp->last_uri, call->remote_uri, sizeof(s_ccp->last_uri));
+            }
         }
         ESP_LOGD(TAG, "  call %u: dir=%u state=%u uri=%s", ev.idx, ev.dir, ev.state, ev.uri);
-        bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_CALL_STATE_CHG, &ev);
+        bt_audio_event_notify(ESP_BT_AUDIO_EVENT_CALL_STATE_CHG, &ev);
     }
     bt_audio_le_ccp_complete_op(BT_AUDIO_LE_CCP_OP_READ_CURRENT_CALLS);
 }
@@ -682,7 +748,7 @@ static void bt_audio_le_ccp_read_call_states_cb(esp_ble_conn_t *conn, int err, u
                                                 uint8_t call_count,
                                                 const esp_ble_audio_tbs_client_call_state_t *call_states)
 {
-    if (!s_ccp || !conn) {
+    if (!s_ccp || s_ccp->stopped || !conn) {
         bt_audio_le_ccp_complete_op(BT_AUDIO_LE_CCP_OP_READ_CALL_STATE);
         return;
     }
@@ -718,7 +784,7 @@ static void bt_audio_le_ccp_read_call_states_cb(esp_ble_conn_t *conn, int err, u
         ev.idx = call_states[i].index;
         ev.dir = (call_states[i].flags & BT_TBS_CALL_FLAG_OUTGOING) ? ESP_BT_AUDIO_CALL_DIR_OUTGOING : ESP_BT_AUDIO_CALL_DIR_INCOMING;
         ev.state = bt_audio_le_ccp_tbs_to_call_state(call_states[i].state);
-        bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_CALL_STATE_CHG, &ev);
+        bt_audio_event_notify(ESP_BT_AUDIO_EVENT_CALL_STATE_CHG, &ev);
     }
 
     if (call_count > 0) {
@@ -733,7 +799,7 @@ static void bt_audio_le_ccp_read_call_states_cb(esp_ble_conn_t *conn, int err, u
 static void bt_audio_le_ccp_termination_reason_cb(esp_ble_conn_t *conn, int err, uint8_t inst_index,
                                                   uint8_t call_index, uint8_t reason)
 {
-    if (!s_ccp || err || inst_index != BT_AUDIO_LE_CCP_DEFAULT_TBS_INST) {
+    if (!s_ccp || s_ccp->stopped || err || inst_index != BT_AUDIO_LE_CCP_DEFAULT_TBS_INST) {
         return;
     }
     uint8_t resolved_idx = bt_audio_le_ccp_resolve_idx(call_index);
@@ -753,7 +819,13 @@ static esp_ble_audio_tbs_client_cb_t s_ccp_cbs = {
     .termination_reason = bt_audio_le_ccp_termination_reason_cb,
 };
 
-esp_err_t bt_audio_le_ccp_init(bt_audio_le_ccp_ready_cb_t ready_cb, void *user_ctx)
+static esp_err_t bt_audio_le_ccp_discovery_start(uint16_t conn_handle,
+                                                 void *user_ctx)
+{
+    return bt_audio_le_ccp_discover(conn_handle);
+}
+
+esp_err_t bt_audio_le_ccp_init(void)
 {
     ESP_RETURN_ON_FALSE(!s_ccp, ESP_ERR_INVALID_STATE, TAG, "CCP already initialized");
 
@@ -761,12 +833,10 @@ esp_err_t bt_audio_le_ccp_init(bt_audio_le_ccp_ready_cb_t ready_cb, void *user_c
     ESP_RETURN_ON_FALSE(s_ccp, ESP_ERR_NO_MEM, TAG, "No memory for CCP");
     s_ccp->conn_handle = BT_AUDIO_LE_CCP_CONN_HANDLE_NONE;
     s_ccp->active_op_conn_handle = BT_AUDIO_LE_CCP_CONN_HANDLE_NONE;
-    s_ccp->ready_cb = ready_cb;
-    s_ccp->ready_user_ctx = user_ctx;
     s_ccp->op_lock = xSemaphoreCreateMutex();
     if (!s_ccp->op_lock) {
         ESP_LOGE(TAG, "Create TBS operation lock failed");
-        bt_audio_le_ccp_release_context(false);
+        bt_audio_le_ccp_free_context(false);
         return ESP_ERR_NO_MEM;
     }
 
@@ -777,7 +847,7 @@ esp_err_t bt_audio_le_ccp_init(bt_audio_le_ccp_ready_cb_t ready_cb, void *user_c
     esp_err_t ret = esp_timer_create(&timeout_timer_args, &s_ccp->op_timeout_timer);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Create TBS operation timeout failed: %s", esp_err_to_name(ret));
-        bt_audio_le_ccp_release_context(false);
+        bt_audio_le_ccp_free_context(false);
         return ret;
     }
 
@@ -788,35 +858,78 @@ esp_err_t bt_audio_le_ccp_init(bt_audio_le_ccp_ready_cb_t ready_cb, void *user_c
     ret = esp_timer_create(&kick_timer_args, &s_ccp->op_kick_timer);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Create TBS operation kick timer failed: %s", esp_err_to_name(ret));
-        bt_audio_le_ccp_release_context(false);
+        bt_audio_le_ccp_free_context(false);
         return ret;
     }
 
+    /* No TBS client unregister API: IDF v6.2 and older reject re-registering the armed table, v6.3+ (esp-idf cfb01c4951e) clear the list, so tolerate the rejection. */
     ret = esp_ble_audio_tbs_client_register_cb(&s_ccp_cbs);
-    if (ret != ESP_OK) {
+    if (ret == ESP_FAIL) {
+        ESP_LOGW(TAG, "TBS client callbacks stay registered from the previous init");
+    } else if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Init CCP failed: register callbacks error %s", esp_err_to_name(ret));
-        bt_audio_le_ccp_release_context(false);
+        bt_audio_le_ccp_free_context(false);
+        return ret;
+    }
+    bt_audio_le_discovery_entry_t discovery = {
+        .capabilities = ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_TBS_SERVER,
+        .priority = BT_AUDIO_LE_DISCOVERY_PRIORITY_TBS,
+        .start = bt_audio_le_ccp_discovery_start,
+    };
+    ret = bt_audio_le_profile_discovery_register(&discovery);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Init CCP failed: register discovery error %s",
+                 esp_err_to_name(ret));
+        bt_audio_le_ccp_free_context(true);
     }
     return ret;
 }
 
-void bt_audio_le_ccp_deinit(void)
+void bt_audio_le_ccp_unload(void)
 {
     if (!s_ccp) {
         return;
     }
     bt_audio_ops_set_call(NULL);
+    if (s_ccp->stopped) {
+        return;
+    }
     if (s_ccp->op_lock && xSemaphoreTake(s_ccp->op_lock, portMAX_DELAY) == pdTRUE) {
+        s_ccp->stopped = true;
         bt_audio_le_ccp_clear_pending_ops();
-        s_ccp->op_busy = false;
+        bt_audio_le_ccp_reset_active_op();
         xSemaphoreGive(s_ccp->op_lock);
     }
-    bt_audio_le_ccp_release_context(true);
+    if (s_ccp->op_timeout_timer) {
+        esp_timer_stop_blocking(s_ccp->op_timeout_timer, portMAX_DELAY);
+    }
+    if (s_ccp->op_kick_timer) {
+        esp_timer_stop_blocking(s_ccp->op_kick_timer, portMAX_DELAY);
+    }
 }
 
-void bt_audio_le_ccp_on_disconnect(void)
+void bt_audio_le_ccp_deinit(void)
 {
+    bt_audio_le_ccp_unload();
     if (!s_ccp) {
+        return;
+    }
+    if (s_ccp->op_timeout_timer) {
+        esp_timer_delete(s_ccp->op_timeout_timer);
+    }
+    if (s_ccp->op_kick_timer) {
+        esp_timer_delete(s_ccp->op_kick_timer);
+    }
+    if (s_ccp->op_lock) {
+        vSemaphoreDelete(s_ccp->op_lock);
+    }
+    heap_caps_free(s_ccp);
+    s_ccp = NULL;
+}
+
+void bt_audio_le_ccp_on_disconnect(uint16_t conn_handle)
+{
+    if (!s_ccp || s_ccp->stopped || s_ccp->conn_handle != conn_handle) {
         return;
     }
 
@@ -835,16 +948,19 @@ void bt_audio_le_ccp_on_disconnect(void)
     s_ccp->ccid = 0;
     s_ccp->gtbs_found = false;
     s_ccp->uri_scheme[0] = '\0';
+    s_ccp->last_uri[0] = '\0';
     memset(s_ccp->tracked_idx, 0, sizeof(s_ccp->tracked_idx));
     s_ccp->tracked_count = 0;
 }
 
 esp_err_t bt_audio_le_ccp_discover(uint16_t conn_handle)
 {
-    ESP_RETURN_ON_FALSE(s_ccp, ESP_ERR_INVALID_STATE, TAG, "CCP not initialized");
+    ESP_RETURN_ON_FALSE(s_ccp && !s_ccp->stopped, ESP_ERR_INVALID_STATE, TAG, "CCP not initialized");
     esp_err_t ret = esp_ble_audio_tbs_client_discover(conn_handle);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Discover CCP failed: conn_handle %u, err %s", conn_handle, esp_err_to_name(ret));
+        bt_audio_le_remote_capability_update(conn_handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_TBS_SERVER,
+                                             ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED, ret);
     }
     return ret;
 }

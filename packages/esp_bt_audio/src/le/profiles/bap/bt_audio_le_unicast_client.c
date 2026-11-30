@@ -23,17 +23,25 @@
 #include "esp_ble_audio_codec_api.h"
 #include "esp_ble_audio_csip_api.h"
 #include "esp_ble_audio_defs.h"
+#if CONFIG_BT_TMAP
+#include "esp_ble_audio_tmap_api.h"
+#endif  /* CONFIG_BT_TMAP */
 #include "esp_ble_iso_common_api.h"
+#if CONFIG_BT_MCS
+#include "esp_ble_audio_media_proxy_api.h"
+#endif  /* CONFIG_BT_MCS */
 
 #include "esp_bt_audio_defs.h"
-#include "bt_audio_evt_dispatcher.h"
+#include "esp_bt_hub_le.h"
+#include "bt_audio_event_notify.h"
 #include "bt_audio_le_stream.h"
-#include "bt_audio_le_tx_group.h"
+#include "bt_audio_le_tx_sync.h"
 #include "bt_audio_le_unicast_client.h"
 #include "bt_audio_le_csip_coordinator.h"
+#include "bt_audio_le.h"
 #if CONFIG_BT_VCP_VOL_CTLR && CONFIG_BT_CAP_COMMANDER
 #include "bt_audio_le_vcp_ctlr.h"
-#endif
+#endif  /* CONFIG_BT_VCP_VOL_CTLR && CONFIG_BT_CAP_COMMANDER */
 #include "bt_audio_le_lc3_preset.h"
 
 #define BT_AUDIO_LE_UC_INVALID_HANDLE       UINT16_MAX
@@ -43,22 +51,25 @@
 #define BT_AUDIO_LE_UC_SINK_EP_MAX          CONFIG_BT_BAP_UNICAST_CLIENT_ASE_SNK_COUNT
 #if BT_AUDIO_LE_UC_SINK_EP_MAX < 1
 #error "BAP Unicast Client requires at least one Sink ASE"
-#endif
-#define BT_AUDIO_LE_UC_SET_WAIT_TIMEOUT_US  (10ULL * 1000ULL * 1000ULL)
-#define BT_AUDIO_LE_UC_START_TIMEOUT_MS     10000
-#define BT_AUDIO_LE_UC_SECONDARY_TIMEOUT_MS 6000
-#define BT_AUDIO_LE_UC_SECONDARY_DELAY_MS   1000
-#define BT_AUDIO_LE_UC_SECONDARY_RETRY_MS   1500
-#define BT_AUDIO_LE_UC_SECONDARY_MAX_RETRY  2
-#define BT_AUDIO_LE_UC_STOP_TIMEOUT_MS      5000
-#define BT_AUDIO_LE_UC_STOP_POLL_MS         250
-#define BT_AUDIO_LE_UC_RELEASE_MAX_RETRY    3
-#define BT_AUDIO_LE_UC_LOCK_TIMEOUT_MS      5000
-#define BT_AUDIO_LE_UC_LC3_PRESET_NONE      (-1)
+#endif  /* BT_AUDIO_LE_UC_SINK_EP_MAX < 1 */
+#define BT_AUDIO_LE_UC_SET_WAIT_TIMEOUT_US   (10ULL * 1000ULL * 1000ULL)
+#define BT_AUDIO_LE_UC_START_TIMEOUT_MS      10000
+#define BT_AUDIO_LE_UC_SECONDARY_TIMEOUT_MS  6000
+#define BT_AUDIO_LE_UC_SECONDARY_DELAY_MS    1000
+#define BT_AUDIO_LE_UC_SECONDARY_RETRY_MS    1500
+#define BT_AUDIO_LE_UC_SECONDARY_MAX_RETRY   2
+#define BT_AUDIO_LE_UC_STOP_TIMEOUT_MS       5000
+#define BT_AUDIO_LE_UC_STOP_POLL_MS          250
+#define BT_AUDIO_LE_UC_RELEASE_MAX_RETRY     3
+#define BT_AUDIO_LE_UC_LOCK_TIMEOUT_MS       5000
+#define BT_AUDIO_LE_UC_LC3_PRESET_NONE       (-1)
+#define BT_AUDIO_LE_UC_REMOTE_USER_TERM      0x13
+#define BT_AUDIO_LE_UC_DISCOVERY_CAPABILITIES  \
+    (ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_CAP_ACCEPTOR | ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_BAP_UNICAST_SERVER | ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_CSIS_SET_MEMBER)
 
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(a)  (sizeof(a) / sizeof((a)[0]))
-#endif
+#endif  /* ARRAY_SIZE */
 
 typedef enum {
     UC_STATE_IDLE,
@@ -110,11 +121,11 @@ typedef struct {
  * @brief  Runtime context of the CAP initiator unicast client.
  */
 typedef struct {
-    uc_peer_t                          peers[BT_AUDIO_LE_UC_DEFAULT_MAX_MEMBERS]; /*!< Peer slots */
-    bt_audio_le_stream_t               *sink_streams[BT_AUDIO_LE_UC_MAX_CIS];     /*!< Sink streams */
-    bt_audio_le_tx_group_t             *tx_group;                                 /*!< Shared CIG transmit pacer */
-    uc_cis_binding_t                   bindings[BT_AUDIO_LE_UC_MAX_CIS];          /*!< CIS bindings */
-    uint8_t                            peer_count;                                /*!< Max peers */
+    uc_peer_t                           peers[BT_AUDIO_LE_UC_DEFAULT_MAX_MEMBERS];  /*!< Peer slots */
+    bt_audio_le_stream_t               *sink_streams[BT_AUDIO_LE_UC_MAX_CIS];       /*!< Sink streams */
+    bt_audio_le_tx_sync_t              *tx_sync;                                    /*!< Shared CIG timestamp state */
+    uc_cis_binding_t                    bindings[BT_AUDIO_LE_UC_MAX_CIS];           /*!< CIS bindings */
+    uint8_t                             peer_count;                                 /*!< Max peers */
     uint8_t                            cis_count;                                 /*!< Active CIS count */
     uint8_t                            expected_members;                          /*!< Members awaited */
     uc_state_t                         state;                                     /*!< Client state */
@@ -156,6 +167,15 @@ typedef struct {
 
 static const char *TAG = "BT_AUD_LE_UC";
 static uc_ctx_t *s_uc;
+
+static void bt_audio_le_unicast_client_gap_hook(
+    const esp_ble_audio_gap_app_event_t *event, void *user_ctx)
+{
+    if (event->type == ESP_BLE_AUDIO_GAP_EVENT_ACL_DISCONNECT) {
+        bt_audio_le_unicast_client_on_disconnect(
+            event->acl_disconnect.conn_handle);
+    }
+}
 
 /* BAP unicast presets the initiator can emit, best first. Above 48 kHz is omitted.
  * Location and context are placeholders. Each CIS copies the preset into
@@ -499,7 +519,7 @@ static void bt_audio_le_uc_post_reject(uc_peer_t *peer, uc_admit_t why)
     ESP_LOGW(TAG, "Handle %u rejected (%s), available 0x%04x supported 0x%04x",
              peer->conn_handle, uc_admit_str(why),
              (unsigned)peer->avail_snk_ctx, (unsigned)peer->supp_snk_ctx);
-    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_UNICAST_REJECTED, &evt);
+    bt_audio_event_notify(ESP_BT_AUDIO_EVENT_UNICAST_REJECTED, &evt);
 }
 
 static bool bt_audio_le_uc_peer_supports(const uc_peer_t *peer, uint8_t preset, bool two_chan)
@@ -1024,9 +1044,67 @@ static esp_err_t bt_audio_le_uc_fill_qos(size_t cis)
 }
 
 #if CONFIG_BT_MCS
-extern bool media_proxy_local_player_is_registered(void);
-extern uint8_t media_proxy_sctrl_get_content_ctrl_id(void);
-#endif
+/* MCS server owned by this module, so both the TMAP UMS and the explicit LE role configuration get the local player's CCID. */
+static uint8_t s_local_ccid;
+static bool s_local_ccid_valid;
+#if CONFIG_BT_MCTL_LOCAL_PLAYER_LOCAL_CONTROL
+static esp_ble_audio_media_player_t *s_local_player;
+
+static void bt_audio_le_uc_local_player_instance(esp_ble_audio_media_player_t *player, int err)
+{
+    /* Delivered synchronously from esp_ble_audio_media_proxy_ctrl_register() with the host lock held; the CCID read is issued after that call returns. */
+    if (err == 0) {
+        s_local_player = player;
+    }
+}
+
+static void bt_audio_le_uc_content_ctrl_id_recv(esp_ble_audio_media_player_t *player, int err, uint8_t ccid)
+{
+    if (err == 0) {
+        s_local_ccid = ccid;
+        s_local_ccid_valid = true;
+    }
+}
+
+static esp_ble_audio_media_proxy_ctrl_cbs_t s_media_proxy_ctrl_cbs = {
+    .local_player_instance = bt_audio_le_uc_local_player_instance,
+    .content_ctrl_id_recv  = bt_audio_le_uc_content_ctrl_id_recv,
+};
+#endif  /* CONFIG_BT_MCTL_LOCAL_PLAYER_LOCAL_CONTROL */
+
+static esp_err_t bt_audio_le_uc_mcs_server_init(void)
+{
+    ESP_RETURN_ON_ERROR(esp_ble_audio_media_proxy_pl_init(), TAG, "Failed to init MCS server");
+    s_local_ccid = 0;
+    s_local_ccid_valid = false;
+#if CONFIG_BT_MCTL_LOCAL_PLAYER_LOCAL_CONTROL
+    s_local_player = NULL;
+    /* Non-fatal: without the CCID the CIS metadata only omits the CCID list. */
+    if (esp_ble_audio_media_proxy_ctrl_register(&s_media_proxy_ctrl_cbs) == ESP_OK && s_local_player) {
+        esp_ble_audio_media_proxy_ctrl_get_content_ctrl_id(s_local_player);
+    }
+#endif  /* CONFIG_BT_MCTL_LOCAL_PLAYER_LOCAL_CONTROL */
+    return ESP_OK;
+}
+
+static void bt_audio_le_uc_mcs_server_reset(void)
+{
+    s_local_ccid = 0;
+    s_local_ccid_valid = false;
+#if CONFIG_BT_MCTL_LOCAL_PLAYER_LOCAL_CONTROL
+    s_local_player = NULL;
+#endif  /* CONFIG_BT_MCTL_LOCAL_PLAYER_LOCAL_CONTROL */
+}
+
+bool bt_audio_le_uc_local_ccid(uint8_t *ccid)
+{
+    if (!ccid || !s_local_ccid_valid) {
+        return false;
+    }
+    *ccid = s_local_ccid;
+    return true;
+}
+#endif  /* CONFIG_BT_MCS */
 
 static esp_err_t bt_audio_le_uc_append_ccid_list(esp_ble_audio_codec_cfg_t *codec_cfg, size_t meta_cap)
 {
@@ -1035,10 +1113,9 @@ static esp_err_t bt_audio_le_uc_append_ccid_list(esp_ble_audio_codec_cfg_t *code
     uint8_t ccid;
     const size_t ltv_len = 2U + sizeof(ccid);
 
-    if (media_proxy_local_player_is_registered()) {
-        ccid = media_proxy_sctrl_get_content_ctrl_id();
+    if (bt_audio_le_uc_local_ccid(&ccid)) {
         ESP_RETURN_ON_FALSE(codec_cfg->meta_len <= meta_cap &&
-                            meta_cap - codec_cfg->meta_len >= ltv_len,
+                                meta_cap - codec_cfg->meta_len >= ltv_len,
                             ESP_ERR_INVALID_SIZE, TAG, "No room for CCID list in CIS metadata");
         if (esp_ble_audio_codec_cfg_meta_set_ccid_list(codec_cfg, &ccid, sizeof(ccid)) != ESP_OK) {
             ESP_LOGE(TAG, "Failed to append CCID list to CIS metadata");
@@ -1195,23 +1272,22 @@ static bool bt_audio_le_uc_any_stream_live(void)
     return false;
 }
 
-static bool bt_audio_le_uc_groups_delete(void)
+static esp_err_t bt_audio_le_uc_groups_delete(void)
 {
     if (!s_uc->unicast_group) {
         s_uc->group_cis_count = 0;
         s_uc->group_preset = BT_AUDIO_LE_UC_LC3_PRESET_NONE;
-        return true;
+        return ESP_OK;
     }
     esp_err_t err = esp_ble_audio_cap_unicast_group_delete(s_uc->unicast_group);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to delete unicast group: %s", esp_err_to_name(err));
-        return false;
+        return err;
     }
     s_uc->unicast_group = NULL;
     s_uc->group_cis_count = 0;
     s_uc->group_preset = BT_AUDIO_LE_UC_LC3_PRESET_NONE;
     ESP_LOGI(TAG, "Deleted unicast group");
-    return true;
+    return ESP_OK;
 }
 
 static esp_err_t bt_audio_le_uc_group_build(void)
@@ -1260,11 +1336,13 @@ static esp_err_t bt_audio_le_uc_group_build(void)
 static esp_err_t bt_audio_le_uc_group_create(void)
 {
     if (s_uc->unicast_group && !bt_audio_le_uc_any_stream_live() &&
-            (s_uc->group_cis_count != s_uc->cis_count || s_uc->group_preset != s_uc->lc3_preset)) {
+        (s_uc->group_cis_count != s_uc->cis_count || s_uc->group_preset != s_uc->lc3_preset)) {
         ESP_LOGI(TAG, "Rebuilding unicast group, CIS %u -> %u",
                  s_uc->group_cis_count, s_uc->cis_count);
-        if (!bt_audio_le_uc_groups_delete()) {
-            return ESP_FAIL;
+        esp_err_t del_err = bt_audio_le_uc_groups_delete();
+        if (del_err != ESP_OK) {
+            ESP_LOGE(TAG, "Delete unicast group failed: %s", esp_err_to_name(del_err));
+            return del_err;
         }
     }
     if (s_uc->unicast_group) {
@@ -1713,6 +1791,13 @@ static void bt_audio_le_uc_peer_discovery_done(void)
         return;
     }
     bt_audio_le_uc_maybe_start();
+    if (!s_uc->start_requested &&
+        s_uc->state == UC_STATE_DISCOVERING &&
+        s_uc->discovering_handle == BT_AUDIO_LE_UC_INVALID_HANDLE &&
+        s_uc->discover_pending == 0) {
+        bt_audio_le_uc_state_timer_stop();
+        bt_audio_le_uc_set_state(UC_STATE_IDLE);
+    }
 }
 
 static void bt_audio_le_uc_group_delete_if_empty(void)
@@ -1723,7 +1808,10 @@ static void bt_audio_le_uc_group_delete_if_empty(void)
     if (bt_audio_le_uc_used_count() > 0) {
         return;
     }
-    bt_audio_le_uc_groups_delete();
+    esp_err_t err = bt_audio_le_uc_groups_delete();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Delete unicast group failed: %s", esp_err_to_name(err));
+    }
 }
 
 static bool bt_audio_le_uc_all_streams_live(void)
@@ -2135,31 +2223,31 @@ static void bt_audio_le_uc_on_stop_complete_impl(int err, struct bt_conn *conn)
     bt_audio_le_uc_stop_progress();
 }
 
-static void bt_audio_le_uc_on_cap_discovery_impl(
+static bool bt_audio_le_uc_on_cap_discovery_impl(
     esp_ble_conn_t *conn, int err,
     const esp_ble_audio_csip_set_coordinator_set_member_t *member,
     const esp_ble_audio_csip_set_coordinator_csis_inst_t *csis_inst)
 {
     if (!s_uc || !conn) {
-        return;
+        return false;
     }
     if (s_uc->discovering_handle != conn->handle) {
         ESP_LOGW(TAG, "Ignoring late CAP discovery callback for handle %u", conn->handle);
-        return;
+        return false;
     }
 
     uc_peer_t *peer = bt_audio_le_uc_peer_by_handle(conn->handle);
     if (!peer) {
         ESP_LOGW(TAG, "CAP discovery for unknown handle %u", conn->handle);
         bt_audio_le_uc_peer_discovery_done();
-        return;
+        return false;
     }
 
     if (err) {
         ESP_LOGE(TAG, "CAP discovery failed on handle %u, err %d", conn->handle, err);
         bt_audio_le_uc_peer_reset(peer);
         bt_audio_le_uc_peer_discovery_done();
-        return;
+        return false;
     }
 
     peer->member = member;
@@ -2183,7 +2271,7 @@ static void bt_audio_le_uc_on_cap_discovery_impl(
             bt_audio_le_csip_coordinator_forget_scan_connect(conn->handle);
             bt_audio_le_uc_peer_reset(peer);
             bt_audio_le_uc_peer_discovery_done();
-            return;
+            return false;
         }
         s_uc->expected_members = bt_audio_le_uc_normalize_set_size(csis_inst->info.set_size);
         bt_audio_le_csip_coordinator_set_sirk(csis_inst->info.sirk);
@@ -2203,7 +2291,9 @@ static void bt_audio_le_uc_on_cap_discovery_impl(
         ESP_LOGE(TAG, "Sink ASE discovery failed: %s", esp_err_to_name(ret));
         bt_audio_le_uc_peer_reset(peer);
         bt_audio_le_uc_peer_discovery_done();
+        return false;
     }
+    return true;
 }
 
 static void bt_audio_le_uc_on_start_complete(int err, struct bt_conn *conn)
@@ -2230,10 +2320,44 @@ static void bt_audio_le_uc_on_cap_discovery(
     const esp_ble_audio_csip_set_coordinator_csis_inst_t *csis_inst)
 {
     if (!bt_audio_le_uc_lock()) {
+        if (conn) {
+            bt_audio_le_remote_capability_update(conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_CAP_ACCEPTOR,
+                                                 ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED, ESP_ERR_INVALID_STATE);
+            bt_audio_le_remote_capability_update(conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_BAP_UNICAST_SERVER,
+                                                 ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED, ESP_ERR_INVALID_STATE);
+            bt_audio_le_remote_capability_update(conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_CSIS_SET_MEMBER,
+                                                 ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED, ESP_ERR_INVALID_STATE);
+            bt_audio_le_profile_discovery_complete(conn->handle,
+                                                   BT_AUDIO_LE_UC_DISCOVERY_CAPABILITIES,
+                                                   ESP_ERR_INVALID_STATE);
+        }
         return;
     }
-    bt_audio_le_uc_on_cap_discovery_impl(conn, err, member, csis_inst);
+    bool bap_started = bt_audio_le_uc_on_cap_discovery_impl(conn, err, member, csis_inst);
     bt_audio_le_uc_unlock();
+    if (!conn) {
+        return;
+    }
+    bool cap_unavailable = err == -ENODATA;
+    bt_audio_le_remote_capability_update(
+        conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_CAP_ACCEPTOR,
+        cap_unavailable ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_UNAVAILABLE :
+        err ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED :
+            ESP_BT_AUDIO_LE_CAPABILITY_STATE_AVAILABLE,
+        cap_unavailable ? 0 : err);
+    bt_audio_le_remote_capability_update(conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_CSIS_SET_MEMBER,
+                                         err || !csis_inst ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_UNAVAILABLE
+                                                           : ESP_BT_AUDIO_LE_CAPABILITY_STATE_AVAILABLE,
+                                         0);
+    if (err || !bap_started) {
+        bt_audio_le_remote_capability_update(conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_BAP_UNICAST_SERVER,
+                                             err && !cap_unavailable ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED :
+                                                                     ESP_BT_AUDIO_LE_CAPABILITY_STATE_UNAVAILABLE,
+                                             cap_unavailable ? 0 : err);
+        bt_audio_le_profile_discovery_complete(conn->handle,
+                                               BT_AUDIO_LE_UC_DISCOVERY_CAPABILITIES,
+                                               ESP_OK);
+    }
 }
 
 static esp_ble_audio_cap_initiator_cb_t s_cap_cb = {
@@ -2407,9 +2531,6 @@ static void bt_audio_le_uc_discover_cb_impl(esp_ble_conn_t *conn, int err, esp_b
         peer->ase_ready = true;
         ESP_LOGI(TAG, "ASE discovery complete on handle %u (%u/%u ready)",
                  conn->handle, (unsigned)bt_audio_le_uc_ready_count(), s_uc->expected_members);
-#if CONFIG_BT_VCP_VOL_CTLR && CONFIG_BT_CAP_COMMANDER
-        bt_audio_le_vcp_ctlr_discover(conn->handle);
-#endif
         bt_audio_le_uc_on_members_complete();
         bt_audio_le_csip_coordinator_search_update();
         bt_audio_le_uc_peer_discovery_done();
@@ -2469,10 +2590,30 @@ static void bt_audio_le_uc_supp_ctx_cb(esp_ble_conn_t *conn, esp_ble_audio_conte
 static void bt_audio_le_uc_discover_cb(esp_ble_conn_t *conn, int err, esp_ble_audio_dir_t dir)
 {
     if (!bt_audio_le_uc_lock()) {
+        if (conn && dir == ESP_BLE_AUDIO_DIR_SINK) {
+            bt_audio_le_remote_capability_update(conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_BAP_UNICAST_SERVER,
+                                                 ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED, ESP_ERR_INVALID_STATE);
+            bt_audio_le_profile_discovery_complete(conn->handle,
+                                                   BT_AUDIO_LE_UC_DISCOVERY_CAPABILITIES,
+                                                   ESP_ERR_INVALID_STATE);
+        }
         return;
     }
     bt_audio_le_uc_discover_cb_impl(conn, err, dir);
+    uc_peer_t *peer = conn ? bt_audio_le_uc_peer_by_handle(conn->handle) : NULL;
+    bool available = peer && peer->ase_ready;
     bt_audio_le_uc_unlock();
+    if (conn && dir == ESP_BLE_AUDIO_DIR_SINK) {
+        bt_audio_le_remote_capability_update(
+            conn->handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_BAP_UNICAST_SERVER,
+            err       ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED :
+            available ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_AVAILABLE :
+                      ESP_BT_AUDIO_LE_CAPABILITY_STATE_UNAVAILABLE,
+            err);
+        bt_audio_le_profile_discovery_complete(conn->handle,
+                                               BT_AUDIO_LE_UC_DISCOVERY_CAPABILITIES,
+                                               ESP_OK);
+    }
 }
 
 static esp_ble_audio_bap_unicast_client_cb_t s_bap_cb = {
@@ -2491,56 +2632,63 @@ static void bt_audio_le_uc_state_timeout_impl(void *arg)
     }
 
     switch (s_uc->state) {
-    case UC_STATE_DISCOVERING:
-        ESP_LOGE(TAG, "CAP/BAP discovery timed out");
-        if (s_uc->discovering_handle != BT_AUDIO_LE_UC_INVALID_HANDLE) {
-            uc_peer_t *peer = bt_audio_le_uc_peer_by_handle(s_uc->discovering_handle);
-            if (peer) {
-                bt_audio_le_uc_peer_reset(peer);
+        case UC_STATE_DISCOVERING: {
+            ESP_LOGE(TAG, "CAP/BAP discovery timed out");
+            uint16_t timed_out_handle = s_uc->discovering_handle;
+            if (s_uc->discovering_handle != BT_AUDIO_LE_UC_INVALID_HANDLE) {
+                uc_peer_t *peer = bt_audio_le_uc_peer_by_handle(s_uc->discovering_handle);
+                if (peer) {
+                    bt_audio_le_uc_peer_reset(peer);
+                }
             }
-        }
-        s_uc->discovering_handle = BT_AUDIO_LE_UC_INVALID_HANDLE;
-        if (s_uc->discover_pending > 0) {
-            s_uc->discover_pending--;
-        }
-        bt_audio_le_uc_drain_pending();
-        if (s_uc->discovering_handle != BT_AUDIO_LE_UC_INVALID_HANDLE) {
+            s_uc->discovering_handle = BT_AUDIO_LE_UC_INVALID_HANDLE;
+            if (s_uc->discover_pending > 0) {
+                s_uc->discover_pending--;
+            }
+            bt_audio_le_uc_drain_pending();
+            if (s_uc->discovering_handle != BT_AUDIO_LE_UC_INVALID_HANDLE) {
+                break;
+            }
+            if (bt_audio_le_uc_ready_count() == 0 && !bt_audio_le_uc_any_stream_live()) {
+                s_uc->start_requested = false;
+                bt_audio_le_uc_set_state(UC_STATE_IDLE);
+            } else {
+                bt_audio_le_uc_maybe_start();
+            }
+            if (timed_out_handle != BT_AUDIO_LE_UC_INVALID_HANDLE) {
+                bt_audio_le_profile_discovery_complete(timed_out_handle,
+                                                       BT_AUDIO_LE_UC_DISCOVERY_CAPABILITIES,
+                                                       ESP_ERR_TIMEOUT);
+            }
             break;
         }
-        if (bt_audio_le_uc_ready_count() == 0 && !bt_audio_le_uc_any_stream_live()) {
-            s_uc->start_requested = false;
-            bt_audio_le_uc_set_state(UC_STATE_IDLE);
-        } else {
-            bt_audio_le_uc_maybe_start();
-        }
-        break;
-    case UC_STATE_SET_ASSEMBLING:
-        s_uc->context_wait_expired = true;
-        if (bt_audio_le_uc_ready_count() >= s_uc->expected_members &&
+        case UC_STATE_SET_ASSEMBLING:
+            s_uc->context_wait_expired = true;
+            if (bt_audio_le_uc_ready_count() >= s_uc->expected_members &&
                 !bt_audio_le_uc_context_pending()) {
-            return;
-        }
-        if (bt_audio_le_uc_ready_count() < s_uc->expected_members) {
-            s_uc->set_partial = true;
-            ESP_LOGW(TAG, "Set assembly timeout (SET_PARTIAL, %u/%u ready)",
-                     (unsigned)bt_audio_le_uc_ready_count(), s_uc->expected_members);
-        } else {
-            ESP_LOGW(TAG, "Audio context discovery timed out");
-        }
-        bt_audio_le_uc_maybe_start();
-        break;
-    case UC_STATE_STARTING:
-        ESP_LOGE(TAG, "CAP start timeout — cancelling");
-        s_uc->start_requested = false;
-        bt_audio_le_uc_set_state(UC_STATE_STOPPING);
-        esp_ble_audio_cap_initiator_unicast_audio_cancel();
-        bt_audio_le_uc_stop_begin();
-        break;
-    case UC_STATE_STOPPING:
-        bt_audio_le_uc_stop_progress();
-        break;
-    default:
-        break;
+                return;
+            }
+            if (bt_audio_le_uc_ready_count() < s_uc->expected_members) {
+                s_uc->set_partial = true;
+                ESP_LOGW(TAG, "Set assembly timeout (SET_PARTIAL, %u/%u ready)",
+                         (unsigned)bt_audio_le_uc_ready_count(), s_uc->expected_members);
+            } else {
+                ESP_LOGW(TAG, "Audio context discovery timed out");
+            }
+            bt_audio_le_uc_maybe_start();
+            break;
+        case UC_STATE_STARTING:
+            ESP_LOGE(TAG, "CAP start timeout — cancelling");
+            s_uc->start_requested = false;
+            bt_audio_le_uc_set_state(UC_STATE_STOPPING);
+            esp_ble_audio_cap_initiator_unicast_audio_cancel();
+            bt_audio_le_uc_stop_begin();
+            break;
+        case UC_STATE_STOPPING:
+            bt_audio_le_uc_stop_progress();
+            break;
+        default:
+            break;
     }
 }
 
@@ -2553,9 +2701,22 @@ static void bt_audio_le_uc_state_timeout(void *arg)
     bt_audio_le_uc_unlock();
 }
 
+static esp_err_t bt_audio_le_uc_discovery_start(uint16_t conn_handle,
+                                                void *user_ctx)
+{
+    if (!bt_audio_le_csip_coordinator_scan_connect_is_current(conn_handle)) {
+        ESP_LOGW(TAG, "Ignoring stale coordinated-set connect on handle %u", conn_handle);
+        bt_audio_le_csip_coordinator_forget_scan_connect(conn_handle);
+        esp_bt_hub_le_disconnect(conn_handle, BT_AUDIO_LE_UC_REMOTE_USER_TERM);
+        return ESP_ERR_INVALID_STATE;
+    }
+    return bt_audio_le_unicast_client_add_member(conn_handle);
+}
+
 esp_err_t bt_audio_le_unicast_client_init(const esp_bt_audio_le_cfg_t *cfg)
 {
     esp_err_t ret = ESP_OK;
+    esp_err_t cleanup_ret;
 
     ESP_RETURN_ON_FALSE(cfg, ESP_ERR_INVALID_ARG, TAG, "LE configuration is NULL");
     ESP_RETURN_ON_FALSE(!s_uc, ESP_ERR_INVALID_STATE, TAG, "Already initialized");
@@ -2568,6 +2729,10 @@ esp_err_t bt_audio_le_unicast_client_init(const esp_bt_audio_le_cfg_t *cfg)
                  max_members, BT_AUDIO_LE_UC_DEFAULT_MAX_MEMBERS);
         max_members = BT_AUDIO_LE_UC_DEFAULT_MAX_MEMBERS;
     }
+
+#if CONFIG_BT_MCS
+    ESP_RETURN_ON_ERROR(bt_audio_le_uc_mcs_server_init(), TAG, "Failed to init MCS server");
+#endif  /* CONFIG_BT_MCS */
 
     s_uc = heap_caps_calloc_prefer(1, sizeof(*s_uc), 2,
                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
@@ -2590,12 +2755,7 @@ esp_err_t bt_audio_le_unicast_client_init(const esp_bt_audio_le_cfg_t *cfg)
     }
     s_uc->discovering_handle = BT_AUDIO_LE_UC_INVALID_HANDLE;
 
-    ret = bt_audio_le_tx_group_create("uc_tx", &s_uc->tx_group);
-    if (ret != ESP_OK) {
-        goto fail;
-    }
-    ret = bt_audio_le_tx_group_set_task_cfg(s_uc->tx_group, cfg->src_send_task_core_id,
-                                            cfg->src_send_task_prio, cfg->src_send_task_stack_size);
+    ret = bt_audio_le_tx_sync_create("uc_tx", &s_uc->tx_sync);
     if (ret != ESP_OK) {
         goto fail;
     }
@@ -2615,7 +2775,7 @@ esp_err_t bt_audio_le_unicast_client_init(const esp_bt_audio_le_cfg_t *cfg)
         bt_audio_le_stream_set_released_cb(s_uc->sink_streams[i],
                                            bt_audio_le_uc_stream_released,
                                            (void *)(uintptr_t)i);
-        ret = bt_audio_le_tx_group_add(s_uc->tx_group, s_uc->sink_streams[i]);
+        ret = bt_audio_le_tx_sync_add(s_uc->tx_sync, s_uc->sink_streams[i]);
         if (ret != ESP_OK) {
             goto fail;
         }
@@ -2656,20 +2816,49 @@ esp_err_t bt_audio_le_unicast_client_init(const esp_bt_audio_le_cfg_t *cfg)
         goto fail;
     }
 
+    bt_audio_le_discovery_entry_t discovery = {
+        .capabilities = BT_AUDIO_LE_UC_DISCOVERY_CAPABILITIES,
+        .priority = BT_AUDIO_LE_DISCOVERY_PRIORITY_UNICAST,
+        .start = bt_audio_le_uc_discovery_start,
+    };
+    if (cfg->user_case == ESP_BT_AUDIO_LE_USER_CASE_TMAP) {
+#if CONFIG_BT_TMAP
+        discovery.required_capabilities = ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_TMAP;
+        discovery.required_tmap_roles = ESP_BLE_AUDIO_TMAP_ROLE_UMR;
+#else
+        ret = ESP_ERR_NOT_SUPPORTED;
+        goto fail;
+#endif  /* CONFIG_BT_TMAP */
+    }
+    ret = bt_audio_le_profile_discovery_register(&discovery);
+    if (ret != ESP_OK) {
+        goto fail;
+    }
+    bt_audio_le_event_callbacks_t callbacks = {
+        .on_gap_event = bt_audio_le_unicast_client_gap_hook,
+    };
+    ret = bt_audio_le_event_subscribe(&callbacks, NULL);
+    if (ret != ESP_OK) {
+        goto fail;
+    }
+
     bt_audio_le_uc_set_state(UC_STATE_IDLE);
     ESP_LOGI(TAG, "Unicast client init: up to %u member(s), %u CIS; layout comes from discovery",
              s_uc->peer_count, (unsigned)BT_AUDIO_LE_UC_MAX_CIS);
     return ESP_OK;
 
 fail:
-    bt_audio_le_unicast_client_deinit();
+    cleanup_ret = bt_audio_le_unicast_client_deinit();
+    if (cleanup_ret != ESP_OK) {
+        ESP_LOGE(TAG, "Unicast client init rollback failed: %s", esp_err_to_name(cleanup_ret));
+    }
     return ret;
 }
 
-void bt_audio_le_unicast_client_deinit(void)
+esp_err_t bt_audio_le_unicast_client_deinit(void)
 {
     if (!s_uc) {
-        return;
+        return ESP_OK;
     }
 
     if (s_uc->mutex) {
@@ -2687,15 +2876,16 @@ void bt_audio_le_unicast_client_deinit(void)
     if (s_uc->state == UC_STATE_STARTING || s_uc->state == UC_STATE_STOPPING) {
         esp_ble_audio_cap_initiator_unicast_audio_cancel();
     }
-    if (!bt_audio_le_uc_groups_delete()) {
-        ESP_LOGE(TAG, "Aborting unicast client deinit: CAP group still referenced; "
-                 "local streams are kept to avoid dangling stack pointers");
+    esp_err_t err = bt_audio_le_uc_groups_delete();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Delete unicast group failed: %s; local state retained for retry",
+                 esp_err_to_name(err));
         if (s_uc->mutex) {
             xSemaphoreTakeRecursive(s_uc->mutex, portMAX_DELAY);
             s_uc->destroying = false;
             xSemaphoreGiveRecursive(s_uc->mutex);
         }
-        return;
+        return err;
     }
     bt_audio_le_csip_coordinator_deinit();
 
@@ -2711,19 +2901,23 @@ void bt_audio_le_unicast_client_deinit(void)
     if (s_uc->secondary_timer) {
         esp_timer_delete(s_uc->secondary_timer);
     }
-    bt_audio_le_tx_group_destroy(s_uc->tx_group);
-    s_uc->tx_group = NULL;
     for (size_t i = 0; i < ARRAY_SIZE(s_uc->sink_streams); i++) {
         bt_audio_le_stream_destroy(s_uc->sink_streams[i]);
         s_uc->sink_streams[i] = NULL;
     }
+    bt_audio_le_tx_sync_destroy(s_uc->tx_sync);
+    s_uc->tx_sync = NULL;
     if (s_uc->mutex) {
         vSemaphoreDelete(s_uc->mutex);
         s_uc->mutex = NULL;
     }
     heap_caps_free(s_uc);
     s_uc = NULL;
+#if CONFIG_BT_MCS
+    bt_audio_le_uc_mcs_server_reset();
+#endif  /* CONFIG_BT_MCS */
     ESP_LOGI(TAG, "Deinitialized");
+    return ESP_OK;
 }
 
 static esp_err_t bt_audio_le_unicast_client_start_impl(uint16_t conn_handle)

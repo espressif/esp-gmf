@@ -5,6 +5,7 @@
  * See LICENSE file for details.
  */
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -18,6 +19,8 @@
 
 #include "esp_ble_audio_cap_api.h"
 #include "esp_ble_audio_vcp_api.h"
+
+#include "bt_audio_le.h"
 
 #include "bt_audio_le_unicast_client.h"
 #include "bt_audio_le_vcp_ctlr.h"
@@ -562,18 +565,30 @@ static void vcs_discover_cb(esp_ble_audio_vcp_vol_ctlr_t *vol_ctlr, int err,
         return;
     }
 
+    handle = slot->conn_handle;
+
     if (err) {
-        ESP_LOGE(TAG, "VCP discovery failed on handle %u, err %d", slot->conn_handle, err);
+        ESP_LOGE(TAG, "VCP discovery failed on handle %u, err %d", handle, err);
         slot->ctlr = NULL;
         slot->disc_state = BT_AUDIO_LE_VCP_DISC_FAILED;
         vcp_unlock();
+        bool unavailable = err == -ENOENT || err == -ENODATA;
+        bt_audio_le_remote_capability_update(handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_VCS_SERVER,
+                                             unavailable ? ESP_BT_AUDIO_LE_CAPABILITY_STATE_UNAVAILABLE :
+                                                         ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED,
+                                             unavailable ? 0 : err);
+        bt_audio_le_profile_discovery_complete(
+            handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_VCS_SERVER, ESP_OK);
         return;
     }
 
     slot->disc_state = BT_AUDIO_LE_VCP_DISC_READY;
-    handle = slot->conn_handle;
     ESP_LOGI(TAG, "VCP discovered handle %u", handle);
     vcp_unlock();
+    bt_audio_le_remote_capability_update(handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_VCS_SERVER,
+                                         ESP_BT_AUDIO_LE_CAPABILITY_STATE_AVAILABLE, 0);
+    bt_audio_le_profile_discovery_complete(
+        handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_VCS_SERVER, ESP_OK);
 
     read_ret = esp_ble_audio_vcp_vol_ctlr_read_state(vol_ctlr);
     if (read_ret != ESP_OK) {
@@ -728,6 +743,12 @@ static const esp_ble_audio_cap_commander_cb_t s_cap_commander_cbs = {
     .volume_mute_changed = volume_mute_changed_cb,
 };
 
+static esp_err_t bt_audio_le_vcp_discovery_start(uint16_t conn_handle,
+                                                 void *user_ctx)
+{
+    return bt_audio_le_vcp_ctlr_discover(conn_handle);
+}
+
 esp_err_t bt_audio_le_vcp_ctlr_init(uint8_t max_members)
 {
     esp_err_t ret;
@@ -794,6 +815,19 @@ esp_err_t bt_audio_le_vcp_ctlr_init(uint8_t max_members)
         goto fail;
     }
     s_vcp->vol_ops_installed = true;
+
+    bt_audio_le_discovery_entry_t discovery = {
+        .capabilities = ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_VCS_SERVER,
+        .required_capabilities = ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_BAP_UNICAST_SERVER,
+        .priority = BT_AUDIO_LE_DISCOVERY_PRIORITY_VCS,
+        .start = bt_audio_le_vcp_discovery_start,
+    };
+    ret = bt_audio_le_profile_discovery_register(&discovery);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Init VCP controller failed: register discovery failed: %s",
+                 esp_err_to_name(ret));
+        goto fail;
+    }
 
     ESP_LOGI(TAG, "VCP volume controller initialized");
     return ESP_OK;
@@ -872,6 +906,8 @@ esp_err_t bt_audio_le_vcp_ctlr_discover(uint16_t conn_handle)
         ESP_LOGE(TAG, "VCP discover failed handle %u: %s", conn_handle, esp_err_to_name(err));
         memset(slot, 0, sizeof(*slot));
         vcp_unlock();
+        bt_audio_le_remote_capability_update(conn_handle, ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_VCS_SERVER,
+                                             ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED, err);
         return err;
     }
     if (slot->disc_state == BT_AUDIO_LE_VCP_DISC_PENDING && slot->ctlr == NULL) {

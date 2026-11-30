@@ -30,10 +30,10 @@ In addition, `esp_bt_audio` provides flexible data access methods:
   - **CAP Initiator / BAP Unicast Client**: discover remote Sink ASEs and stream mono or CSIP-coordinated stereo media as a TMAP UMS initiator
   - **BAP Broadcast Source/Sink**: send or receive LC3 broadcast audio streams
   - **Scan Delegator**: accept broadcast assistant requests for broadcast discovery and synchronization
-  - **TMAP support**: configure telephony and media role combinations, such as CT, UMR, UMS, BMR, and BMS
+  - **TMAP support**: configure CT, UMR, UMS, BMR, and BMS role combinations; UMR must be configured with BMR, while CG is rejected until a TBS (Call Control) Server is available
   - **VCP/MCP/MICP/CCP/CSIP**: volume, media control, microphone, call control, and coordinated-set support
 - **Event callback model** (`esp_bt_audio_event_cb_t`)
-  - connection/discovery state, device discovery
+  - connection state. Classic inquiry and LE Audio advertisements are parsed from the host GAP callback
   - stream allocation/start/stop/release
   - media control commands, playback status/metadata
   - absolute/relative volume events
@@ -43,6 +43,7 @@ In addition, `esp_bt_audio` provides flexible data access methods:
   - query codec info, direction, context
   - query ISO interval for LE Audio streams (`esp_bt_audio_stream_get_iso_interval`)
   - acquire/release read and write packets
+  - retain/release stream references when a handle must outlive its event callback
 - **Optional ESP-GMF integration**
   - `esp_gmf_io_bt` connects a Bluetooth stream to a GMF pipeline
 
@@ -83,7 +84,6 @@ flowchart TB
 | `esp_bt_audio.h` | module init/deinit + event callback wiring |
 | `esp_bt_audio_event.h` | event IDs and event payload structures |
 | `esp_bt_audio_defs.h` | roles (A2DP/HFP/AVRCP), basic enums/defs |
-| `esp_bt_audio_host.h` | host configuration structures (Bluedroid/NimBLE) |
 | `esp_bt_audio_classic.h` | Classic discovery/connect/scan-mode helpers (Bluedroid) |
 | `esp_bt_audio_le.h` | LE Audio scan/connect/disconnect and broadcast sync helpers (NimBLE) |
 | `esp_bt_audio_stream.h` | stream abstraction: codec info, direction/context, packet APIs |
@@ -101,9 +101,11 @@ flowchart TB
 
 | Event | Payload type (`event_data`) | Typical use |
 |-------|-----------------------------|-------------|
-| `ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG` | `esp_bt_audio_event_connection_st_t` | update connected device / scan policy |
-| `ESP_BT_AUDIO_EVENT_DISCOVERY_STATE_CHG` | `esp_bt_audio_event_discovery_st_t` | discovery workflow |
-| `ESP_BT_AUDIO_EVENT_DEVICE_DISCOVERED` | `esp_bt_audio_event_device_discovered_t` | list candidates / auto-connect |
+| `ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG` | `esp_bt_audio_event_classic_profile_st_t` | track A2DP/HFP/AVRCP/PBAP independently |
+| `ESP_BT_AUDIO_EVENT_LE_PEER_STATE_CHG` | `esp_bt_audio_event_le_peer_st_t` | track LE ACL and security lifecycle |
+| `ESP_BT_AUDIO_EVENT_LE_SERVICE_DISCOVERY_STATE_CHG` | `esp_bt_audio_event_le_service_discovery_st_t` | track the GATT service discovery procedure |
+| `ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITY_STATE_CHG` | `esp_bt_audio_event_le_remote_capability_st_t` | track each remote LE Audio service/role capability |
+| `ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITIES_COMPLETE` | `esp_bt_audio_le_remote_capability_snapshot_t` | consume the aggregate remote capability result |
 | `ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG` | `esp_bt_audio_event_stream_st_t` | bind pipelines, start/stop processing |
 | `ESP_BT_AUDIO_EVENT_MEDIA_CTRL_CMD` | `esp_bt_audio_event_media_ctrl_t` | remote play/pause/next/prev |
 | `ESP_BT_AUDIO_EVENT_PLAYBACK_STATUS_CHG` | `esp_bt_audio_event_playback_st_t` | play status / position |
@@ -130,7 +132,7 @@ sequenceDiagram
   App->>BT: esp_bt_audio_init(roles + event_cb)
   App->>Host: discovery/connect helpers (optional)
   Host-->>BT: connection events
-  BT-->>App: ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG
+  BT-->>App: ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG
   App->>BT: esp_bt_audio_media_start(A2DP_SRC)
   BT->>Host: start send
   Host-->>BT: start success
@@ -151,7 +153,7 @@ sequenceDiagram
   participant Host as Bluetooth host
   App->>BT: esp_bt_audio_init(roles + event_cb)
   Host-->>BT: connection events
-  BT-->>App: ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG
+  BT-->>App: ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG
   Host-->>BT: stream open (remote source started)
   BT-->>App: ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG (ALLOCATED)
   App->>App: configure decoder
@@ -180,8 +182,9 @@ stateDiagram-v2
   [*] --> ALLOCATED: stream created
   ALLOCATED --> STARTED: audio becomes active
   STARTED --> STOPPED: audio becomes inactive
-  STOPPED --> RELEASED: cleanup and destroy
-  RELEASED --> [*]
+  STOPPED --> RELEASED: transport resources released
+  RELEASED --> ALLOCATED: reusable LE stream reconfigured
+  RELEASED --> [*]: Classic profile owner released
 ```
 
 Notes:
@@ -189,7 +192,14 @@ Notes:
 - **ALLOCATED**: query codec/dir/context, allocate codec resources, and finish required initialization
 - **STARTED**: start the encode/decode process (begin processing audio data)
 - **STOPPED**: stop the encode/decode process
-- **RELEASED**: free resources and finalize cleanup
+- **RELEASED**: detach application resources. Classic streams close and are freed after their last retained
+  reference is released; LE streams can be reused after a normal BAP release and close only during profile teardown.
+  Teardown reports final STOPPED/RELEASED cleanup states when the current LE allocation was not already released.
+
+The `stream_handle` in a stream-state event is borrowed and is guaranteed to remain valid only while the callback
+runs. Call `esp_bt_audio_stream_retain()` inside the callback before storing it or passing it to asynchronous work,
+then call `esp_bt_audio_stream_release()` when that owner is done. `esp_gmf_io_bt_set_stream()` performs this
+retain/release ownership transfer for its binding automatically.
 
 #### Typical data flows
 
@@ -223,7 +233,7 @@ flowchart LR
 
 ### Requirements
 
-- **ESP-IDF**: `>= 5.5` (see `idf_component.yml`)
+- **ESP-IDF**: `>= 5.5` (see `idf_component.yml`); LE Audio requires `>= 6.1.1`
 
 ### Integrate into project
 
@@ -275,24 +285,25 @@ For a BAP Broadcast Source, `esp_bt_audio_le_bsrc_cfg_t` requires `stream_num` s
 Typical initialization flow:
 
 1. Initialize NVS (Bluetooth uses it)
-2. Initialize and enable the BT controller (`esp_bt_controller_init` / `enable`)
-3. Prepare host config (`esp_bt_audio_host_bluedroid_cfg_t` for Classic, `esp_bt_audio_host_nimble_cfg_t` for LE Audio)
-4. Call `esp_bt_audio_init()` with Classic and/or LE roles plus the event callback
+2. Call `esp_bt_hub_init()` with the device name, automatic pairing option, and controller configuration
+3. Call `esp_bt_audio_init()` with Classic and/or LE roles plus the event callback
 
 Minimal example skeleton:
 
 ```c
 #include "esp_bt_audio.h"
-#include "esp_bt_audio_host.h"
+#include "esp_bt_hub.h"
 
 static void bt_audio_event_cb(esp_bt_audio_event_t event, void *event_data, void *user_data);
 
 void init_bt_audio(void)
 {
-    esp_bt_audio_host_bluedroid_cfg_t host_cfg = ESP_BT_AUDIO_HOST_BLUEDROID_CFG_DEFAULT();
+    esp_bt_hub_config_t host_cfg = ESP_BT_HUB_CONFIG_DEFAULT();
+
+    snprintf(host_cfg.device_name, sizeof(host_cfg.device_name), "ESP-BT-Audio");
+    ESP_ERROR_CHECK(esp_bt_hub_init(&host_cfg));
 
     esp_bt_audio_config_t cfg = {
-        .host_config = &host_cfg,
         .event_cb = bt_audio_event_cb,
         .event_user_ctx = NULL,
         .classic.roles = ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SNK | ESP_BT_AUDIO_CLASSIC_ROLE_AVRC_TG,
@@ -304,7 +315,13 @@ void init_bt_audio(void)
 
 ### Event handling
 
-The application registers an event callback (`event_cb`) at init. Connection state, discovery, stream lifecycle, playback control commands, metadata, and volume are all reported through this callback. In the callback, branch on `event`, cast `event_data` to the corresponding type, and handle as needed.
+The application registers an event callback (`event_cb`) at init. Classic profile state, LE peer and capability state, stream lifecycle, playback control commands, metadata, and volume are reported through this callback. A Classic profile connection is distinct from an LE ACL or security transition. LE GATT service discovery has its own procedure state. Remote capabilities describe the peer endpoint, for example a remote MCS server discovered by the local MCC. An available TMAP capability carries the peer role mask in `data.tmap.roles`; capability-specific union data is otherwise ignored. The final aggregate snapshot can also be queried with `esp_bt_audio_le_get_remote_capabilities()`. Device discovery is a host GAP subscription: `esp_bt_hub_classic_inquiry_result_parse()` fills a Classic inquiry result. For an LE Audio advertisement, call `esp_bt_hub_le_adv_report_parse()` and then `esp_bt_audio_le_adv_report_parse()`. In the callback, branch on `event`, cast `event_data` to the corresponding type, and handle as needed. The callback runs synchronously in the context that reports the event; there is no dedicated event-dispatch task. Return promptly, and do not block or call APIs that may wait on the same Bluetooth host or profile task. `event_data` and any memory referenced by it are valid only until the callback returns; deep-copy ordinary payloads before queuing them. For a stream handle, retain the handle during the callback and release it after the asynchronous consumer is finished.
+
+Remote capability identifiers name the peer role: CAP Acceptor, BAP Unicast Server, CSIS Set Member, VCS Server, MCS Server, or TBS Server. Thus local VCC, MCC, and Call Control Client discovery is reported as remote VCS, MCS, and TBS server capability respectively.
+
+LE Audio client roles register their profile discovery operation during initialization. After a peer is secured and the host GATT database is ready, the component runs the registered operations in dependency order. TMAP precedes CAP/BAP, VCS requires a discovered BAP Unicast Server, and TBS/MCS run afterward. Operations are serialized across peers and have a completion timeout; optional or inapplicable services are reported as unavailable, and capabilities not attempted because a required capability or TMAP role was missing are reported as skipped, without blocking later operations.
+
+A2DP and HFP report connecting, connected, disconnecting, and disconnected states. AVRCP and PBAP report connected and disconnected only because their backends do not expose intermediate transitions.
 
 Example skeleton for `bt_audio_event_cb` (implement each case as needed):
 
@@ -312,19 +329,29 @@ Example skeleton for `bt_audio_event_cb` (implement each case as needed):
 static void bt_audio_event_cb(esp_bt_audio_event_t event, void *event_data, void *user_data)
 {
     switch (event) {
-    case ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG: {
-        // esp_bt_audio_event_connection_st_t *st = event_data;
-        // Update UI/logic or scan policy (connectable/discoverable) from connection state
+    case ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG: {
+        // esp_bt_audio_event_classic_profile_st_t *st = event_data;
+        // Track the connection state of st->role independently
         break;
     }
-    case ESP_BT_AUDIO_EVENT_DISCOVERY_STATE_CHG: {
-        // esp_bt_audio_event_discovery_st_t *st = event_data;
-        // Discovery started/stopped; drive discovery flow with device list
+    case ESP_BT_AUDIO_EVENT_LE_PEER_STATE_CHG: {
+        // esp_bt_audio_event_le_peer_st_t *st = event_data;
+        // Distinguish ACL_CONNECTED, SECURED, DISCONNECTED, and FAILED
         break;
     }
-    case ESP_BT_AUDIO_EVENT_DEVICE_DISCOVERED: {
-        // esp_bt_audio_event_device_discovered_t *dev = event_data;
-        // Add device to list or initiate connection per policy
+    case ESP_BT_AUDIO_EVENT_LE_SERVICE_DISCOVERY_STATE_CHG: {
+        // esp_bt_audio_event_le_service_discovery_st_t *st = event_data;
+        // Track DISCOVERING, RESOLVED, or FAILED GATT service discovery
+        break;
+    }
+    case ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITY_STATE_CHG: {
+        // esp_bt_audio_event_le_remote_capability_st_t *st = event_data;
+        // For an available TMAP capability, read st->data.tmap.roles
+        break;
+    }
+    case ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITIES_COMPLETE: {
+        // esp_bt_audio_le_remote_capability_snapshot_t *snapshot = event_data;
+        // Inspect the attempted, available, unavailable, failed, and skipped masks
         break;
     }
     case ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG: {
@@ -445,17 +472,13 @@ esp_gmf_pool_new_pipeline(pool, "io_file", el, sizeof(el) / sizeof(char *), "io_
 
 ### Classic helper APIs
 
-When Classic + Bluedroid are enabled, `esp_bt_audio_classic.h` provides helper operations such as:
-
-- discovery start/stop
-- connect/disconnect by role + device address
-- set scan mode (connectable/discoverable)
+`esp_bt_audio_classic.h` connects and disconnects a Classic audio role. Inquiry, discoverability, and scan mode belong to `esp_bt_hub`. The audio component no longer sets Classic connectable or discoverable mode. The application must vote with `esp_bt_hub_classic_scan_mode_set()`. If it does not vote connectable, an A2DP sink or HFP device is not connectable.
 
 ### LE Audio helper APIs
 
-When LE Audio + NimBLE are enabled, `esp_bt_audio_le.h` provides helper operations such as:
+When LE Audio is enabled, `esp_bt_audio_le.h` provides helper operations such as:
 
-- start/stop LE scan (`esp_bt_audio_le_scan_start`, `esp_bt_audio_le_scan_stop`)
+- start/stop an LE Audio scan (`esp_bt_audio_le_scan_start`, `esp_bt_audio_le_scan_stop`). Generic LE scan and the bond database are `esp_bt_hub_le_scan_start()` and `esp_bt_hub_le_bond_count()`
 - connect/disconnect LE ACL links (`esp_bt_audio_le_connect`, `esp_bt_audio_le_disconnect`)
 - synchronize to or terminate synchronization with broadcast audio (`esp_bt_audio_le_broadcast_sync`, `esp_bt_audio_le_pa_sync_terminate`)
 

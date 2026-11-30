@@ -1,4 +1,4 @@
-version: "1.2.0"
+version: "1.3.0"
 description: Espressif Bluetooth Audio Module for Classic and LE Audio
 url: https://github.com/espressif/esp-gmf/tree/main/packages/esp_bt_audio
 documentation: "https://github.com/espressif/esp-gmf/blob/main/packages/esp_bt_audio/README.md"
@@ -17,6 +17,9 @@ tags:
 
 dependencies:
   idf : ">=5.5"
+  espressif/esp_bt_hub:
+    require: "public"
+    version: "~0.1"
   espressif/esp_audio_codec:
     require: "public"
     version: "~2.6"

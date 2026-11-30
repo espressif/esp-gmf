@@ -5,8 +5,12 @@
  * See LICENSE file for details.
  */
 
+#include <stdint.h>
 #include <string.h>
 #include <strings.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "esp_err.h"
 #include "esp_check.h"
@@ -15,26 +19,28 @@
 
 #include "esp_bt_audio_event.h"
 #include "esp_bt_audio_pb.h"
-#include "bt_audio_evt_dispatcher.h"
-#include "bt_audio_ops.h"
+#include "bt_audio_pbac.h"
+#include "bt_audio_event_notify.h"
+
+#define PBAC_VCARD_BEGIN_MARKER  "BEGIN:VCARD"
+#define PBAC_VCARD_END_MARKER    "END:VCARD"
+#define PBAC_VCARD_BEGIN_LEN     (sizeof(PBAC_VCARD_BEGIN_MARKER) - 1)
+#define PBAC_VCARD_END_LEN       (sizeof(PBAC_VCARD_END_MARKER) - 1)
+#define PBAC_PENDING_MAX_BYTES   (64 * 1024)
+#define PBAC_PENDING_CAP_MIN     (32)
 
 /**
  * @brief  PBAC profile context
  */
 typedef struct {
-    esp_pbac_conn_hdl_t  conn_handle;  /*!< PBAC connection handle */
+    esp_pbac_conn_hdl_t  conn_handle;   /*!< PBAC connection handle */
+    bool                 pull_active;   /*!< True while a pull is in progress */
+    uint32_t             pending_gen;   /*!< Incremented when pending storage is released */
+    char                *pending;       /*!< Incomplete vCard or split marker suffix */
+    size_t               pending_len;   /*!< Valid bytes stored in pending */
+    size_t               pending_cap;   /*!< Allocated size of pending including the NUL */
+    SemaphoreHandle_t    pending_lock;  /*!< Guards pending and the pull claim between profile and application tasks */
 } pbac_ctx_t;
-
-/**
- * @brief  vCard iterator
- */
-typedef struct {
-    char   *data;       /*!< vCard data */
-    size_t  len;        /*!< vCard data length */
-    size_t  pos;        /*!< vCard position */
-    char   *vcard_end;  /*!< vCard end */
-    char    saved;      /*!< Saved character */
-} vcard_iter_t;
 
 static const char *TAG = "BT_AUD_PBAC";
 static pbac_ctx_t *pbac_ctx = NULL;
@@ -130,72 +136,13 @@ static inline size_t find_vcard_marker(const char *buf, size_t len, const char *
     return len;
 }
 
-static inline void vcard_iter_init(vcard_iter_t *iter, char *data, size_t len)
-{
-    if (!iter) {
-        return;
-    }
-    iter->data = data;
-    iter->len = len;
-    iter->pos = 0;
-    iter->vcard_end = NULL;
-    iter->saved = '\0';
-}
-
-static esp_err_t vcard_iter_next(vcard_iter_t *iter, char **vcard_start)
-{
-    if (!iter || !vcard_start) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (iter->vcard_end) {
-        *iter->vcard_end = iter->saved;
-        iter->vcard_end = NULL;
-    }
-    if (iter->pos >= iter->len) {
-        return ESP_ERR_NOT_FOUND;
-    }
-    const char *marker_begin = "BEGIN:VCARD";
-    const size_t marker_begin_len = 11;
-    size_t off = find_vcard_marker(iter->data + iter->pos, iter->len - iter->pos, marker_begin, marker_begin_len);
-    if (off >= iter->len - iter->pos) {
-        return ESP_ERR_NOT_FOUND;
-    }
-    char *start = iter->data + iter->pos + off;
-    const char *marker_end = "END:VCARD";
-    const size_t marker_end_len = 9;
-    size_t end_off = find_vcard_marker(start, iter->len - (size_t)(start - iter->data), marker_end, marker_end_len);
-    if (end_off >= iter->len - (size_t)(start - iter->data)) {
-        return ESP_ERR_NOT_FOUND;
-    }
-    char *end_line = start + end_off + marker_end_len;
-    if (end_line >= iter->data + iter->len) {
-        iter->saved = '\0';
-        iter->vcard_end = NULL;
-        iter->pos = iter->len;
-    } else {
-        iter->saved = *end_line;
-        *end_line = '\0';
-        iter->vcard_end = end_line;
-        iter->pos = (size_t)(end_line - iter->data) + 1;
-        while (iter->pos < iter->len) {
-            char c = iter->data[iter->pos];
-            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
-                break;
-            }
-            iter->pos++;
-        }
-    }
-    *vcard_start = start;
-    return ESP_OK;
-}
-
 static esp_err_t vcard_parse(char *str, esp_bt_audio_pb_history_t *history)
 {
     ESP_RETURN_ON_FALSE(str && history, ESP_ERR_INVALID_ARG, "BT_AUD_PBAC", "null argument");
 
     vcard_unfold(str);
 
-    if (strncasecmp(str, "BEGIN:VCARD", 11) != 0) {
+    if (strncasecmp(str, PBAC_VCARD_BEGIN_MARKER, PBAC_VCARD_BEGIN_LEN) != 0) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -357,20 +304,276 @@ static esp_err_t vcard_parse(char *str, esp_bt_audio_pb_history_t *history)
     return ESP_OK;
 }
 
+/* Caller must hold pending_lock. */
+static void pbac_pending_free(pbac_ctx_t *ctx)
+{
+    if (ctx->pending) {
+        heap_caps_free(ctx->pending);
+        ctx->pending = NULL;
+    }
+    ctx->pending_len = 0;
+    ctx->pending_cap = 0;
+    ctx->pending_gen++;
+}
+
+static void pbac_pending_reset(pbac_ctx_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    xSemaphoreTake(ctx->pending_lock, portMAX_DELAY);
+    pbac_pending_free(ctx);
+    xSemaphoreGive(ctx->pending_lock);
+}
+
+static size_t pbac_pending_next_cap(size_t cap, size_t need)
+{
+    if (cap < PBAC_PENDING_CAP_MIN) {
+        cap = PBAC_PENDING_CAP_MIN;
+    }
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2) {
+            return need;
+        }
+        cap *= 2;
+    }
+    return cap;
+}
+
+static esp_err_t pbac_pending_append(pbac_ctx_t *ctx, const uint8_t *data, size_t len)
+{
+    esp_err_t ret = ESP_OK;
+    size_t need;
+    size_t cap;
+    char *grown;
+
+    if (len == 0) {
+        return ESP_OK;
+    }
+    if (data == NULL || len > SIZE_MAX - 1) {
+        return ESP_ERR_NO_MEM;
+    }
+    xSemaphoreTake(ctx->pending_lock, portMAX_DELAY);
+    if (ctx->pending_len > SIZE_MAX - 1 - len) {
+        ret = ESP_ERR_NO_MEM;
+        goto out;
+    }
+    need = ctx->pending_len + len + 1;
+    if (ctx->pending_len + len > PBAC_PENDING_MAX_BYTES) {
+        ret = ESP_ERR_INVALID_SIZE;
+        goto out;
+    }
+    if (need > ctx->pending_cap) {
+        cap = pbac_pending_next_cap(ctx->pending_cap, need);
+        grown = heap_caps_malloc_prefer(cap, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+        if (!grown) {
+            ret = ESP_ERR_NO_MEM;
+            goto out;
+        }
+        if (ctx->pending_len > 0) {
+            memcpy(grown, ctx->pending, ctx->pending_len);
+        }
+        heap_caps_free(ctx->pending);
+        ctx->pending = grown;
+        ctx->pending_cap = cap;
+    }
+    memcpy(ctx->pending + ctx->pending_len, data, len);
+    ctx->pending_len += len;
+    ctx->pending[ctx->pending_len] = '\0';
+out:
+    xSemaphoreGive(ctx->pending_lock);
+    return ret;
+}
+
+/* Caller must hold pending_lock. */
+static void pbac_pending_discard_front(pbac_ctx_t *ctx, size_t drop)
+{
+    size_t keep;
+
+    if (drop == 0 || ctx->pending == NULL) {
+        return;
+    }
+    if (drop >= ctx->pending_len) {
+        heap_caps_free(ctx->pending);
+        ctx->pending = NULL;
+        ctx->pending_len = 0;
+        ctx->pending_cap = 0;
+        return;
+    }
+    keep = ctx->pending_len - drop;
+    memmove(ctx->pending, ctx->pending + drop, keep);
+    ctx->pending_len = keep;
+    ctx->pending[ctx->pending_len] = '\0';
+}
+
+static size_t pbac_begin_prefix_len(const char *buf, size_t len)
+{
+    size_t max_len = PBAC_VCARD_BEGIN_LEN - 1;
+
+    if (len < max_len) {
+        max_len = len;
+    }
+    for (size_t n = max_len; n > 0; n--) {
+        if (strncasecmp(buf + len - n, PBAC_VCARD_BEGIN_MARKER, n) == 0) {
+            return n;
+        }
+    }
+    return 0;
+}
+
+static bool pbac_notify_card(pbac_ctx_t *ctx, char *card)
+{
+    uint32_t gen = ctx->pending_gen;
+    esp_bt_audio_pb_history_t history = {0};
+
+    if (vcard_parse(card, &history) == ESP_OK) {
+        if (history.timestamp) {
+            bt_audio_event_notify(ESP_BT_AUDIO_EVENT_PHONEBOOK_HISTORY, &history);
+        } else {
+            bt_audio_event_notify(ESP_BT_AUDIO_EVENT_PHONEBOOK_ENTRY, &history.entry);
+        }
+    }
+    if (history.entry.tel) {
+        heap_caps_free(history.entry.tel);
+    }
+    heap_caps_free(card);
+    if (pbac_ctx != ctx || ctx->pending_gen != gen) {
+        return false;
+    }
+    return true;
+}
+
+static void pbac_pending_consume(pbac_ctx_t *ctx, bool final)
+{
+    for (;;) {
+        size_t begin_off;
+        size_t end_rel;
+        size_t card_len;
+        size_t drop;
+        char *card = NULL;
+
+        /* The card is consumed under the lock; the user is notified outside it since a callback may re-enter. */
+        xSemaphoreTake(ctx->pending_lock, portMAX_DELAY);
+        if (pbac_ctx != ctx || ctx->pending == NULL || ctx->pending_len == 0) {
+            xSemaphoreGive(ctx->pending_lock);
+            return;
+        }
+        begin_off = find_vcard_marker(ctx->pending, ctx->pending_len,
+                                      PBAC_VCARD_BEGIN_MARKER, PBAC_VCARD_BEGIN_LEN);
+        if (begin_off >= ctx->pending_len) {
+            if (!final) {
+                size_t keep = pbac_begin_prefix_len(ctx->pending, ctx->pending_len);
+                pbac_pending_discard_front(ctx, ctx->pending_len - keep);
+            }
+            xSemaphoreGive(ctx->pending_lock);
+            return;
+        }
+        if (begin_off > 0) {
+            pbac_pending_discard_front(ctx, begin_off);
+            xSemaphoreGive(ctx->pending_lock);
+            continue;
+        }
+        end_rel = find_vcard_marker(ctx->pending + PBAC_VCARD_BEGIN_LEN,
+                                    ctx->pending_len - PBAC_VCARD_BEGIN_LEN,
+                                    PBAC_VCARD_END_MARKER, PBAC_VCARD_END_LEN);
+        if (end_rel >= ctx->pending_len - PBAC_VCARD_BEGIN_LEN) {
+            xSemaphoreGive(ctx->pending_lock);
+            return;
+        }
+        card_len = PBAC_VCARD_BEGIN_LEN + end_rel + PBAC_VCARD_END_LEN;
+        drop = card_len;
+        while (drop < ctx->pending_len) {
+            char c = ctx->pending[drop];
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+                break;
+            }
+            drop++;
+        }
+        card = heap_caps_malloc_prefer(card_len + 1, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+        if (card) {
+            memcpy(card, ctx->pending, card_len);
+            card[card_len] = '\0';
+        } else {
+            ESP_LOGW(TAG, "Phonebook entry dropped: no memory");
+        }
+        pbac_pending_discard_front(ctx, drop);
+        xSemaphoreGive(ctx->pending_lock);
+        if (!card) {
+            continue;
+        }
+        if (!pbac_notify_card(ctx, card)) {
+            return;
+        }
+    }
+}
+
+static void pbac_pull_finish(pbac_ctx_t *ctx)
+{
+    size_t dropped;
+
+    xSemaphoreTake(ctx->pending_lock, portMAX_DELAY);
+    dropped = ctx->pending_len;
+    pbac_pending_free(ctx);
+    xSemaphoreGive(ctx->pending_lock);
+    if (dropped > 0) {
+        ESP_LOGW(TAG, "Phonebook data discarded: incomplete vCard, %u bytes", (unsigned)dropped);
+    }
+    ctx->pull_active = false;
+}
+
+static esp_err_t pbac_pull_begin(const char *name, esp_pbac_pull_phone_book_app_param_t *app_param)
+{
+    esp_err_t ret;
+
+    /* Claim under the lock: a losing fetch cannot touch the pull it lost to. The post waits for the BTC queue. */
+    xSemaphoreTake(pbac_ctx->pending_lock, portMAX_DELAY);
+    if (pbac_ctx->pull_active) {
+        xSemaphoreGive(pbac_ctx->pending_lock);
+        ESP_LOGE(TAG, "Fetch failed: phonebook request in progress");
+        return ESP_ERR_INVALID_STATE;
+    }
+    pbac_pending_free(pbac_ctx);
+    pbac_ctx->pull_active = true;
+    xSemaphoreGive(pbac_ctx->pending_lock);
+
+    ret = esp_pbac_pull_phone_book(pbac_ctx->conn_handle, name, app_param);
+    if (ret != ESP_OK) {
+        pbac_ctx->pull_active = false;
+        ESP_LOGE(TAG, "Phonebook pull failed: %s", esp_err_to_name(ret));
+    }
+    return ret;
+}
+
 static void bt_app_pbac_cb(esp_pbac_event_t event, esp_pbac_param_t *param)
 {
+    if (!pbac_ctx || !param) {
+        ESP_LOGW(TAG, "PBAC callback ignored: %s", !pbac_ctx ? "not initialized" : "param is NULL");
+        return;
+    }
     switch (event) {
         case ESP_PBAC_CONNECTION_STATE_EVT: {
             ESP_LOGI(TAG, "PBAC connection state evt: state %d", param->conn_stat.connected);
             if (param->conn_stat.connected) {
                 pbac_ctx->conn_handle = param->conn_stat.handle;
-                esp_pbac_pull_phone_book_app_param_t app_param = {0};
-                app_param.include_max_list_count = 1;
-                app_param.max_list_count = 0;
-                esp_pbac_pull_phone_book(pbac_ctx->conn_handle, "telecom/pb.vcf", &app_param);
+                if (!pbac_ctx->pull_active) {
+                    esp_pbac_pull_phone_book_app_param_t app_param = {0};
+                    app_param.include_max_list_count = 1;
+                    app_param.max_list_count = 0;
+                    pbac_pull_begin("telecom/pb.vcf", &app_param);
+                }
             } else {
                 pbac_ctx->conn_handle = ESP_PBAC_INVALID_HANDLE;
+                pbac_pending_reset(pbac_ctx);
+                pbac_ctx->pull_active = false;
             }
+            esp_bt_audio_event_classic_profile_st_t conn_event = {
+                .role = ESP_BT_AUDIO_CLASSIC_ROLE_PBAP_PCE,
+                .state = param->conn_stat.connected ? ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_CONNECTED
+                                                    : ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_DISCONNECTED,
+                .reason = param->conn_stat.reason,
+            };
+            memcpy(conn_event.addr, param->conn_stat.remote_bda, ESP_BD_ADDR_LEN);
+            bt_audio_event_notify(ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG, &conn_event);
             break;
         }
         case ESP_PBAC_SET_PHONE_BOOK_RESPONSE_EVT: {
@@ -378,44 +581,67 @@ static void bt_app_pbac_cb(esp_pbac_event_t event, esp_pbac_param_t *param)
             break;
         }
         case ESP_PBAC_PULL_PHONE_BOOK_RESPONSE_EVT: {
-            if (param->pull_phone_book_rsp.result == ESP_PBAC_SUCCESS) {
-                if (param->pull_phone_book_rsp.final) {
-                    if (param->pull_phone_book_rsp.include_phone_book_size) {
-                        bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR,
-                                              ESP_BT_AUDIO_EVENT_PHONEBOOK_COUNT,
-                                              (void *)&param->pull_phone_book_rsp.phone_book_size);
+            bool final = param->pull_phone_book_rsp.final;
+            esp_pbac_status_t result = param->pull_phone_book_rsp.result;
+            uint16_t data_len = param->pull_phone_book_rsp.data_len;
+            uint8_t *data = param->pull_phone_book_rsp.data;
+            bool include_size = param->pull_phone_book_rsp.include_phone_book_size;
+            uint16_t phone_book_size = param->pull_phone_book_rsp.phone_book_size;
+            bool body_ok = true;
+
+            if (!pbac_ctx->pull_active) {
+                break;
+            }
+            if (result != ESP_PBAC_SUCCESS) {
+                ESP_LOGW(TAG, "Phonebook pull failed: result %d, %u bytes discarded",
+                         (int)result, (unsigned)pbac_ctx->pending_len);
+                pbac_pending_reset(pbac_ctx);
+                pbac_ctx->pull_active = false;
+                break;
+            }
+            if (data_len > 0) {
+                if (data == NULL) {
+                    ESP_LOGW(TAG, "Phonebook chunk ignored: data is NULL, %u pending bytes discarded",
+                             (unsigned)pbac_ctx->pending_len);
+                    pbac_pending_reset(pbac_ctx);
+                    body_ok = false;
+                } else {
+                    esp_err_t append_ret = pbac_pending_append(pbac_ctx, data, data_len);
+                    if (append_ret == ESP_ERR_INVALID_SIZE) {
+                        ESP_LOGW(TAG, "Phonebook pull discarded: pending vCard exceeds %d bytes",
+                                 PBAC_PENDING_MAX_BYTES);
+                        pbac_pending_reset(pbac_ctx);
+                        pbac_ctx->pull_active = false;
+                        break;
+                    } else if (append_ret != ESP_OK) {
+                        ESP_LOGW(TAG, "Phonebook chunk append failed: no memory, %u pending bytes discarded",
+                                 (unsigned)pbac_ctx->pending_len);
+                        pbac_pending_reset(pbac_ctx);
+                        body_ok = false;
                     }
                 }
-                if (param->pull_phone_book_rsp.data_len > 0) {
-                    size_t dlen = param->pull_phone_book_rsp.data_len;
-                    char *buf = heap_caps_calloc_prefer(1, dlen + 1, 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
-                    if (buf) {
-                        memcpy(buf, param->pull_phone_book_rsp.data, dlen);
-                        buf[dlen] = '\0';
-                        vcard_iter_t it;
-                        vcard_iter_init(&it, buf, dlen);
-                        char *vcard;
-                        while (vcard_iter_next(&it, &vcard) == ESP_OK) {
-                            esp_bt_audio_pb_history_t history = {0};
-                            if (vcard_parse(vcard, &history) != ESP_OK) {
-                                continue;
-                            }
-                            if (history.timestamp) {
-                                bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR,
-                                                      ESP_BT_AUDIO_EVENT_PHONEBOOK_HISTORY,
-                                                      (void *)&history);
-                            } else {
-                                bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR,
-                                                      ESP_BT_AUDIO_EVENT_PHONEBOOK_ENTRY,
-                                                      (void *)&history.entry);
-                            }
-                            if (history.entry.tel) {
-                                heap_caps_free(history.entry.tel);
-                            }
-                        }
-                        heap_caps_free(buf);
-                    }
+            }
+            if (final && include_size && pbac_ctx->pull_active) {
+                bt_audio_event_notify(ESP_BT_AUDIO_EVENT_PHONEBOOK_COUNT, &phone_book_size);
+                if (!pbac_ctx) {
+                    return;
                 }
+            }
+            if (!pbac_ctx->pull_active) {
+                break;
+            }
+            if (!body_ok) {
+                if (final) {
+                    pbac_ctx->pull_active = false;
+                }
+                break;
+            }
+            pbac_pending_consume(pbac_ctx, final);
+            if (!pbac_ctx) {
+                return;
+            }
+            if (final && pbac_ctx->pull_active) {
+                pbac_pull_finish(pbac_ctx);
             }
             break;
         }
@@ -459,6 +685,8 @@ esp_err_t bt_audio_pbac_disconnect(uint8_t *bda)
         return ret;
     }
     pbac_ctx->conn_handle = ESP_PBAC_INVALID_HANDLE;
+    pbac_pending_reset(pbac_ctx);
+    pbac_ctx->pull_active = false;
     ESP_LOGI(TAG, "PBAC disconnect");
     return ESP_OK;
 }
@@ -473,8 +701,12 @@ esp_err_t bt_audio_pbac_fetch(uint8_t target, uint16_t start_idx, uint16_t count
         ESP_LOGE(TAG, "PBAC not connected");
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t ret = ESP_OK;
+    if (pbac_ctx->pull_active) {
+        ESP_LOGE(TAG, "Fetch failed: phonebook request in progress");
+        return ESP_ERR_INVALID_STATE;
+    }
     esp_pbac_pull_phone_book_app_param_t app_param = {0};
+    const char *name = NULL;
     if (start_idx > 0) {
         app_param.include_list_start_offset = 1;
         app_param.list_start_offset = start_idx;
@@ -484,43 +716,48 @@ esp_err_t bt_audio_pbac_fetch(uint8_t target, uint16_t start_idx, uint16_t count
         app_param.max_list_count = count;
     }
     if (target == ESP_BT_AUDIO_PB_FETCH_TARGET_MAIN_PB) {
-        ret = esp_pbac_pull_phone_book(pbac_ctx->conn_handle, "telecom/pb.vcf", &app_param);
+        name = "telecom/pb.vcf";
     } else if (target == ESP_BT_AUDIO_PB_FETCH_TARGET_INCOMING_HISTORY) {
-        ret = esp_pbac_pull_phone_book(pbac_ctx->conn_handle, "telecom/ich.vcf", &app_param);
+        name = "telecom/ich.vcf";
     } else if (target == ESP_BT_AUDIO_PB_FETCH_TARGET_OUTGOING_HISTORY) {
-        ret = esp_pbac_pull_phone_book(pbac_ctx->conn_handle, "telecom/och.vcf", &app_param);
+        name = "telecom/och.vcf";
     } else if (target == ESP_BT_AUDIO_PB_FETCH_TARGET_MISSED_HISTORY) {
-        ret = esp_pbac_pull_phone_book(pbac_ctx->conn_handle, "telecom/mch.vcf", &app_param);
+        name = "telecom/mch.vcf";
     } else if (target == ESP_BT_AUDIO_PB_FETCH_TARGET_COMBINED_HISTORY) {
-        ret = esp_pbac_pull_phone_book(pbac_ctx->conn_handle, "telecom/cch.vcf", &app_param);
+        name = "telecom/cch.vcf";
     } else {
         ESP_LOGE(TAG, "Invalid target: %d", target);
         return ESP_ERR_INVALID_ARG;
     }
-    return ret;
+    return pbac_pull_begin(name, &app_param);
 }
 
 esp_err_t bt_audio_pbac_init(void)
 {
+    esp_err_t ret = ESP_OK;
     if (pbac_ctx) {
         ESP_LOGI(TAG, "PBAC already initialized");
         return ESP_ERR_INVALID_STATE;
     }
     pbac_ctx = heap_caps_calloc_prefer(1, sizeof(pbac_ctx_t), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     ESP_RETURN_ON_FALSE(pbac_ctx, ESP_ERR_NO_MEM, TAG, "Failed to malloc space for pbac_ctx");
-    ESP_ERROR_CHECK(esp_pbac_register_callback(bt_app_pbac_cb));
-    ESP_ERROR_CHECK(esp_pbac_init());
-    esp_bt_audio_pb_ops_t pb_ops = {0};
-    bt_audio_ops_get_pb(&pb_ops);
-    pb_ops.fetch = bt_audio_pbac_fetch;
-    bt_audio_ops_set_pb(&pb_ops);
-    esp_bt_audio_classic_ops_t classic_ops;
-    bt_audio_ops_get_classic(&classic_ops);
-    classic_ops.pbac_connect = bt_audio_pbac_connect;
-    classic_ops.pbac_disconnect = bt_audio_pbac_disconnect;
-    bt_audio_ops_set_classic(&classic_ops);
+    pbac_ctx->pending_lock = xSemaphoreCreateMutex();
+    if (!pbac_ctx->pending_lock) {
+        ESP_LOGE(TAG, "PBAC init failed: no memory for pending lock");
+        free(pbac_ctx);
+        pbac_ctx = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_GOTO_ON_ERROR(esp_pbac_register_callback(bt_app_pbac_cb), fail, TAG, "esp_pbac_register_callback failed");
+    ESP_GOTO_ON_ERROR(esp_pbac_init(), fail, TAG, "esp_pbac_init failed");
     ESP_LOGI(TAG, "PBAC init success");
     return ESP_OK;
+
+fail:
+    vSemaphoreDelete(pbac_ctx->pending_lock);
+    heap_caps_free(pbac_ctx);
+    pbac_ctx = NULL;
+    return ret;
 }
 
 esp_err_t bt_audio_pbac_deinit(void)
@@ -529,11 +766,16 @@ esp_err_t bt_audio_pbac_deinit(void)
         ESP_LOGI(TAG, "PBAC not initialized");
         return ESP_ERR_INVALID_STATE;
     }
-    esp_bt_audio_pb_ops_t pb_ops;
-    bt_audio_ops_get_pb(&pb_ops);
-    pb_ops.fetch = NULL;
-    bt_audio_ops_set_pb(&pb_ops);
+    if (pbac_ctx->conn_handle != ESP_PBAC_INVALID_HANDLE) {
+        esp_err_t disc_ret = bt_audio_pbac_disconnect(NULL);
+        if (disc_ret != ESP_OK && disc_ret != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "PBAC disconnect before deinit failed: %s", esp_err_to_name(disc_ret));
+        }
+    }
+    pbac_pending_reset(pbac_ctx);
+    pbac_ctx->pull_active = false;
     ESP_ERROR_CHECK(esp_pbac_deinit());
+    vSemaphoreDelete(pbac_ctx->pending_lock);
     heap_caps_free(pbac_ctx);
     pbac_ctx = NULL;
     ESP_LOGI(TAG, "PBAC deinit success");

@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
-#include "esp_bt_audio_event.h"
+#include "esp_bt_audio_le.h"
 #include "esp_ble_audio_common_api.h"
 #include "esp_ble_audio_bap_api.h"
 #include "esp_ble_iso_common_api.h"
@@ -33,7 +33,16 @@ extern "C" {
 esp_err_t bt_audio_le_broadcast_sink_init(uint32_t location);
 
 /**
- * @brief  Deinitialize the broadcast sink and release resources.
+ * @brief  Unload the broadcast sink (stop only).
+ *
+ * @note  The context stays allocated because the BLE Audio host may still invoke module entries.
+ */
+void bt_audio_le_broadcast_sink_unload(void);
+
+/**
+ * @brief  Deinitialize the broadcast sink.
+ *
+ * @note  Call only after the BLE Audio host has stopped; it may still invoke module entries before that.
  */
 void bt_audio_le_broadcast_sink_deinit(void);
 
@@ -139,18 +148,18 @@ esp_err_t bt_audio_le_broadcast_sink_set_bis_sync_req(const esp_ble_audio_bap_sc
 esp_err_t bt_audio_le_broadcast_sink_set_recv_state(const esp_ble_audio_bap_scan_delegator_recv_state_t *recv_state);
 
 /**
- * @brief  Handle an application-level device discovered event (sink filters).
+ * @brief  Filter one parsed LE Audio advertising report for the broadcast sink
  *
- * @param[in]  device  Parsed discovery data from the scanner.
+ * @param[in]  device  Parsed advertising report. Caller retains ownership
  */
-void bt_audio_le_broadcast_sink_on_device(const esp_bt_audio_event_device_discovered_t *device);
+void bt_audio_le_broadcast_sink_on_device(const esp_bt_audio_le_adv_report_t *device);
 
 /**
  * @brief  Dispatch ESP-BLE-Audio GAP events relevant to broadcast sink state.
  *
  * @param[in]  event  Posted GAP application event.
  */
-void bt_audio_le_broadcast_sink_on_gap_event(esp_ble_audio_gap_app_event_t *event);
+void bt_audio_le_broadcast_sink_on_gap_event(const esp_ble_audio_gap_app_event_t *event);
 
 #ifdef __cplusplus
 }

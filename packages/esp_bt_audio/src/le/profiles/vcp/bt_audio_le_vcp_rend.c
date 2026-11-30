@@ -17,7 +17,7 @@
 #include "esp_ble_audio_vcp_api.h"
 #include "esp_ble_audio_vocs_api.h"
 
-#include "bt_audio_evt_dispatcher.h"
+#include "bt_audio_event_notify.h"
 #include "bt_audio_le_vcp_rend.h"
 #include "bt_audio_ops.h"
 
@@ -52,7 +52,7 @@ static void bt_audio_le_vcp_rend_state_cb(struct bt_conn *conn, int err, uint8_t
         .mute = mute != 0,
         .vol = (uint8_t)((volume * 100 + 127) / 255),
     };
-    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_VOL_ABSOLUTE, &event);
+    bt_audio_event_notify(ESP_BT_AUDIO_EVENT_VOL_ABSOLUTE, &event);
 }
 
 static void bt_audio_le_vcp_rend_flags_cb(struct bt_conn *conn, int err, uint8_t flags)

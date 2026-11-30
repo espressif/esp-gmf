@@ -11,7 +11,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "sdkconfig.h"
 #include "esp_err.h"
 #include "esp_bt_audio_defs.h"
 #include "esp_bt_audio_stream.h"
@@ -52,7 +51,7 @@ typedef struct {
 typedef struct bt_ui_t bt_ui_t;
 
 /**
- * @brief  Initialize the display hardware (LVGL port, LCD, touch).
+ * @brief  Initialize the display hardware (LVGL adapter, LCD, touch).
  *
  *         Must be called once before bt_ui_create().
  *

@@ -16,6 +16,17 @@
 extern "C" {
 #endif  /* __cplusplus */
 
+#define BT_AUDIO_AD_TYPE_FLAGS            0x01
+#define BT_AUDIO_AD_TYPE_INCOMP_UUIDS16   0x02
+#define BT_AUDIO_AD_TYPE_COMP_UUIDS16     0x03
+#define BT_AUDIO_AD_TYPE_INCOMP_NAME      0x08
+#define BT_AUDIO_AD_TYPE_COMP_NAME        0x09
+#define BT_AUDIO_AD_TYPE_TX_PWR_LVL       0x0A
+#define BT_AUDIO_AD_TYPE_SVC_DATA_UUID16  0x16
+#define BT_AUDIO_AD_TYPE_APPEARANCE       0x19
+#define BT_AUDIO_AD_TYPE_MFG_DATA         0xFF
+#define BT_AUDIO_AD_TYPE_BROADCAST_NAME   0x30
+
 /**
  * @brief  Opaque handle type for extended advertising builder
  */
