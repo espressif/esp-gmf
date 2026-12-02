@@ -41,23 +41,19 @@ static void setup_create_codec_dev(esp_gmf_app_codec_info_t *codec_info)
             .channel = codec_info->record_info.channel,
             .bits_per_sample = codec_info->record_info.bits_per_sample,
         };
-#ifdef CONFIG_BOARD_LYRAT_MINI_V1_1
+#ifdef CONFIG_ESP_BOARD_ESP32_LYRAT_MINI_1_1
         if (fs.channel == 1) {
             fs.channel = SETUP_AUDIO_FORCED_CHANNELS;
             fs.channel_mask = SETUP_AUDIO_FORCED_CHANNELS;
+            ESP_LOGW(TAG, "Forcing channel and channel mask for LyraT-Mini hardware compatibility");
         }
-        ESP_LOGW(TAG, "Forcing channel and channel mask for LyraT-Mini hardware compatibility");
-#endif  /* CONFIG_BOARD_LYRAT_MINI_V1_1 */
+#endif  /* CONFIG_ESP_BOARD_ESP32_LYRAT_MINI_1_1 */
         esp_codec_dev_open(record_handle, &fs);
     }
 }
 
 void esp_gmf_app_setup_sdcard(void **sdcard_handle)
 {
-    // Temporary changes to lyrat_mini_v1.1 board to enable SD card power control
-#ifdef CONFIG_BOARD_LYRAT_MINI_V1_1
-    esp_board_manager_init_device_by_name(ESP_BOARD_DEVICE_NAME_SD_POWER);
-#endif  /* CONFIG_BOARD_LYRAT_MINI_V1_1 */
     ESP_ERROR_CHECK(esp_board_manager_init_device_by_name(ESP_BOARD_DEVICE_NAME_FS_SDCARD));
     if (sdcard_handle) {
         esp_board_manager_get_device_handle(ESP_BOARD_DEVICE_NAME_FS_SDCARD, sdcard_handle);
