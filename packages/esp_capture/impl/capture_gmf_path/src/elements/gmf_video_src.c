@@ -81,9 +81,16 @@ static esp_gmf_job_err_t video_src_el_open(esp_gmf_element_handle_t self, void *
         }
         video_src->video_src_if = cfg->vsrc_if;
     }
-    if (video_src->is_open) {
-        CAPTURE_PERF_MON(0, "Video Src Start", {video_src->video_src_if->start(video_src->video_src_if);
-        });
+    if (video_src->is_open == false) {
+        ESP_LOGE(TAG, "Video src must negotiate before start");
+        return ESP_GMF_JOB_ERR_FAIL;
+    }
+    int ret = 0;
+    CAPTURE_PERF_MON(0, "Video Src Start", {ret = video_src->video_src_if->start(video_src->video_src_if);
+    });
+    if (ret != ESP_CAPTURE_ERR_OK) {
+        ESP_LOGE(TAG, "Failed to start video src, ret:%d", ret);
+        return ESP_GMF_JOB_ERR_FAIL;
     }
     video_src->can_drop = video_src_can_drop(video_src->vid_info.format_id);
     esp_gmf_info_video_t vid_info = video_src->vid_info;
@@ -288,8 +295,13 @@ esp_gmf_err_t capture_video_src_el_negotiate(esp_gmf_element_handle_t self, esp_
     video_src_t *video_src = (video_src_t *)self;
     if (video_src->video_src_if) {
         if (video_src->is_open == false) {
-            CAPTURE_PERF_MON(0, "Video Src Open", {video_src->video_src_if->open(video_src->video_src_if);
+            int ret = 0;
+            CAPTURE_PERF_MON(0, "Video Src Open", {ret = video_src->video_src_if->open(video_src->video_src_if);
             });
+            if (ret != ESP_CAPTURE_ERR_OK) {
+                ESP_LOGE(TAG, "Failed to open video src, ret:%d", ret);
+                return ESP_GMF_ERR_FAIL;
+            }
             video_src->is_open = true;
         }
         return video_src->video_src_if->negotiate_caps(video_src->video_src_if, nego_info, out_info);

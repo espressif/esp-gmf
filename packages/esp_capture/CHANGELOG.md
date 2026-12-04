@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changes
+
+- Updated `esp-sr` to version v2.6
+
 ### Bug Fixes
 
 - `esp_capture_start` succeeds when either the audio or the video path starts
@@ -10,6 +14,7 @@
 - A path that fails to start is stopped and released
 - DVP source rejects an unsupported resolution instead of falling back to QVGA
 - H.264 file source stops parsing a truncated SPS instead of reading past the buffer
+- Fixed capture source element start fail not report out intime
 
 ## 1.1.2~1
 

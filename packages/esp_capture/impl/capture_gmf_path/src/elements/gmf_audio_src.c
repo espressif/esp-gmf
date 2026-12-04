@@ -229,8 +229,17 @@ static esp_gmf_job_err_t audio_src_el_open(esp_gmf_audio_element_handle_t self, 
             return ESP_GMF_JOB_ERR_FAIL;
         }
     }
-    CAPTURE_PERF_MON(0, "Audio Src Start", {audio_src->audio_src_if->start(audio_src->audio_src_if);
+    int ret = 0;
+    if (audio_src->is_open == false) {
+        ESP_LOGE(TAG, "Audio src must negotiate before start");
+        return ESP_GMF_JOB_ERR_FAIL;
+    }
+    CAPTURE_PERF_MON(0, "Audio Src Start", {ret = audio_src->audio_src_if->start(audio_src->audio_src_if);
     });
+    if (ret != ESP_CAPTURE_ERR_OK) {
+        ESP_LOGE(TAG, "Failed to start audio src, ret:%d", ret);
+        return ESP_GMF_JOB_ERR_FAIL;
+    }
     audio_src->frame_reached = false;
     audio_src->aborted = false;
     if (audio_src->sync_read) {
@@ -239,7 +248,7 @@ static esp_gmf_job_err_t audio_src_el_open(esp_gmf_audio_element_handle_t self, 
         audio_src->fetching_audio = true;
         capture_thread_handle_t handle;
         capture_event_group_create(&audio_src->event_group);
-        int ret = capture_thread_create_from_scheduler(&handle, "AUD_SRC", audio_src_thread, audio_src);
+        ret = capture_thread_create_from_scheduler(&handle, "AUD_SRC", audio_src_thread, audio_src);
         if (ret != 0) {
             audio_src->fetching_audio = false;
             ESP_LOGE(TAG, "Failed to create audio src thread");
@@ -496,8 +505,13 @@ esp_gmf_err_t capture_audio_src_el_negotiate(esp_gmf_element_handle_t self, esp_
         return ESP_GMF_ERR_INVALID_STATE;
     }
     if (audio_src->is_open == false) {
-        CAPTURE_PERF_MON(0, "Audio Src Open", {audio_src->audio_src_if->open(audio_src->audio_src_if);
+        int ret = 0;
+        CAPTURE_PERF_MON(0, "Audio Src Open", {ret = audio_src->audio_src_if->open(audio_src->audio_src_if);
         });
+        if (ret != ESP_CAPTURE_ERR_OK) {
+            ESP_LOGE(TAG, "Failed to open audio src, ret:%d", ret);
+            return ESP_GMF_ERR_FAIL;
+        }
         audio_src->is_open = true;
     }
     int ret = audio_src->audio_src_if->negotiate_caps(audio_src->audio_src_if, nego_info, out_info);
