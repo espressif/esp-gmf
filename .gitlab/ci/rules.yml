@@ -48,10 +48,10 @@
   if: '$BOT_LABEL_SKIP_PRE_TEST || $CI_MERGE_REQUEST_LABELS =~ /^(?:[^,\n\r]+,)*skip_pre_check(?:,[^,\n\r]+)*$/i'
 
 .if-not-example-test-ref: &if-not-example-test-ref
-  if: '$CI_PIPELINE_SOURCE !~ /^(web|merge_request_event)$/ && $CI_COMMIT_REF_NAME != "main" && $CI_COMMIT_BRANCH !~ /^release\/v/ && $CI_COMMIT_TAG !~ /^v\d+\.\d+(\.\d+)?($|-)/'
+  if: '$CI_PIPELINE_SOURCE !~ /^(web|merge_request_event)$/ && $CI_COMMIT_REF_NAME != "main" && $CI_COMMIT_REF_NAME != "ci/regression" && $CI_COMMIT_BRANCH !~ /^release\/v/ && $CI_COMMIT_TAG !~ /^v\d+\.\d+(\.\d+)?($|-)/'
 
 .if-not-unit-test-ref: &if-not-unit-test-ref
-  if: '$CI_PIPELINE_SOURCE !~ /^(web|trigger|schedule)$/ && $CI_COMMIT_REF_NAME != "main" && $CI_COMMIT_BRANCH !~ /^release\/v/ && $CI_COMMIT_TAG !~ /^v\d+\.\d+(\.\d+)?($|-)/'
+  if: '$CI_PIPELINE_SOURCE !~ /^(web|trigger|schedule)$/ && $CI_COMMIT_REF_NAME != "main" && $CI_COMMIT_REF_NAME != "ci/regression" && $CI_COMMIT_BRANCH !~ /^release\/v/ && $CI_COMMIT_TAG !~ /^v\d+\.\d+(\.\d+)?($|-)/'
 
 .idf-version-tag-alpha: &idf-version-tag-alpha
   if: '$IDF_VERSION_TAG == "v5.3"'

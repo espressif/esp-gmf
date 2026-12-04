@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.2~1
+
+### Changes
+
+- Updated `esp-sr` to version v2.6
+
 ## 1.1.2
 
 ### Changes

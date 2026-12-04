@@ -22,3 +22,23 @@ push_to_github:
     - git remote remove github &>/dev/null || true
     - git remote add github ${TARGET_GITHUB_REPO}
     - push_to_github
+
+sync_regression_branch:
+  stage: deploy
+  needs: []
+  resource_group: sync_regression_branch
+  tags:
+    - host_test
+  rules:
+    - if: '$UPSTREAM_COMPONENT'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+  image: "${CI_DOCKER_REGISTRY}/esp-env-v5.3:1"
+  variables:
+    GIT_STRATEGY: clone
+  before_script:
+    - echo "skip default before_script"
+  script:
+    - source ${CI_PROJECT_DIR}/tools/ci/utils.sh
+    - add_gitlab_local_dns
+    - git -c http.sslVerify=false push -o ci.skip "https://oauth2:${GITLAB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${CI_PROJECT_PATH}.git" "${CI_COMMIT_SHA}:refs/heads/ci/regression"
