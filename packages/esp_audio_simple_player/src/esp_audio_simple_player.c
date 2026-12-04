@@ -364,8 +364,8 @@ esp_gmf_err_t esp_audio_simple_player_set_event(esp_asp_handle_t handle, const e
 
 static esp_gmf_err_t simple_player_run(esp_asp_handle_t handle, const char *uri, esp_asp_music_info_t *music_info, bool to_end)
 {
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
-    ESP_GMF_NULL_CHECK(TAG, uri, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_GMF_NULL_CHECK(TAG, uri, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_audio_simple_player_t *player = (esp_audio_simple_player_t *)handle;
     const char *play_mode = to_end ? "sync play" : "async play";
     if ((player->state == ESP_ASP_STATE_RUNNING) || (player->state == ESP_ASP_STATE_PAUSED)) {
@@ -445,7 +445,7 @@ const char *esp_audio_simple_player_state_to_str(esp_asp_state_t state)
 
 esp_gmf_err_t esp_audio_simple_player_destroy(esp_asp_handle_t handle)
 {
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_audio_simple_player_t *player = (esp_audio_simple_player_t *)handle;
     if ((player->state == ESP_ASP_STATE_RUNNING) || (player->state == ESP_ASP_STATE_PAUSED)) {
         ESP_LOGW(TAG, "The player still running, call stop first, st: % d", player->state);

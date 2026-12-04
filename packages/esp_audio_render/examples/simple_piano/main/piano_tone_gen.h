@@ -114,17 +114,17 @@ int piano_tone_gen_note(piano_tone_gen_handle_t handle,
  * @param[in]   full_note_duration_ms  Full duration of the complete note, in milliseconds (for envelope calculation)
  *
  * @return
- *      - > 0  Number of bytes written to the buffer
- *      - -1   Invalid argument, or the buffer is too small
+ *       - >0  Number of bytes written to the buffer
+ *       - -1  Invalid argument, or the buffer is too small
  */
 int piano_tone_gen_note_from_offset(piano_tone_gen_handle_t handle,
-                                    piano_note_t            note,
-                                    piano_octave_t          octave,
-                                    uint16_t                duration_ms,
-                                    int16_t                *buffer,
-                                    uint32_t                buffer_size,
-                                    uint32_t                start_time_offset_ms,
-                                    uint32_t                full_note_duration_ms);
+                                    piano_note_t note,
+                                    piano_octave_t octave,
+                                    uint16_t duration_ms,
+                                    int16_t *buffer,
+                                    uint32_t buffer_size,
+                                    uint32_t start_time_offset_ms,
+                                    uint32_t full_note_duration_ms);
 
 /**
  * @brief  Generate piano tone for a specific note and octave (partial note support)

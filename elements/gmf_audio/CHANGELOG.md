@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.2.0
 
 ### Features
 
@@ -8,6 +8,7 @@
 
 ### Changes
 
+- Updated all depended GMF components to v1.2
 - Updated `esp_audio_codec` dependency to `~2.7`
 
 ### Bug Fixes

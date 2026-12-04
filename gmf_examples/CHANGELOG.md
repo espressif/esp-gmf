@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## v1.2.0
+
+### Changes
+
+- Updated all GMF dependencies to v1.2
 
 ### Bug Fixes
 

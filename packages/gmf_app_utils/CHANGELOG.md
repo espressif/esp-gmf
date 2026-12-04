@@ -1,11 +1,15 @@
 # Changelog
 
-## Unreleased
+## v1.2.0
 
 ### Features
 
 - Added `esp_gmf_app_cli_deinit()` to release CLI resources
 - `esp_gmf_app_wifi_connect()` now returns `esp_err_t`
+
+### Changes
+
+- Updated all depended GMF components to v1.2
 
 ### Bug Fixes
 

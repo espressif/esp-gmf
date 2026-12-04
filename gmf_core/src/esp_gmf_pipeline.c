@@ -260,7 +260,13 @@ static esp_gmf_err_t pipeline_element_events(esp_gmf_event_pkt_t *evt, void *ctx
     } else if (evt->type == ESP_GMF_EVT_TYPE_CHANGE_STATE) {
         // Notify the ESP_GMF_EVENT_STATE_RUNNING event to user
         if (el == pipeline->last_el) {
-            _pipeline_notify_state_changed(pipeline, evt, el);
+            if (evt->sub == ESP_GMF_EVENT_STATE_RUNNING) {
+                pipeline->state = evt->sub;
+            }
+            if (pipeline->user_cb) {
+                evt->from = el;
+                pipeline->user_cb(evt, pipeline->user_ctx);
+            }
         }
     } else {
         ESP_LOGE(TAG, "Not supported event type(%d), [p:%p, el:%s-%p]", evt->type, pipeline, OBJ_GET_TAG(el), el);

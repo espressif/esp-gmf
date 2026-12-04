@@ -289,7 +289,7 @@ esp_gmf_err_io_t esp_gmf_fifo_acquire_write(esp_gmf_fifo_handle_t handle, esp_gm
             esp_gmf_oal_mutex_unlock(fifo->lock);
             while (fifo->empty_head == NULL) {
                 if (xSemaphoreTake(fifo->can_write, block_ticks) != pdTRUE) {
-                    ESP_LOGE(TAG, "FIFO acquire write timeout");
+                    ESP_LOGD(TAG, "FIFO acquire write timeout");
                     return ESP_GMF_IO_TIMEOUT;
                 }
                 if (fifo->_is_abort) {

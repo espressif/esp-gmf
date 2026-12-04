@@ -6,7 +6,19 @@
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include "esp_err.h"
 #include "esp_log.h"
+#include "sdkconfig.h"
+#if CONFIG_ESP_CONSOLE_UART
+#include "driver/uart.h"
+#include "driver/uart_vfs.h"
+#endif  /* CONFIG_ESP_CONSOLE_UART */
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#endif  /* CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_gmf_pool.h"
@@ -20,7 +32,6 @@
 #include "esp_board_device.h"
 #include "esp_board_manager_defs.h"
 #include "dev_audio_codec.h"
-#include "driver/uart.h"
 
 #define TAG "PIANO_EXAMPLE"
 
@@ -165,18 +176,59 @@ static bool get_note_by_key(char *key, piano_note_t *note, piano_octave_t *oct)
     return false;
 }
 
+static void console_input_init(void)
+{
+    fflush(stdout);
+    fsync(fileno(stdout));
+#if CONFIG_ESP_CONSOLE_UART
+    if (!uart_is_driver_installed(CONFIG_ESP_CONSOLE_UART_NUM)) {
+        esp_err_t uart_err = uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, 256, 0, 0, NULL, 0);
+        if (uart_err != ESP_OK) {
+            ESP_LOGE(TAG, "UART driver install failed: %s", esp_err_to_name(uart_err));
+        }
+    }
+    uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
+#endif  /* CONFIG_ESP_CONSOLE_UART */
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    esp_err_t err = usb_serial_jtag_driver_install(&cfg);
+    if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+        usb_serial_jtag_vfs_use_driver();
+    } else {
+        ESP_LOGE(TAG, "USB Serial/JTAG driver install failed: %s", esp_err_to_name(err));
+    }
+#endif  /* CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG */
+    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
+    }
+}
+
+static int console_input_read(uint8_t *buf, size_t size)
+{
+    int len = read(STDIN_FILENO, buf, size);
+    return len > 0 ? len : 0;
+}
+
 static void realtime_track_task(void *arg)
 {
-    song_render_handle_t song = (song_render_handle_t) arg;
-    uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0);
+    song_render_handle_t song = (song_render_handle_t)arg;
+    console_input_init();
     uint8_t buf[32];
     char line[64];
     size_t line_len = 0;
     bool mute = false;
     while (realtime_track_running) {
-        int len = uart_read_bytes(UART_NUM_0, buf, sizeof(buf), pdMS_TO_TICKS(50));
+        int len = console_input_read(buf, sizeof(buf));
+        if (len <= 0) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
         for (int i = 0; i < len; i++) {
             char c = (char)buf[i];
+            if (c == '\r') {
+                continue;
+            }
             if (c == '\n') {
                 line[line_len] = '\0';
                 ESP_LOGI(TAG, "Got %s\n", line);
@@ -207,14 +259,14 @@ static void realtime_track_task(void *arg)
                 if (line_len < sizeof(line) - 1) {
                     line[line_len++] = c;
                 } else {
-                    line_len = 0; // overflow reset
+                    line_len = 0;  // overflow reset
                 }
             }
         }
     }
     vTaskDelete(NULL);
 }
-#endif
+#endif  /* SUPPORT_REALTIME_TRACK */
 
 void run_piano_example(esp_codec_dev_handle_t codec_dev)
 {

@@ -516,7 +516,7 @@ esp_player_err_t esp_player_stop(esp_player_handle_t handle)
         PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_OK;
     }
-    player_clear_events(stream, _CTRL_PLAYER_STOPPED | _CTRL_RUN_TO_END);
+    player_clear_events(stream, _CTRL_PLAYER_STOPPED);
     esp_player_cmd_msg_t cmd = {
         .cmd_type = ESP_PLAYER_CMD_STOP,
         .data = NULL,
@@ -528,7 +528,7 @@ esp_player_err_t esp_player_stop(esp_player_handle_t handle)
     }
 
     PLAYER_STREAM_UNLOCK(stream);
-    player_wait_events(stream, _CTRL_PLAYER_STOPPED | _CTRL_RUN_TO_END, portMAX_DELAY);
+    player_wait_events(stream, _CTRL_PLAYER_STOPPED, portMAX_DELAY);
     return ESP_PLAYER_ERR_OK;
 }
 

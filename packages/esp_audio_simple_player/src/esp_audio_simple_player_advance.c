@@ -41,7 +41,7 @@ esp_gmf_err_t esp_audio_simple_player_set_pipeline(esp_asp_handle_t handle, cons
                                                    const char *el_name[], int num_of_el_name,
                                                    const char *out_name)
 {
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_audio_simple_player_t *player = (esp_audio_simple_player_t *)handle;
     if (player->pipe) {
         esp_gmf_event_state_t st = player->pipe->state;

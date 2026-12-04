@@ -1,12 +1,20 @@
 # Changelog
 
-## Unreleased
+## v1.2.0
+
+### Breaking Changes
+
+- Inserted `audio_render_frame_ms` into `esp_player_buffer_config_t` (default 20 ms) and kept player in `ESP_PLAYER_STATE_ERROR` on terminal playback failure
 
 ### Features
 
 - Supported calling `esp_player_seek()` while in `PREPARING` state
 - Added `esp_player_set_loop()` (`ESP_PLAYER_LOOP_NONE`, `N > 0`, `ESP_PLAYER_LOOP_INFINITE`) for player-managed repeat playback
 - Added `audio_render_frame_ms` in `esp_player_buffer_config_t` (default 20 ms) and scaled the audio decode-to-render ringbuffer to at least `2x` the render frame size
+
+### Changes
+
+- Updated all depended GMF components to v1.2
 
 ### Bug Fixes
 

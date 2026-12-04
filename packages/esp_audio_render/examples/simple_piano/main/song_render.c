@@ -63,7 +63,7 @@ static const piano_tone_cfg_t default_piano_cfg = {
 static void song_render_task(void *arg)
 {
     song_render_t *render = (song_render_t *)arg;
-    const uint32_t chunk_duration_ms = 20; // Process in 20ms chunks
+    const uint32_t chunk_duration_ms = 20;  // Process in 20ms chunks
     uint32_t pcm_size = (render->cfg.sample_rate * chunk_duration_ms / 1000) * render->cfg.channels * 2;
     ESP_LOGI(TAG, "Song render task started with %" PRIu32 " ms chunks", chunk_duration_ms);
     uint32_t total_duration = song_render_get_duration((song_render_handle_t)render);
@@ -148,7 +148,7 @@ static void song_render_task(void *arg)
                     if (render->realtime_active) {
                         esp_audio_render_stream_close(real_stream);
                         render->realtime_active = false;
-                        render->release_time  = 0;
+                        render->release_time = 0;
                         render->realtime_note = NOTE_COUNT;
                         ESP_LOGI(TAG, "Realtime track closed");
                     }
@@ -247,7 +247,7 @@ int song_render_add_track(song_render_handle_t handle, uint8_t track_id, const p
 
 int song_render_add_realtime(song_render_handle_t handle, piano_note_t note, piano_octave_t oct, bool released)
 {
-     if (!handle) {
+    if (!handle) {
         return -1;
     }
     song_render_t *render = (song_render_t *)handle;

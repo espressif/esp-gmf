@@ -1,6 +1,8 @@
 dependencies:
   espressif/gmf_audio:
     override_path: ../../../../elements/gmf_audio
+  espressif/esp_asrc:
+    override_path: ../../../esp_asrc
   espressif/gmf_io:
     override_path: ../../../../elements/gmf_io
   espressif/gmf_misc:

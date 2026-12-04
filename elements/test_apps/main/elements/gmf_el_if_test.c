@@ -121,7 +121,7 @@ void test_esp_gmf_alc_if()
     TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(NULL, 0, 10), ESP_GMF_ERR_INVALID_ARG);
     TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, config.channel + 1, 10), ESP_GMF_ERR_INVALID_ARG);
     TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, sound_info.channels, -10), ESP_GMF_ERR_INVALID_ARG);
-    TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, config.channel - 1, -10), ESP_GMF_ERR_OK);
+    TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, sound_info.channels - 1, -10), ESP_GMF_ERR_OK);
     // Test gain boundary values [-64, 63]
     TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, 0, -64), ESP_GMF_ERR_OK);
     TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, 0, 63), ESP_GMF_ERR_OK);

@@ -28,7 +28,6 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/event_groups.h"
-#include "esp_idf_version.h"
 #include "esp_gmf_oal_mutex.h"
 #if CONFIG_SOC_PPA_SUPPORTED
 #include "driver/ppa.h"

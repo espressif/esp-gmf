@@ -1,6 +1,6 @@
 dependencies:
   espressif/esp_audio_simple_player:
-    version: "~1.1"
+    version: "~1.2"
     override_path: "../../../esp_audio_simple_player"
   espressif/gmf_io:
     override_path: "../../../../elements/gmf_io"
@@ -8,6 +8,8 @@ dependencies:
     override_path: "../../../../gmf_core"
   espressif/gmf_audio:
     override_path: "../../../../elements/gmf_audio"
+  espressif/esp_asrc:
+    override_path: "../../../esp_asrc"
   espressif/gmf_app_utils:
     override_path: "../../../../packages/gmf_app_utils"
   espressif/esp_hosted:

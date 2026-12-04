@@ -41,4 +41,13 @@ sync_regression_branch:
   script:
     - source ${CI_PROJECT_DIR}/tools/ci/utils.sh
     - add_gitlab_local_dns
-    - git -c http.sslVerify=false push -o ci.skip "https://oauth2:${GITLAB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${CI_PROJECT_PATH}.git" "${CI_COMMIT_SHA}:refs/heads/ci/regression"
+    - |
+      REMOTE_URL="https://oauth2:${GITLAB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${CI_PROJECT_PATH}.git"
+      MAIN_TIP=$(git -c http.sslVerify=false ls-remote "${REMOTE_URL}" refs/heads/main) || { echo "git ls-remote failed"; exit 1; }
+      MAIN_TIP=$(echo "${MAIN_TIP}" | awk '{print $1}')
+      if [ -z "${MAIN_TIP}" ]; then echo "could not determine main tip"; exit 1; fi
+      if [ "${MAIN_TIP}" != "${CI_COMMIT_SHA}" ]; then
+        echo "main has already advanced to ${MAIN_TIP} (current job is ${CI_COMMIT_SHA}), skipping."
+        exit 0
+      fi
+      git -c http.sslVerify=false push --force -o ci.skip "${REMOTE_URL}" "${CI_COMMIT_SHA}:refs/heads/ci/regression"

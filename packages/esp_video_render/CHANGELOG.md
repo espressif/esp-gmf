@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## v1.2.0
+
+### Breaking Changes
+
+- Widened `esp_video_render_frame_t::pts` from `uint32_t` to `uint64_t`
+
+### Features
+
+- Added `esp_video_render_stream_get_disp_rect()` to query stream display rectangle
+- Added `esp_video_render_proc_acquire()` and `esp_video_render_proc_release()` to keep a processor alive across concurrent close
+
+### Changes
+
+- Updated all depended GMF components to v1.2
 
 ### Bug Fixes
 

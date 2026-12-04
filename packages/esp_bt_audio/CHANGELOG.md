@@ -27,8 +27,8 @@ v1.3.0 is not source-compatible with v1.2.0.
 
 ### Changes
 
+- Updated all depended GMF components to v1.2
 - Updated `esp_audio_codec` dependency to `~2.7`
-
 
 ### Bug Fixes
 

@@ -18,7 +18,7 @@ extern "C" {
 #endif  /* __cplusplus */
 
 /**
- * @brief Structure representing the audio simple player instance
+ * @brief  Structure representing the audio simple player instance
  */
 typedef struct {
     esp_gmf_pool_handle_t      pool;        /*!< Handle to the element pool used for ASP */

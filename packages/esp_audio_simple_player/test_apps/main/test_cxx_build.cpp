@@ -15,8 +15,8 @@
 extern "C" void test_cxx_build(void)
 {
     esp_asp_cfg_t cfg = {
-        .in = { .cb = NULL, .user_ctx = NULL },
-        .out = { .cb = NULL, .user_ctx = NULL },
+        .in = {.cb = NULL, .user_ctx = NULL},
+        .out = {.cb = NULL, .user_ctx = NULL},
         .task_prio = 5,
         .task_stack = 1024,
         .task_core = 0,

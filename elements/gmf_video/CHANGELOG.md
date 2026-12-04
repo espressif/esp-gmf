@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.2.0
 
 ### Break Change
 
@@ -8,6 +8,7 @@
 
 ### Changes
 
+- Updated all depended GMF components to v1.2
 - Matched README method names to the registered method strings
 
 ### Bug Fixes

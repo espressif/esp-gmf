@@ -94,7 +94,7 @@ struct audio_render_t {
     esp_audio_render_stream_id_t      solo_stream;
 };
 
-static inline uint8_t get_input_stream_num(audio_render_t* render)
+static inline uint8_t get_input_stream_num(audio_render_t *render)
 {
     return render->stream_num > 1 ? (render->stream_num - 1) : render->stream_num;
 }
@@ -189,24 +189,24 @@ static void audio_render_task(void *arg)
     uint8_t actual_stream = audio_render->stream_num - 1;
     esp_ae_sample_t in_sample[actual_stream];
     for (int i = 0; i < actual_stream; i++) {
-        audio_render_stream_t* stream = &audio_render->streams[i];
+        audio_render_stream_t *stream = &audio_render->streams[i];
         in_sample[i] = (esp_ae_sample_t)stream->mixed_in_buf;
     }
     esp_ae_sample_t out_sample = (esp_ae_sample_t)audio_render->mixed_out_buf;
     int samples = GET_SAMPLE_BY_PERIOD(audio_render->cfg.process_period, audio_render->cfg.out_sample_info);
-    audio_render_stream_t* post_stream = get_stream(audio_render, ESP_AUDIO_RENDER_MIXED_STREAM);
+    audio_render_stream_t *post_stream = get_stream(audio_render, ESP_AUDIO_RENDER_MIXED_STREAM);
     bool consume_fast = false;
     ESP_LOGD(TAG, "Audio Mixer running");
     while (audio_render->running) {
         bool had_valid_data = false;
         uint32_t loop_start = esp_timer_get_time() / 1000;
         for (int i = 0; i < actual_stream; i++) {
-            audio_render_stream_t* stream = &audio_render->streams[i];
+            audio_render_stream_t *stream = &audio_render->streams[i];
             // Snapshot state to avoid races with closer
             atomic_ushort state = atomic_load(&stream->state);
             bool exiting = (state & AUDIO_RENDER_STREAM_STATE_EXITING) > 0;
             bool running = (state & AUDIO_RENDER_STREAM_STATE_RUNNING) > 0;
-            bool writing = (state & AUDIO_RENDER_STREAM_STATE_WRITING) > 0;;
+            bool writing = (state & AUDIO_RENDER_STREAM_STATE_WRITING) > 0;
             bool flushing = (state & AUDIO_RENDER_STREAM_STATE_FLUSHING) > 0;
             bool pause = (state & AUDIO_RENDER_STREAM_STATE_PAUSE) > 0;
             esp_gmf_rb_handle_t rb = stream->rb;
