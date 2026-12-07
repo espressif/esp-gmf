@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.1
+
+### Bug Fixes
+
+- Replaced deprecated `CONFIG_BOARD_LYRAT_MINI_V1_1` macro with `CONFIG_ESP_BOARD_ESP32_LYRAT_MINI_1_1`
+- Removed redundant manual `ESP_BOARD_DEVICE_NAME_SD_POWER` initialization in `esp_gmf_app_setup_sdcard()`
+
 ## v1.1.0
 
 ### Changes

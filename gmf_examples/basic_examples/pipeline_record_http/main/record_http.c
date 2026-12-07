@@ -175,12 +175,12 @@ static int record_peripheral_init(esp_codec_dev_handle_t *out_handle)
         .channel = DEFAULT_RECORD_CHANNEL,
         .bits_per_sample = DEFAULT_RECORD_BITS,
     };
-#ifdef CONFIG_BOARD_LYRAT_MINI_V1_1
+#ifdef CONFIG_ESP_BOARD_ESP32_LYRAT_MINI_1_1
     if (fs.channel == 1) {
         fs.channel = 2;
         fs.channel_mask = 0x02;
     }
-#endif  /* CONFIG_BOARD_LYRAT_MINI_V1_1 */
+#endif  /* CONFIG_ESP_BOARD_ESP32_LYRAT_MINI_1_1 */
     ret = esp_codec_dev_open(*out_handle, &fs);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to open record codec");
