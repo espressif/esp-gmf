@@ -310,11 +310,10 @@ void fft_radix2_ffti_s16(int16_t *data, int16_t *win, int32_t cpx_points, int32_
     int32_t m = cpx_points;
 
     /**
-     * Recover DC and Nyquist. data[1] is the Nyquist bin written by fftr
-     * and is always within bounds.  The assembly reads from data[2*m] (the
-     * Nyquist copy appended by fftr), but callers sometimes pass a buffer of
-     * only n_fft elements (without the +2 tail), making data[2*m] OOB.
-     * data[1] == data[2*m] in correct usage, so using data[1] is safe.
+     * Recover DC and Nyquist. This C ffti reads Nyquist from data[1] (the slot
+     * documented for callers). PIE ffti reads data[2*m] (== data[n_fft]).
+     * Callers must use a buffer of ESP_GMF_FFT_BUFFER_SIZE(n_fft); esp_gmf_fft_inverse
+     * syncs data[n_fft] from data[1] when they differ, so both slots match on entry.
      */
     int32_t nyquist = (int32_t)data[1];
     int32_t dc = (int32_t)data[0];

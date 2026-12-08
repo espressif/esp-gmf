@@ -40,7 +40,7 @@
 ### 进入工程目录
 
 ```bash
-cd $YOUR_ESP_ASRC_PATH/example/asrc_demo
+cd $YOUR_ESP_ASRC_PATH/examples/asrc_demo
 ```
 
 ### 设置目标芯片

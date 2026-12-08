@@ -9,7 +9,6 @@
 #include "string.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_private/esp_clk.h"
-#include "driver/sdmmc_host.h"
 #include "esp_log.h"
 
 #include "esp_gmf_oal_mem.h"
@@ -17,12 +16,14 @@
 #include "gmf_ut_common.h"
 
 static const char *TAG = "TEST_ESP_GMF_FIFO";
-static bool        read_is_done;
-static bool        write_is_done;
-static bool        is_abort_read;
-static bool        is_abort_write;
-static bool        read_run;
-static bool        write_run;
+static bool read_is_done;
+static bool write_is_done;
+static bool is_abort_read;
+static bool is_abort_write;
+static bool read_run;
+static bool write_run;
+static bool read_open_failed;
+static bool write_open_failed;
 
 static const char *file_name  = "/sdcard/gmf_ut_test.mp3";
 static const char *file2_name = "/sdcard/gmf_ut_test_out.mp3";
@@ -34,7 +35,8 @@ static void read_task(void *param)
     FILE *f = fopen(file_name, "rb");
     if (f == NULL) {
         ESP_LOGE(TAG, "Open file failed");
-        TEST_ASSERT_NOT_NULL(f);
+        read_open_failed = true;
+        esp_gmf_fifo_abort(fifo);
         goto read_task_err;
     }
 
@@ -84,7 +86,8 @@ static void write_task(void *param)
     FILE *f = fopen(file2_name, "wb+");
     if (f == NULL) {
         ESP_LOGE(TAG, "Open file failed");
-        TEST_ASSERT_NOT_NULL(f);
+        write_open_failed = true;
+        esp_gmf_fifo_abort(fifo);
         goto write_task_err;
     }
     int len = 4096;
@@ -127,8 +130,7 @@ TEST_CASE("FIFO read and write on different task", "[ESP_GMF_FIFO]")
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("ESP_GMF_FIFO", ESP_LOG_VERBOSE);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     esp_gmf_fifo_handle_t fifo = NULL;
     esp_gmf_fifo_create(10, 1, &fifo);
@@ -140,6 +142,8 @@ TEST_CASE("FIFO read and write on different task", "[ESP_GMF_FIFO]")
         ESP_LOGW(TAG, "Test FIFO with priority %d, %d\r\n", priority[i][0], priority[i][1]);
         read_is_done = false;
         write_is_done = false;
+        read_open_failed = false;
+        write_open_failed = false;
         xTaskCreate(read_task, "read", 4096, fifo, priority[i][0], NULL);
         xTaskCreate(write_task, "write", 4096, fifo, priority[i][1], NULL);
         while (1) {
@@ -148,6 +152,9 @@ TEST_CASE("FIFO read and write on different task", "[ESP_GMF_FIFO]")
                 break;
             }
         }
+        if (read_open_failed || write_open_failed) {
+            break;
+        }
         int ret = verify_two_files(file_name, file2_name);
         TEST_ASSERT_EQUAL(ret, ESP_OK);
         esp_gmf_fifo_reset(fifo);
@@ -155,8 +162,10 @@ TEST_CASE("FIFO read and write on different task", "[ESP_GMF_FIFO]")
 
     esp_gmf_fifo_destroy(fifo);
 
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
     vTaskDelay(10 / portTICK_PERIOD_MS);
+    TEST_ASSERT_FALSE_MESSAGE(read_open_failed, "Open input file failed");
+    TEST_ASSERT_FALSE_MESSAGE(write_open_failed, "Open output file failed");
 }
 
 TEST_CASE("Abort when FIFO read and write on different task", "[ESP_GMF_FIFO]")
@@ -164,8 +173,7 @@ TEST_CASE("Abort when FIFO read and write on different task", "[ESP_GMF_FIFO]")
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("ESP_GMF_FIFO", ESP_LOG_VERBOSE);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     esp_gmf_fifo_handle_t fifo = NULL;
     esp_gmf_fifo_create(10, 1, &fifo);
@@ -177,6 +185,8 @@ TEST_CASE("Abort when FIFO read and write on different task", "[ESP_GMF_FIFO]")
         ESP_LOGW(TAG, "Test FIFO with priority %d, %d\r\n", priority[i][0], priority[i][1]);
         read_is_done = false;
         write_is_done = false;
+        read_open_failed = false;
+        write_open_failed = false;
         is_abort_read = false;
         is_abort_write = false;
         xTaskCreate(read_task, "read", 4096, fifo, priority[i][0], NULL);
@@ -193,6 +203,9 @@ TEST_CASE("Abort when FIFO read and write on different task", "[ESP_GMF_FIFO]")
                 break;
             }
         }
+        if (read_open_failed || write_open_failed) {
+            break;
+        }
         if (write_run) {
             TEST_ASSERT_TRUE(is_abort_read);
         }
@@ -204,8 +217,10 @@ TEST_CASE("Abort when FIFO read and write on different task", "[ESP_GMF_FIFO]")
 
     esp_gmf_fifo_destroy(fifo);
 
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
     vTaskDelay(10 / portTICK_PERIOD_MS);
+    TEST_ASSERT_FALSE_MESSAGE(read_open_failed, "Open input file failed");
+    TEST_ASSERT_FALSE_MESSAGE(write_open_failed, "Open output file failed");
 }
 
 TEST_CASE("Abort and clear abort function", "[ESP_GMF_FIFO]")
@@ -257,6 +272,37 @@ TEST_CASE("Abort and clear abort function", "[ESP_GMF_FIFO]")
     blk.valid_size = sizeof(test_data);
     ret = esp_gmf_fifo_release_write(fifo, &blk, portMAX_DELAY);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, ret);
+
+    esp_gmf_fifo_destroy(fifo);
+}
+
+TEST_CASE("FIFO zero-byte non-EOS release_write rolls back", "[ESP_GMF_FIFO]")
+{
+    esp_gmf_fifo_handle_t fifo = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_fifo_create(2, 1, &fifo));
+    TEST_ASSERT_NOT_NULL(fifo);
+
+    esp_gmf_data_bus_block_t blk = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_fifo_acquire_write(fifo, &blk, 256, 0));
+    blk.valid_size = 0;
+    blk.is_last = false;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_fifo_release_write(fifo, &blk, 0));
+
+    /* Reader must not see a 0-byte non-EOS block */
+    esp_gmf_data_bus_block_t rblk = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_TIMEOUT, esp_gmf_fifo_acquire_read(fifo, &rblk, 256, 0));
+
+    /* Subsequent real write still succeeds and reuses the rolled-back slot */
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_fifo_acquire_write(fifo, &blk, 256, 0));
+    memset(blk.buf, 0x5A, 128);
+    blk.valid_size = 128;
+    blk.is_last = true;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_fifo_release_write(fifo, &blk, 0));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_fifo_acquire_read(fifo, &rblk, 256, 0));
+    TEST_ASSERT_EQUAL(128, rblk.valid_size);
+    TEST_ASSERT_TRUE(rblk.is_last);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_fifo_release_read(fifo, &rblk, 0));
 
     esp_gmf_fifo_destroy(fifo);
 }

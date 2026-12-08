@@ -49,8 +49,8 @@ struct render_dual_eyes_t {
 static int raw_write_cb(esp_video_render_frame_t *frame, void *ctx)
 {
     render_eyes_info_t *eye_info = (render_eyes_info_t *)ctx;
-    // Open stream
     if (eye_info->stream == NULL) {
+        video_render_mutex_lock(eye_info->eyes->lock, VIDEO_RENDER_MAX_LOCK_TIME);
         esp_video_render_stream_info_t stream_info = {
             .info = {
                 .format = frame->format,
@@ -63,6 +63,8 @@ static int raw_write_cb(esp_video_render_frame_t *frame, void *ctx)
         int ret = esp_video_render_stream_open(eye_info->render, &stream_info, &eye_info->stream);
         if (ret != ESP_VIDEO_RENDER_ERR_OK) {
             ESP_LOGE(TAG, "Fail to open stream ret %d", ret);
+            video_render_mutex_unlock(eye_info->eyes->lock);
+            return ret;
         }
         // Render in a separate task
         if (eye_info->eyes->render_async) {
@@ -71,6 +73,7 @@ static int raw_write_cb(esp_video_render_frame_t *frame, void *ctx)
         if (eye_info->rect.width && eye_info->rect.height) {
             esp_video_render_stream_set_disp_rect(eye_info->stream, &eye_info->rect);
         }
+        video_render_mutex_unlock(eye_info->eyes->lock);
     }
     return esp_video_render_stream_write(eye_info->stream, frame);
 }
@@ -118,6 +121,66 @@ static esp_gmf_err_io_t sink_release(void *handle, esp_gmf_payload_t *load, int 
     return ESP_GMF_IO_OK;
 }
 
+static esp_video_render_err_t open_eye_proc(render_eyes_info_t *eye_info, esp_video_render_frame_t *frame, int eye_idx)
+{
+    esp_video_render_err_t ret = ESP_VIDEO_RENDER_ERR_OK;
+    void *pool = NULL;
+    ret = esp_video_render_get_pool(eye_info->render, &pool);
+    if (ret != ESP_VIDEO_RENDER_ERR_OK) {
+        ESP_LOGE(TAG, "Fail to get render pool");
+        return ret;
+    }
+    ret = video_render_proc_create(pool, &eye_info->proc);
+    if (ret != ESP_VIDEO_RENDER_ERR_OK) {
+        ESP_LOGE(TAG, "Fail to create proc");
+        return ret;
+    }
+    esp_video_render_frame_info_t in_frame = {
+        .format = frame->format,
+        .width = frame->width,
+        .height = frame->height,
+    };
+    esp_video_render_disp_info_t disp_info = {};
+    esp_video_render_get_display_info(eye_info->render, &disp_info);
+    esp_video_render_frame_info_t out_frame = {
+        .format = disp_info.format,
+        .width = eye_info->rect.width ? eye_info->rect.width : frame->width,
+        .height = eye_info->rect.height ? eye_info->rect.height : frame->height,
+    };
+    if (eye_info->rect.width == disp_info.width &&
+        eye_info->rect.height == disp_info.height) {
+        ESP_LOGI(TAG, "Display on frame buffer for eye %d", eye_idx);
+        video_render_proc_set_out_port(eye_info->proc, sink_acquire, sink_release, eye_info);
+        esp_video_render_stream_info_t stream_info = {
+            .info = {
+                .format = disp_info.format,
+                .width = disp_info.width,
+                .height = disp_info.height,
+                .fps = eye_info->eyes->fps,
+            },
+        };
+        ret = esp_video_render_stream_open(eye_info->render, &stream_info, &eye_info->stream);
+        if (ret != ESP_VIDEO_RENDER_ERR_OK) {
+            ESP_LOGE(TAG, "Fail to open stream ret %d", ret);
+            return ret;
+        }
+        // Render in a separate task
+        if (eye_info->eyes->render_async) {
+            esp_video_render_stream_render_async(eye_info->stream);
+        }
+        if (eye_info->rect.width && eye_info->rect.height) {
+            esp_video_render_stream_set_disp_rect(eye_info->stream, &eye_info->rect);
+        }
+    } else {
+        video_render_proc_set_writer(eye_info->proc, raw_write_cb, eye_info);
+    }
+    ret = video_render_proc_open(eye_info->proc, &in_frame, &out_frame);
+    if (ret != ESP_VIDEO_RENDER_ERR_OK) {
+        ESP_LOGE(TAG, "Fail to open proc");
+    }
+    return ret;
+}
+
 static void dec_thread(void *arg)
 {
     render_eyes_info_t *eye_info = (render_eyes_info_t *)arg;
@@ -133,61 +196,12 @@ static void dec_thread(void *arg)
         }
         esp_video_render_frame_t *frame = (esp_video_render_frame_t *)data;
         do {
-            // Open proc firstly
+            // Open proc firstly, lock so that display rect set by user is not lost during open
             if (eye_info->proc == NULL) {
-                void *pool = NULL;
-                ret = esp_video_render_get_pool(eye_info->render, &pool);
+                video_render_mutex_lock(eye_info->eyes->lock, VIDEO_RENDER_MAX_LOCK_TIME);
+                ret = open_eye_proc(eye_info, frame, eye_idx);
+                video_render_mutex_unlock(eye_info->eyes->lock);
                 if (ret != ESP_VIDEO_RENDER_ERR_OK) {
-                    ESP_LOGE(TAG, "Fail to get render pool");
-                    break;
-                }
-                ret = video_render_proc_create(pool, &eye_info->proc);
-                if (ret != ESP_VIDEO_RENDER_ERR_OK) {
-                    ESP_LOGE(TAG, "Fail to create proc");
-                    break;
-                }
-                esp_video_render_frame_info_t in_frame = {
-                    .format = frame->format,
-                    .width = frame->width,
-                    .height = frame->height,
-                };
-                esp_video_render_disp_info_t disp_info = {};
-                esp_video_render_get_display_info(eye_info->render, &disp_info);
-                esp_video_render_frame_info_t out_frame = {
-                    .format = disp_info.format,
-                    .width = eye_info->rect.width ? eye_info->rect.width : frame->width,
-                    .height = eye_info->rect.height ? eye_info->rect.height : frame->height,
-                };
-                if (eye_info->rect.width == disp_info.width &&
-                    eye_info->rect.height == disp_info.height) {
-                    ESP_LOGI(TAG, "Display on frame buffer for eye %d", eye_idx);
-                    video_render_proc_set_out_port(eye_info->proc, sink_acquire, sink_release, eye_info);
-                    esp_video_render_stream_info_t stream_info = {
-                        .info = {
-                            .format = disp_info.format,
-                            .width = disp_info.width,
-                            .height = disp_info.height,
-                            .fps = eye_info->eyes->fps,
-                        },
-                    };
-                    ret = esp_video_render_stream_open(eye_info->render, &stream_info, &eye_info->stream);
-                    if (ret != ESP_VIDEO_RENDER_ERR_OK) {
-                        ESP_LOGE(TAG, "Fail to open stream ret %d", ret);
-                        break;
-                    }
-                    // Render in a separate task
-                    if (eye_info->eyes->render_async) {
-                        esp_video_render_stream_render_async(eye_info->stream);
-                    }
-                    if (eye_info->rect.width && eye_info->rect.height) {
-                        esp_video_render_stream_set_disp_rect(eye_info->stream, &eye_info->rect);
-                    }
-                } else {
-                    video_render_proc_set_writer(eye_info->proc, raw_write_cb, eye_info);
-                }
-                ret = video_render_proc_open(eye_info->proc, &in_frame, &out_frame);
-                if (ret != ESP_VIDEO_RENDER_ERR_OK) {
-                    ESP_LOGE(TAG, "Fail to open proc");
                     break;
                 }
             }
@@ -289,11 +303,13 @@ esp_video_render_err_t esp_video_render_dual_stream_set_display_rect(esp_video_r
         ESP_LOGE(TAG, "Out of display for eye %d", eyes_idx);
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
+    video_render_mutex_lock(eyes->lock, VIDEO_RENDER_MAX_LOCK_TIME);
     if (eye_info->stream) {
         esp_video_render_stream_set_disp_rect(eye_info->stream, rect);
     } else {
         eye_info->rect = *rect;
     }
+    video_render_mutex_unlock(eyes->lock);
     return ret;
 }
 

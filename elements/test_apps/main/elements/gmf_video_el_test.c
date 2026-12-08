@@ -13,16 +13,22 @@
 #include "esp_gmf_video_ppa.h"
 #include "esp_gmf_video_enc.h"
 #include "esp_gmf_video_dec.h"
+#include "esp_gmf_video_element.h"
 #include "esp_gmf_video_fps_cvt.h"
 #include "esp_gmf_video_overlay.h"
 #include "esp_gmf_pool.h"
 #include "esp_video_enc_default.h"
 #include "esp_video_dec_default.h"
+#include "esp_video_dec_reg.h"
 #include "esp_video_codec_utils.h"
 #include "gmf_video_pattern.h"
 #include "esp_gmf_video_param.h"
 #include "esp_gmf_caps_def.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "esp_gmf_oal_thread.h"
+#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -30,6 +36,7 @@
 #include "esp_gmf_video_crop.h"
 #include "esp_gmf_video_rotate.h"
 #include "esp_gmf_video_color_convert.h"
+#include "esp_gmf_new_databus.h"
 #include "gmf_loader_setup_defaults.h"
 #include "esp_fourcc.h"
 
@@ -77,6 +84,28 @@ bool esp_gmf_video_overlay_dst_format_supported(uint32_t format_id);
 #define VIDEO_EL_MAX_STACK_SIZE   (40 * 1024)
 #define TEST_COLOR_BAR_TOLERANCE  (24)
 #define TEST_DECODE_MIN_PSNR_DB   (24.0f)
+
+#define MOCK_BFRAME_DEC_TAG    ESP_FOURCC_TO_INT('B', 'F', 'R', 'M')
+#define MOCK_BFRAME_WIDTH      (16)
+#define MOCK_BFRAME_HEIGHT     (16)
+#define MOCK_BFRAME_YUV_BYTES  (MOCK_BFRAME_WIDTH * MOCK_BFRAME_HEIGHT * 3 / 2)
+#define MOCK_BFRAME_PKT_COUNT  (6)
+
+typedef struct {
+    uint32_t  step;
+} mock_bframe_dec_t;
+
+typedef struct {
+    uint8_t  *pkt_buf;
+    uint32_t  in_idx;
+    uint8_t  *out_buf;
+    uint32_t  out_buf_len;
+    uint64_t  emitted_pts[MOCK_BFRAME_PKT_COUNT];
+    uint32_t  emitted_cnt;
+    uint32_t  zero_non_eos_cnt;
+    uint32_t  zero_eos_cnt;
+    bool      empty_eos_tail;
+} mock_bframe_io_ctx_t;
 
 typedef enum {
     VERIFY_BAR_ROTATE_NONE = 0,
@@ -211,6 +240,296 @@ static esp_gmf_element_handle_t get_element_by_caps_from_pipe(esp_gmf_pipeline_h
     return NULL;
 }
 
+static const esp_video_codec_pixel_fmt_t s_mock_bframe_fmts[] = {
+    ESP_VIDEO_CODEC_PIXEL_FMT_YUV420P,
+};
+
+static esp_vc_err_t mock_bframe_get_caps(esp_video_dec_caps_t *caps)
+{
+    memset(caps, 0, sizeof(*caps));
+    caps->in_frame_align = 1;
+    caps->out_frame_align = 16;
+    caps->out_fmts = s_mock_bframe_fmts;
+    caps->out_fmt_num = ELEMS(s_mock_bframe_fmts);
+    caps->typical_res.width = MOCK_BFRAME_WIDTH;
+    caps->typical_res.height = MOCK_BFRAME_HEIGHT;
+    caps->typical_fps = 30;
+    return ESP_VC_ERR_OK;
+}
+
+static esp_vc_err_t mock_bframe_open(esp_video_dec_cfg_t *cfg, esp_video_dec_handle_t *h)
+{
+    (void)cfg;
+    mock_bframe_dec_t *dec = (mock_bframe_dec_t *)calloc(1, sizeof(mock_bframe_dec_t));
+    if (dec == NULL) {
+        return ESP_VC_ERR_NO_MEMORY;
+    }
+    *h = dec;
+    return ESP_VC_ERR_OK;
+}
+
+static esp_vc_err_t mock_bframe_decode(esp_video_dec_handle_t h, esp_video_dec_in_frame_t *in_frame,
+                                       esp_video_dec_out_frame_t *out_frame)
+{
+    mock_bframe_dec_t *dec = (mock_bframe_dec_t *)h;
+    if (out_frame->size < MOCK_BFRAME_YUV_BYTES) {
+        return ESP_VC_ERR_BUF_NOT_ENOUGH;
+    }
+    /* Simulate has_b_frames=2: input DTS stream {0, 133, 67, 33, 100, 167} ->
+     * steps 1 & 2 buffer reference frames (decoded_size=0), steps 0,3,4,5 emit {0, 33, 67, 100}. */
+    static const uint32_t k_out_size[MOCK_BFRAME_PKT_COUNT] = {
+        MOCK_BFRAME_YUV_BYTES, 0, 0, MOCK_BFRAME_YUV_BYTES, MOCK_BFRAME_YUV_BYTES, MOCK_BFRAME_YUV_BYTES,
+    };
+    static const uint32_t k_out_pts[MOCK_BFRAME_PKT_COUNT] = {
+        0, 0, 0, 33, 67, 100,
+    };
+    uint32_t step = dec->step++;
+    in_frame->consumed = in_frame->size;
+    if (step >= MOCK_BFRAME_PKT_COUNT) {
+        out_frame->decoded_size = 0;
+        out_frame->pts = in_frame->pts;
+        return ESP_VC_ERR_OK;
+    }
+    out_frame->decoded_size = k_out_size[step];
+    out_frame->pts = k_out_pts[step];
+    if (out_frame->decoded_size > 0) {
+        memset(out_frame->data, (int)(step + 1), out_frame->decoded_size);
+    }
+    return ESP_VC_ERR_OK;
+}
+
+static esp_vc_err_t mock_bframe_get_info(esp_video_dec_handle_t h, esp_video_codec_frame_info_t *info)
+{
+    (void)h;
+    memset(info, 0, sizeof(*info));
+    info->res.width = MOCK_BFRAME_WIDTH;
+    info->res.height = MOCK_BFRAME_HEIGHT;
+    info->fps = 30;
+    return ESP_VC_ERR_OK;
+}
+
+static esp_vc_err_t mock_bframe_set(esp_video_dec_handle_t h, esp_video_dec_set_type_t type, void *data, uint32_t size)
+{
+    (void)h;
+    (void)type;
+    (void)data;
+    (void)size;
+    return ESP_VC_ERR_NOT_SUPPORTED;
+}
+
+static esp_vc_err_t mock_bframe_close(esp_video_dec_handle_t h)
+{
+    free(h);
+    return ESP_VC_ERR_OK;
+}
+
+static esp_gmf_err_io_t mock_bframe_in_acquire(void *handle, esp_gmf_payload_t *load, uint32_t wanted_size, int wait_ticks)
+{
+    (void)wanted_size;
+    (void)wait_ticks;
+    static const uint64_t k_in_pts[MOCK_BFRAME_PKT_COUNT + 1] = {0, 133, 67, 33, 100, 167, 200};
+    mock_bframe_io_ctx_t *ctx = (mock_bframe_io_ctx_t *)handle;
+    uint32_t total_pkts = ctx->empty_eos_tail ? (MOCK_BFRAME_PKT_COUNT + 1) : MOCK_BFRAME_PKT_COUNT;
+    if (ctx->in_idx >= total_pkts) {
+        return ESP_GMF_IO_ABORT;
+    }
+    uint32_t i = ctx->in_idx++;
+    load->buf = ctx->pkt_buf;
+    load->buf_length = 16;
+    load->valid_size = 16;
+    load->pts = k_in_pts[i];
+    load->is_done = (i == total_pkts - 1);
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t mock_bframe_in_release(void *handle, esp_gmf_payload_t *load, int wait_ticks)
+{
+    (void)handle;
+    (void)load;
+    (void)wait_ticks;
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t mock_bframe_out_acquire(void *handle, esp_gmf_payload_t *load, uint32_t wanted_size, int wait_ticks)
+{
+    (void)wanted_size;
+    (void)wait_ticks;
+    mock_bframe_io_ctx_t *ctx = (mock_bframe_io_ctx_t *)handle;
+    /* In pool mode load->buf already points into pool_port's buffer; in direct mode supply out_buf */
+    if (load->buf == NULL) {
+        load->buf = ctx->out_buf;
+        load->buf_length = ctx->out_buf_len;
+    }
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t mock_bframe_out_release(void *handle, esp_gmf_payload_t *load, int wait_ticks)
+{
+    (void)wait_ticks;
+    mock_bframe_io_ctx_t *ctx = (mock_bframe_io_ctx_t *)handle;
+    if (load->valid_size > 0) {
+        if (ctx->emitted_cnt < MOCK_BFRAME_PKT_COUNT) {
+            ctx->emitted_pts[ctx->emitted_cnt] = load->pts;
+        }
+        ctx->emitted_cnt++;
+    } else if (load->is_done) {
+        ctx->zero_eos_cnt++;
+    } else {
+        ctx->zero_non_eos_cnt++;
+    }
+    return ESP_GMF_IO_OK;
+}
+
+static void run_mock_bframe_pts_case(bool use_out_pool)
+{
+    esp_gmf_video_dec_cfg_t cfg = {
+        .codec_cc = MOCK_BFRAME_DEC_TAG,
+    };
+    esp_gmf_element_handle_t dec_el = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_dec_init(&cfg, &dec_el));
+    TEST_ASSERT_NOT_NULL(dec_el);
+
+    if (use_out_pool) {
+        TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_dec_set_out_pool(dec_el, 2));
+    }
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_dec_set_dst_format(dec_el, ESP_FOURCC_YUV420P));
+    esp_gmf_info_video_t src_info = {
+        .format_id = ESP_FOURCC_H264,
+        .width = MOCK_BFRAME_WIDTH,
+        .height = MOCK_BFRAME_HEIGHT,
+        .fps = 30,
+    };
+    esp_gmf_video_el_set_src_info(dec_el, &src_info);
+
+    mock_bframe_io_ctx_t io_ctx = {
+        .empty_eos_tail = true,
+    };
+    uint32_t alloc_out = 0;
+    io_ctx.pkt_buf = (uint8_t *)calloc(1, 32);
+    io_ctx.out_buf = esp_video_codec_align_alloc(64, 1024, &alloc_out);
+    io_ctx.out_buf_len = alloc_out;
+    TEST_ASSERT_NOT_NULL(io_ctx.pkt_buf);
+    TEST_ASSERT_NOT_NULL(io_ctx.out_buf);
+
+    esp_gmf_port_handle_t in_port = NEW_ESP_GMF_PORT_IN_BLOCK(mock_bframe_in_acquire, mock_bframe_in_release,
+                                                              NULL, &io_ctx, 0, ESP_GMF_MAX_DELAY);
+    esp_gmf_port_handle_t out_port = NEW_ESP_GMF_PORT_OUT_BLOCK(mock_bframe_out_acquire, mock_bframe_out_release,
+                                                                NULL, &io_ctx, 0, ESP_GMF_MAX_DELAY);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_element_register_in_port(dec_el, in_port));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_element_register_out_port(dec_el, out_port));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_open(dec_el, NULL));
+    for (int i = 0; i <= MOCK_BFRAME_PKT_COUNT; i++) {
+        esp_gmf_job_err_t jret = ESP_GMF_ELEMENT_GET(dec_el)->ops.process(dec_el, NULL);
+        if (i == 1 || i == 2) {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_CONTINUE, jret);
+        } else if (i == MOCK_BFRAME_PKT_COUNT) {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_DONE, jret);
+        } else {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, jret);
+        }
+    }
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_close(dec_el, NULL));
+
+    TEST_ASSERT_EQUAL_UINT32(4, io_ctx.emitted_cnt);
+    TEST_ASSERT_EQUAL_UINT64(0, io_ctx.emitted_pts[0]);
+    TEST_ASSERT_EQUAL_UINT64(33, io_ctx.emitted_pts[1]);
+    TEST_ASSERT_EQUAL_UINT64(67, io_ctx.emitted_pts[2]);
+    TEST_ASSERT_EQUAL_UINT64(100, io_ctx.emitted_pts[3]);
+    TEST_ASSERT_EQUAL_UINT32(1, io_ctx.zero_eos_cnt);
+    if (use_out_pool) {
+        TEST_ASSERT_EQUAL_UINT32(0, io_ctx.zero_non_eos_cnt);
+    }
+
+    esp_gmf_obj_delete(dec_el);
+    free(io_ctx.pkt_buf);
+    esp_video_codec_free(io_ctx.out_buf);
+}
+
+static void run_mock_bframe_fifo_color_cvt_case(void)
+{
+    esp_gmf_db_handle_t fifo_db = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_new_fifo(4, 1, &fifo_db));
+    TEST_ASSERT_NOT_NULL(fifo_db);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_set_align(fifo_db, 64, 64));
+
+    esp_gmf_video_dec_cfg_t dec_cfg = {.codec_cc = MOCK_BFRAME_DEC_TAG};
+    esp_gmf_element_handle_t dec_el = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_dec_init(&dec_cfg, &dec_el));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_dec_set_dst_format(dec_el, ESP_FOURCC_YUV420P));
+    esp_gmf_info_video_t dec_src = {
+        .format_id = ESP_FOURCC_H264,
+        .width = MOCK_BFRAME_WIDTH,
+        .height = MOCK_BFRAME_HEIGHT,
+        .fps = 30,
+    };
+    esp_gmf_video_el_set_src_info(dec_el, &dec_src);
+
+    esp_imgfx_color_convert_cfg_t cvt_cfg = DEFAULT_ESP_GMF_COLOR_CONVERT_CONFIG();
+    cvt_cfg.in_res.width = MOCK_BFRAME_WIDTH;
+    cvt_cfg.in_res.height = MOCK_BFRAME_HEIGHT;
+    cvt_cfg.in_pixel_fmt = ESP_IMGFX_PIXEL_FMT_I420;
+    esp_gmf_element_handle_t cvt_el = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_color_convert_init(&cvt_cfg, &cvt_el));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_color_convert_dst_format(cvt_el, ESP_FOURCC_RGB16));
+
+    mock_bframe_io_ctx_t in_ctx = {0};
+    mock_bframe_io_ctx_t out_ctx = {0};
+    uint32_t alloc_out = 0;
+    in_ctx.pkt_buf = (uint8_t *)calloc(1, 32);
+    out_ctx.out_buf = esp_video_codec_align_alloc(64, 1024, &alloc_out);
+    out_ctx.out_buf_len = alloc_out;
+    TEST_ASSERT_NOT_NULL(in_ctx.pkt_buf);
+    TEST_ASSERT_NOT_NULL(out_ctx.out_buf);
+
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_element_register_in_port(dec_el,
+                                                       NEW_ESP_GMF_PORT_IN_BLOCK(mock_bframe_in_acquire, mock_bframe_in_release,
+                                                                                 NULL, &in_ctx, 0, ESP_GMF_MAX_DELAY)));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_element_register_out_port(dec_el,
+                                                        NEW_ESP_GMF_PORT_OUT_BLOCK(esp_gmf_db_acquire_write, esp_gmf_db_release_write,
+                                                                                   NULL, fifo_db, 0, ESP_GMF_MAX_DELAY)));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_element_register_in_port(cvt_el,
+                                                       NEW_ESP_GMF_PORT_IN_BLOCK(esp_gmf_db_acquire_read, esp_gmf_db_release_read,
+                                                                                 NULL, fifo_db, 0, ESP_GMF_MAX_DELAY)));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_element_register_out_port(cvt_el,
+                                                        NEW_ESP_GMF_PORT_OUT_BLOCK(mock_bframe_out_acquire, mock_bframe_out_release,
+                                                                                   NULL, &out_ctx, 0, ESP_GMF_MAX_DELAY)));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_open(dec_el, NULL));
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_open(cvt_el, NULL));
+
+    for (int i = 0; i < MOCK_BFRAME_PKT_COUNT; i++) {
+        esp_gmf_job_err_t jret = ESP_GMF_ELEMENT_GET(dec_el)->ops.process(dec_el, NULL);
+        if (i == 1 || i == 2) {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_CONTINUE, jret);
+        } else if (i == MOCK_BFRAME_PKT_COUNT - 1) {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_DONE, jret);
+        } else {
+            TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, jret);
+        }
+    }
+
+    /* Non-pool vid_dec across esp_gmf_fifo must deliver only the 4 decoded frames (no 0-byte FAIL) */
+    for (int f = 0; f < 4; f++) {
+        esp_gmf_job_err_t cret = ESP_GMF_ELEMENT_GET(cvt_el)->ops.process(cvt_el, NULL);
+        TEST_ASSERT_EQUAL((f == 3) ? ESP_GMF_JOB_ERR_DONE : ESP_GMF_JOB_ERR_OK, cret);
+    }
+    TEST_ASSERT_EQUAL_UINT32(4, out_ctx.emitted_cnt);
+    TEST_ASSERT_EQUAL_UINT32(0, out_ctx.zero_non_eos_cnt);
+
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_close(dec_el, NULL));
+    TEST_ASSERT_EQUAL(ESP_GMF_JOB_ERR_OK, esp_gmf_element_process_close(cvt_el, NULL));
+    esp_gmf_obj_delete(dec_el);
+    esp_gmf_obj_delete(cvt_el);
+    esp_gmf_db_deinit(fifo_db);
+    free(in_ctx.pkt_buf);
+    esp_video_codec_free(out_ctx.out_buf);
+}
+
 static void get_pattern_info(pattern_info_t *info, bool is_out)
 {
     if (is_out == false) {
@@ -248,6 +567,11 @@ static int allocate_src_pattern(uint32_t src_codec, bool copy)
         .height = video_el_inst.src_res.height,
     };
     video_el_inst.src_size = esp_video_codec_get_image_size((esp_video_codec_pixel_fmt_t)src_codec, &res);
+    if (video_el_inst.src_size == 0 &&
+        (src_codec == ESP_FOURCC_YVYU || src_codec == ESP_FOURCC_VYUY)) {
+        /* Codec helper has no YVYU/VYUY entry; both are packed 4:2:2, 2 bytes per pixel. */
+        video_el_inst.src_size = (uint32_t)res.width * res.height * 2;
+    }
     video_el_inst.src_pixel = esp_gmf_oal_malloc_align(TEST_VIDEO_ALIGNMENT, video_el_inst.src_size);
     if (video_el_inst.src_pixel == NULL) {
         return -1;
@@ -1158,6 +1482,10 @@ TEST_CASE("PPA blend TEST", "[ESP_GMF_VIDEO][leaks=1400]")
          "PPA blend RGB565 LE dst (native PPA_BLEND_COLOR_MODE_RGB565)"},
         {ESP_FOURCC_RGB16_BE, true, true,
          "PPA blend RGB565 BE dst (RGB565 + bg_byte_swap)"},
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3)
+        {ESP_FOURCC_YVYU, false, false,
+         "PPA blend YVYU is background input only; blend output aborts in the driver"},
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3) */
     };
 
     for (size_t i = 0; i < ELEMS(blend_cases); i++) {
@@ -1204,6 +1532,10 @@ TEST_CASE("vid_ppa soft color convert integration", "[ESP_GMF_VIDEO][leaks=1400]
          "2D-DMA only: RGB565_BE -> BGR888 same resolution (check_2ddma_supported, use_ppa=0)", false},
         {ESP_FOURCC_YUYV, ESP_FOURCC_RGB16,
          "PPA native: YUYV -> RGB565 (hw_native via PPA, use_ppa=1, soft_in=0 soft_out=0)", false},
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3)
+        {ESP_FOURCC_YVYU, ESP_FOURCC_RGB16,
+         "PPA native: YVYU -> RGB565 (YVYU src and RGB565 dst are both PPA modes)", false},
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3) */
         {ESP_FOURCC_YUV420P, ESP_FOURCC_RGB16,
          "PPA + software pre-color: YUV420P -> RGB565 (soft_in=1, bridge to PPA src fmt)", false},
         {ESP_FOURCC_RGB16, ESP_FOURCC_YUYV,
@@ -1316,6 +1648,74 @@ TEST_CASE("vid_ppa scale/rotate performance", "[ESP_GMF_VIDEO][leaks=1400]")
         esp_gmf_pipeline_reset(res.pipe);
         esp_gmf_pipeline_loading_jobs(res.pipe);
     }
+    release_convert_pipeline(&res);
+}
+
+static void vid_ppa_reopen_once(convert_res_t *res, uint16_t src_w, uint16_t src_h,
+                                bool expect_bypass, uint16_t out_w, uint16_t out_h, const char *desc)
+{
+    ESP_LOGI(TAG, "vid_ppa reopen: %s", desc);
+    video_el_inst.src_res.width = src_w;
+    video_el_inst.src_res.height = src_h;
+    video_el_inst.out_res.width = out_w;
+    video_el_inst.out_res.height = out_h;
+    video_el_inst.out_codec = ESP_FOURCC_RGB16;
+    video_el_inst.rotate_degree = 0;
+    TEST_ASSERT_EQUAL(0, allocate_src_pattern(ESP_FOURCC_RGB16, false));
+
+    esp_gmf_info_video_t info = {
+        .format_id = ESP_FOURCC_RGB16,
+        .width = src_w,
+        .height = src_h,
+    };
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_report_info(res->pipe, ESP_GMF_INFO_VIDEO, &info, sizeof(info)));
+    TEST_ASSERT_EQUAL_MESSAGE(ESP_GMF_ERR_OK, esp_gmf_pipeline_run(res->pipe), desc);
+    vTaskDelay(100 / portTICK_RATE_MS);
+    TEST_ASSERT_EQUAL_MESSAGE(ESP_GMF_ERR_OK, esp_gmf_pipeline_stop(res->pipe), desc);
+
+    verify_raw_frame_output();
+    if (expect_bypass) {
+        /* Bypass shares the source payload, so the output is the source frame, not a scaled buffer. */
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(video_el_inst.src_size, video_el_inst.out_size, desc);
+        TEST_ASSERT_TRUE_MESSAGE(video_el_inst.out_pixel == video_el_inst.src_pixel, desc);
+    } else {
+        TEST_ASSERT_TRUE_MESSAGE(video_el_inst.out_pixel != video_el_inst.src_pixel, desc);
+        verify_color_bars(NULL, VERIFY_BAR_ROTATE_NONE, TEST_COLOR_BAR_TOLERANCE);
+    }
+
+    free_video_el_inst();
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_reset(res->pipe));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_loading_jobs(res->pipe));
+}
+
+TEST_CASE("vid_ppa reopen keeps bypass or explicit dst", "[ESP_GMF_VIDEO][leaks=1400]")
+{
+    esp_log_level_set("*", ESP_LOG_INFO);
+    convert_res_t res;
+    memset(&video_el_inst, 0, sizeof(video_el_test_t));
+    TEST_ASSERT_EQUAL(0, prepare_pool(&res));
+    const char *name[] = {"vid_ppa", NULL};
+    TEST_ASSERT_EQUAL(0, prepare_convert_pipeline(&res, name));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_param_set_dst_format(res.convert_hd, ESP_FOURCC_RGB16));
+
+    /* No destination size: open derives it from the source and bypasses.
+     * After close, that derived 640x480 must not stick and scale the next 320x240 source up. */
+    vid_ppa_reopen_once(&res, 640, 480, true, 640, 480,
+                        "open 640x480 with auto dst bypasses");
+    vid_ppa_reopen_once(&res, 320, 240, true, 320, 240,
+                        "reopen 320x240 still bypasses instead of scaling up to 640x480");
+
+    /* An explicit destination is not auto, so close/reopen must keep it and scale. */
+    esp_gmf_video_resolution_t kept_dst = {
+        .width = 640,
+        .height = 480,
+    };
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_param_set_dst_resolution(res.convert_hd, &kept_dst));
+    vid_ppa_reopen_once(&res, 640, 480, true, 640, 480,
+                        "explicit 640x480 matches source and bypasses");
+    vid_ppa_reopen_once(&res, 320, 240, false, 640, 480,
+                        "reopen 320x240 keeps explicit 640x480 and scales up");
+
     release_convert_pipeline(&res);
 }
 
@@ -1934,6 +2334,102 @@ TEST_CASE("FPS convert only", "[ESP_GMF_VIDEO][leaks=1400]")
     ESP_GMF_MEM_SHOW(TAG);
 }
 
+#define OVERLAY_MID_WIN_W    (32)
+#define OVERLAY_MID_WIN_H    (24)
+#define OVERLAY_MID_FRAME_W  (320)
+#define OVERLAY_MID_FRAME_H  (240)
+
+typedef struct {
+    volatile bool      stall;
+    volatile bool      waiting;
+    int                acquire_count;
+    SemaphoreHandle_t  sem;
+} overlay_stall_ctx_t;
+
+typedef struct {
+    esp_gmf_element_handle_t    hd;
+    esp_gmf_overlay_rgn_info_t  added;
+    esp_gmf_overlay_rgn_info_t  restored;
+    esp_gmf_err_t               ret;
+    volatile bool               done;
+    esp_gmf_oal_thread_t        thread;
+} overlay_mid_job_t;
+
+static esp_gmf_overlay_rgn_info_t overlay_small_rgn(uint8_t index, uint16_t x, uint16_t y)
+{
+    esp_gmf_overlay_rgn_info_t rgn = {
+        .format_id = ESP_FOURCC_RGB16,
+        .dst_rgn = {
+            .x = x,
+            .y = y,
+            .width = OVERLAY_MID_WIN_W,
+            .height = OVERLAY_MID_WIN_H,
+        },
+        .rgn_index = index,
+    };
+    return rgn;
+}
+
+static bool overlay_wait_flag(volatile bool *flag, bool expect, int timeout_ms)
+{
+    int left = timeout_ms;
+    while (*flag != expect && left > 0) {
+        vTaskDelay(10 / portTICK_RATE_MS);
+        left -= 10;
+    }
+    return *flag == expect;
+}
+
+static esp_gmf_err_io_t overlay_stall_acquire(void *handle, esp_gmf_payload_t *load, uint32_t wanted_size, int wait_ticks)
+{
+    overlay_stall_ctx_t *ctx = (overlay_stall_ctx_t *)handle;
+    if (ctx->stall) {
+        ctx->waiting = true;
+        BaseType_t taken = xSemaphoreTake(ctx->sem, pdMS_TO_TICKS(3000));
+        ctx->waiting = false;
+        if (taken != pdTRUE) {
+            return ESP_GMF_IO_FAIL;
+        }
+    }
+    load->pts = 200;
+    load->buf = video_el_inst.overlay_data;
+    load->valid_size = video_el_inst.overlay_size;
+    load->buf_length = video_el_inst.overlay_size;
+    ctx->acquire_count++;
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t overlay_stall_release(void *handle, esp_gmf_payload_t *load, uint32_t wanted_size, int wait_ticks)
+{
+    (void)handle;
+    (void)load;
+    (void)wanted_size;
+    (void)wait_ticks;
+    return ESP_GMF_IO_OK;
+}
+
+static void overlay_mid_job_func(void *arg)
+{
+    overlay_mid_job_t *job = (overlay_mid_job_t *)arg;
+    job->ret = esp_gmf_video_param_set_overlay_rgn(job->hd, &job->added);
+    if (job->ret == ESP_GMF_ERR_OK) {
+        job->ret = esp_gmf_video_param_overlay_enable(job->hd, false);
+    }
+    if (job->ret == ESP_GMF_ERR_OK) {
+        job->ret = esp_gmf_video_param_set_overlay_rgn(job->hd, &job->restored);
+    }
+    if (job->ret == ESP_GMF_ERR_OK) {
+        job->ret = esp_gmf_video_param_overlay_enable(job->hd, true);
+    }
+    esp_gmf_oal_thread_t self = job->thread;
+    while (self == NULL) {
+        vTaskDelay(1);
+        self = job->thread;
+    }
+    job->done = true;
+    esp_gmf_oal_thread_delete(self);
+}
+
 TEST_CASE("Overlay mixer SW", "[ESP_GMF_VIDEO][leaks=1400]")
 {
     esp_log_level_set("*", ESP_LOG_INFO);
@@ -1941,6 +2437,93 @@ TEST_CASE("Overlay mixer SW", "[ESP_GMF_VIDEO][leaks=1400]")
     media_lib_add_default_adapter();
 #endif  /* MEDIA_LIB_MEM_TEST */
     overlay_run_suite("SW", OVERLAY_SW_FRAME_WIDTH, OVERLAY_SW_FRAME_HEIGHT, false);
+}
+
+TEST_CASE("Overlay disable and add region while running", "[ESP_GMF_VIDEO][leaks=1400]")
+{
+    esp_log_level_set("*", ESP_LOG_INFO);
+    convert_res_t res;
+    memset(&video_el_inst, 0, sizeof(video_el_test_t));
+    video_el_inst.src_res.width = OVERLAY_MID_FRAME_W;
+    video_el_inst.src_res.height = OVERLAY_MID_FRAME_H;
+    TEST_ASSERT_EQUAL(0, prepare_pool(&res));
+    const char *name[] = {"vid_overlay", NULL};
+    TEST_ASSERT_EQUAL(0, prepare_convert_pipeline(&res, name));
+    TEST_ASSERT_EQUAL(0, allocate_src_pattern(ESP_FOURCC_RGB16, false));
+
+    video_el_inst.overlay_res.width = OVERLAY_MID_WIN_W;
+    video_el_inst.overlay_res.height = OVERLAY_MID_WIN_H;
+    esp_video_codec_resolution_t overlay_res = {
+        .width = OVERLAY_MID_WIN_W,
+        .height = OVERLAY_MID_WIN_H,
+    };
+    video_el_inst.overlay_size = esp_video_codec_get_image_size((esp_video_codec_pixel_fmt_t)ESP_FOURCC_RGB16, &overlay_res);
+    video_el_inst.overlay_data = esp_gmf_oal_malloc_align(TEST_VIDEO_ALIGNMENT, video_el_inst.overlay_size);
+    TEST_ASSERT_NOT_NULL(video_el_inst.overlay_data);
+    fill_overlay_color_bar();
+    video_el_inst.out_res = video_el_inst.src_res;
+    video_el_inst.out_codec = ESP_FOURCC_RGB16;
+
+    esp_gmf_overlay_rgn_info_t first = overlay_small_rgn(0, 8, 8);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_param_set_overlay_rgn(res.overlay_hd, &first));
+
+    overlay_stall_ctx_t stall = {
+        .sem = xSemaphoreCreateBinary(),
+    };
+    TEST_ASSERT_NOT_NULL(stall.sem);
+    esp_gmf_port_handle_t overlay_port = NEW_ESP_GMF_PORT_IN_BLOCK(overlay_stall_acquire, overlay_stall_release,
+                                                                   NULL, &stall, 0, ESP_GMF_MAX_DELAY);
+    esp_gmf_video_param_set_overlay_port(res.overlay_hd, overlay_port);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_video_param_overlay_enable(res.overlay_hd, true));
+
+    esp_gmf_info_video_t info = {
+        .format_id = ESP_FOURCC_RGB16,
+        .width = OVERLAY_MID_FRAME_W,
+        .height = OVERLAY_MID_FRAME_H,
+        .fps = 10,
+    };
+    esp_gmf_pipeline_report_info(res.pipe, ESP_GMF_INFO_VIDEO, &info, sizeof(info));
+    esp_gmf_pipeline_reset(res.pipe);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_loading_jobs(res.pipe));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_run(res.pipe));
+    vTaskDelay(80 / portTICK_RATE_MS);
+    uint32_t frames_before = video_el_inst.out_frame_count;
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(0, frames_before, "overlay produced no frame before reconfigure");
+
+    stall.stall = true;
+    TEST_ASSERT_TRUE_MESSAGE(overlay_wait_flag(&stall.waiting, true, 1000),
+                             "overlay acquire did not block");
+
+    overlay_mid_job_t job = {
+        .hd = res.overlay_hd,
+        .added = overlay_small_rgn(1, 48, 8),
+        .restored = overlay_small_rgn(0, 8, 8),
+        .ret = ESP_GMF_ERR_FAIL,
+    };
+    int core_id = (int)xTaskGetCoreID(NULL);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_oal_thread_create(&job.thread, "ov_cfg", overlay_mid_job_func, &job,
+                                                                4096, 4, false, core_id));
+    bool finished = overlay_wait_flag(&job.done, true, 1000);
+    if (finished == false) {
+        stall.stall = false;
+        xSemaphoreGive(stall.sem);
+        overlay_wait_flag(&job.done, true, 1000);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(finished, "disable/set_rgn/enable deadlocked while overlay acquire blocked");
+    TEST_ASSERT_EQUAL_MESSAGE(ESP_GMF_ERR_OK, job.ret, "mid-run overlay reconfigure failed");
+
+    stall.stall = false;
+    xSemaphoreGive(stall.sem);
+    vTaskDelay(150 / portTICK_RATE_MS);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_stop(res.pipe));
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(frames_before, video_el_inst.out_frame_count,
+                                            "pipeline stopped producing frames after reconfigure");
+    TEST_ASSERT_GREATER_THAN_MESSAGE(0, stall.acquire_count, "overlay port was never acquired");
+
+    vSemaphoreDelete(stall.sem);
+    free_video_el_inst();
+    release_convert_pipeline(&res);
+    esp_gmf_port_deinit(overlay_port);
 }
 
 #if CONFIG_SOC_PPA_SUPPORTED
@@ -2044,4 +2627,27 @@ TEST_CASE("Encoder to Decode with out pool", "[ESP_GMF_VIDEO][leaks=1400]")
     media_lib_stop_mem_trace();
 #endif  /* MEDIA_LIB_MEM_TEST */
     ESP_GMF_MEM_SHOW(TAG);
+}
+
+TEST_CASE("Decoder preserves reordered B-frame PTS", "[ESP_GMF_VIDEO][leaks=1400]")
+{
+    esp_video_codec_desc_t desc = {
+        .codec_type = ESP_VIDEO_CODEC_TYPE_H264,
+        .codec_cc = MOCK_BFRAME_DEC_TAG,
+    };
+    static const esp_video_dec_ops_t ops = {
+        .get_caps = mock_bframe_get_caps,
+        .open = mock_bframe_open,
+        .decode = mock_bframe_decode,
+        .get_frame_info = mock_bframe_get_info,
+        .set = mock_bframe_set,
+        .close = mock_bframe_close,
+    };
+    TEST_ASSERT_EQUAL(ESP_VC_ERR_OK, esp_video_dec_register(&desc, &ops));
+
+    run_mock_bframe_pts_case(false);
+    run_mock_bframe_pts_case(true);
+    run_mock_bframe_fifo_color_cvt_case();
+
+    TEST_ASSERT_EQUAL(ESP_VC_ERR_OK, esp_video_dec_unregister(&desc));
 }

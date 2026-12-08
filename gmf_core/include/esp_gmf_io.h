@@ -225,6 +225,9 @@ esp_gmf_err_t esp_gmf_io_get_score(esp_gmf_io_handle_t handle, const char *url, 
  * @return
  *       - ESP_GMF_ERR_OK           On success
  *       - ESP_GMF_ERR_INVALID_ARG  Invalid argument
+ *       - ESP_GMF_ERR_NOT_READY    No open callback is registered
+ *       - ESP_GMF_ERR_ABORT        Open operation aborted
+ *       - Others                   Failed to open the I/O handle
  */
 esp_gmf_err_t esp_gmf_io_open(esp_gmf_io_handle_t handle);
 
@@ -249,7 +252,7 @@ esp_gmf_err_t esp_gmf_io_seek(esp_gmf_io_handle_t handle, uint64_t seek_byte_pos
 
 /**
  * @brief  Close a GMF I/O handle
- *         If the IO task is active, this function will block and wait up to `task_timeout_ms` for the task to finish
+ *         If the writer IO task is active (not aborted or held), this function waits up to `task_timeout_ms` for the task to finish
  *         If both prev_close and thread are valid, they will be called before executing the IO close operation
  *
  * @param[in]  handle  GMF I/O handle to close

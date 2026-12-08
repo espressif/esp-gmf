@@ -29,61 +29,51 @@ static const char *TAG = "ESP_PLAYER_PIPE_EVT";
 esp_gmf_err_t _video_decoder_pipe_event_handler(esp_gmf_event_pkt_t *event, void *ctx)
 {
     esp_player_stream_t *stream = (esp_player_stream_t *)ctx;
-    esp_player_cmd_msg_t cmd = {
-        .cmd_type = ESP_PLAYER_CMD_FINISHED,
-        .data = stream->video_side->decoder,
-        .data_len = sizeof(stream->video_side->decoder)};
     if (event->type == ESP_GMF_EVT_TYPE_CHANGE_STATE) {
         switch (event->sub) {
             case ESP_GMF_EVENT_STATE_RUNNING:
-                stream->task_status |= TASK_STATUS_VIDEO_DECODER_RUNNING;
-                stream->runned_status |= TASK_STATUS_VIDEO_DECODER_RUNNING;
                 if (stream->extractor == NULL) {
                     player_set_events(stream, _CTRL_PLAYER_RUN);
                 }
+                player_send_pipe_state_cmd(stream, PLAYER_PIPE_VIDEO_DEC, ESP_GMF_EVENT_STATE_RUNNING);
                 break;
             case ESP_GMF_EVENT_STATE_STOPPED:
-                ESP_LOGD(TAG, "Video decoder stopped, task_status: %" PRIu8 " runned_status: %" PRIu8 " expected_tasks: %" PRIu8,
-                         stream->task_status, stream->runned_status, stream->expected_tasks);
-                stream->task_status &= ~TASK_STATUS_VIDEO_DECODER_RUNNING;
+                ESP_LOGD(TAG, "Video decoder stopped");
                 if (stream->is_seeking) {
                     ESP_LOGD(TAG, "Video decoder stopped seeking");
                     player_set_events(stream, _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE);
                 }
+                player_send_pipe_state_cmd(stream, PLAYER_PIPE_VIDEO_DEC, ESP_GMF_EVENT_STATE_STOPPED);
                 break;
-            case ESP_GMF_EVENT_STATE_FINISHED:
-                stream->task_status &= ~TASK_STATUS_VIDEO_DECODER_RUNNING;
-                ESP_LOGD(TAG, "Video decoder finished, task_status: %" PRIu8 " runned_status: %" PRIu8 " expected_tasks: %" PRIu8,
-                         stream->task_status, stream->runned_status, stream->expected_tasks);
-                if (!player_should_wait_for_video_render(stream)) {
-                    uint8_t exp_cmp = stream->expected_tasks & TASK_STATUS_MASK_NO_RENDER;
-                    uint8_t run_cmp = stream->runned_status & TASK_STATUS_MASK_NO_RENDER;
-                    if (run_cmp == exp_cmp && stream->task_status == 0) {
-                        player_send_cmd(stream, &cmd);
-                    }
+            case ESP_GMF_EVENT_STATE_FINISHED: {
+                ESP_LOGD(TAG, "Video decoder finished");
+                esp_gmf_db_handle_t vid_db = player_video_db(stream);
+                if (vid_db) {
+                    esp_gmf_db_done_write(vid_db);
                 }
                 if (stream->is_seeking) {
                     ESP_LOGD(TAG, "Video decoder finished seeking");
                     player_set_events(stream, _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE);
                 }
+                player_send_pipe_state_cmd(stream, PLAYER_PIPE_VIDEO_DEC, ESP_GMF_EVENT_STATE_FINISHED);
                 break;
-            case ESP_GMF_EVENT_STATE_ERROR:
+            }
+            case ESP_GMF_EVENT_STATE_ERROR: {
                 ESP_LOGE(TAG, "Video decoder error");
-                stream->task_status &= ~TASK_STATUS_VIDEO_DECODER_RUNNING;
                 int8_t vid_idx = player_video_track_idx(stream);
                 if (vid_idx >= 0) {
                     player_extractor_enable_stream(player_extractor_el(stream), ESP_EXTRACTOR_STREAM_TYPE_VIDEO, vid_idx, false);
                 }
                 player_report_error(stream, ESP_PLAYER_ERROR_SOURCE_VIDEO_DECODER, "runtime STATE_ERROR");
                 break;
+            }
+            default:
+                break;
         }
     }
 
     if (event->type == ESP_GMF_EVT_TYPE_REPORT_INFO) {
         if (event->sub == ESP_GMF_INFO_VIDEO) {
-            cmd.cmd_type = ESP_PLAYER_CMD_REPORT_VIDEO_INFO;
-            cmd.data = NULL;
-            cmd.data_len = 0;
             esp_gmf_info_video_t *video_info = (esp_gmf_info_video_t *)event->payload;
             stream->video_side->track_info.track_type = ESP_PLAYER_TRACK_TYPE_VIDEO;
             uint16_t ext_w = stream->video_side->track_info.video_info.width;
@@ -103,6 +93,13 @@ esp_gmf_err_t _video_decoder_pipe_event_handler(esp_gmf_event_pkt_t *event, void
                     return ESP_GMF_ERR_FAIL;
                 }
             }
+            esp_player_cmd_msg_t cmd = {
+                .cmd_type = ESP_PLAYER_CMD_REPORT_VIDEO_INFO,
+                .data = NULL,
+                .data_len = 0,
+                .pipe_id = (uint8_t)PLAYER_PIPE_VIDEO_DEC,
+                .pipe_gen = stream->pipe_gen[PLAYER_PIPE_VIDEO_DEC],
+            };
             player_send_cmd(stream, &cmd);
         }
     }
@@ -112,38 +109,21 @@ esp_gmf_err_t _video_decoder_pipe_event_handler(esp_gmf_event_pkt_t *event, void
 esp_gmf_err_t _video_render_pipe_event_handler(esp_gmf_event_pkt_t *event, void *ctx)
 {
     esp_player_stream_t *stream = (esp_player_stream_t *)ctx;
-    esp_player_cmd_msg_t cmd = {
-        .cmd_type = ESP_PLAYER_CMD_FINISHED,
-        .data = stream->video_side->render,
-        .data_len = sizeof(stream->video_side->render)};
     if (event->type == ESP_GMF_EVT_TYPE_CHANGE_STATE) {
         switch (event->sub) {
             case ESP_GMF_EVENT_STATE_RUNNING:
-                stream->task_status |= TASK_STATUS_VIDEO_RENDER_RUNNING;
-                stream->runned_status |= TASK_STATUS_VIDEO_RENDER_RUNNING;
-                if (stream->main_state == ESP_PLAYER_STATE_PREPARING) {
-                    cmd.cmd_type = ESP_PLAYER_CMD_PLAYING;
-                    player_send_cmd(stream, &cmd);
-                }
+                player_send_pipe_state_cmd(stream, PLAYER_PIPE_VIDEO_RENDER, ESP_GMF_EVENT_STATE_RUNNING);
                 break;
             case ESP_GMF_EVENT_STATE_STOPPED:
-                stream->task_status &= ~TASK_STATUS_VIDEO_RENDER_RUNNING;
-                ESP_LOGD(TAG, "Video render stopped, task_status: %" PRIu8 " runned_status: %" PRIu8 " expected_tasks: %" PRIu8,
-                         stream->task_status, stream->runned_status, stream->expected_tasks);
+                ESP_LOGD(TAG, "Video render stopped");
+                player_send_pipe_state_cmd(stream, PLAYER_PIPE_VIDEO_RENDER, ESP_GMF_EVENT_STATE_STOPPED);
                 break;
             case ESP_GMF_EVENT_STATE_FINISHED:
-                ESP_LOGD(TAG, "Video render finished, task_status: %" PRIu8 " runned_status: %" PRIu8 " expected_tasks: %" PRIu8,
-                         stream->task_status, stream->runned_status, stream->expected_tasks);
-                stream->task_status &= ~TASK_STATUS_VIDEO_RENDER_RUNNING;
-                uint8_t exp_cmp = stream->expected_tasks & TASK_STATUS_MASK_NO_RENDER;
-                uint8_t run_cmp = stream->runned_status & TASK_STATUS_MASK_NO_RENDER;
-                if (run_cmp == exp_cmp && stream->task_status == 0) {
-                    player_send_cmd(stream, &cmd);
-                }
+                ESP_LOGD(TAG, "Video render finished");
+                player_send_pipe_state_cmd(stream, PLAYER_PIPE_VIDEO_RENDER, ESP_GMF_EVENT_STATE_FINISHED);
                 break;
             case ESP_GMF_EVENT_STATE_ERROR: {
                 ESP_LOGE(TAG, "Video render error");
-                stream->task_status &= ~TASK_STATUS_VIDEO_RENDER_RUNNING;
                 int8_t vid_idx = player_video_track_idx(stream);
                 if (vid_idx >= 0) {
                     player_extractor_enable_stream(player_extractor_el(stream), ESP_EXTRACTOR_STREAM_TYPE_VIDEO, vid_idx, false);
@@ -151,6 +131,8 @@ esp_gmf_err_t _video_render_pipe_event_handler(esp_gmf_event_pkt_t *event, void 
                 player_report_error(stream, ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER, "runtime STATE_ERROR");
                 break;
             }
+            default:
+                break;
         }
     }
 

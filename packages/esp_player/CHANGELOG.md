@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.2.0
+
+### Breaking Changes
+
+- Inserted `audio_render_frame_ms` into `esp_player_buffer_config_t` (default 20 ms) and kept player in `ESP_PLAYER_STATE_ERROR` on terminal playback failure
+
+### Features
+
+- Supported calling `esp_player_seek()` while in `PREPARING` state
+- Added `esp_player_set_loop()` (`ESP_PLAYER_LOOP_NONE`, `N > 0`, `ESP_PLAYER_LOOP_INFINITE`) for player-managed repeat playback
+- Added `audio_render_frame_ms` in `esp_player_buffer_config_t` (default 20 ms) and scaled the audio decode-to-render ringbuffer to at least `2x` the render frame size
+
+### Changes
+
+- Updated all depended GMF components to v1.2
+
+### Bug Fixes
+
+- Fixed `esp_player_stop()` blocking until read timeout when stopping an opening or stalled network stream, and reset input IO position on close so the same URL can be replayed from the beginning
+- Fixed player state resetting to `IDLE` instead of staying in `ERROR` on playback failure, and made `esp_player_run_to_end()` return `ESP_PLAYER_ERR_FAIL` on terminal error
+- Fixed state races when `stop`, `seek`, or pipeline errors occur during `PREPARING`, and prevented premature `FINISHED` before all expected pipelines start
+- Fixed A/V sync play-time jumps after seek/resume and cleared render flush state when a seek times out
+- Fixed video playback pacing and speed scaling by delegating frame rate control solely to player sync, skipping FPS wait on dropped late frames, and restoring video FPS pacing after mid-stream seek
+- Fixed `esp_player_submit_frame()` hanging or racing with queue teardown when `stop`, `FINISHED`, `ERROR`, or URL switch occurs concurrently in `FILL`/`BLOCK` mode
+- Fixed `esp_player_get_play_time()` staying at 0 (or seek target) under `ESP_PLAYER_MASK_AV` when the media contains only one track or survives a single-track error
+
 ## v1.1.1
 
 ### Bug Fixes

@@ -22,6 +22,10 @@
 #include "esp_gmf_deinterleave.h"
 #include "esp_gmf_audio_enc.h"
 #include "esp_gmf_audio_dec.h"
+#include "esp_audio_dec_default.h"
+#include "esp_audio_simple_dec_default.h"
+#include "esp_g726_dec.h"
+#include "esp_ms_adpcm_dec.h"
 #include "esp_gmf_audio_muxer.h"
 #include "esp_gmf_audio_methods_def.h"
 #include "esp_gmf_howl.h"
@@ -116,7 +120,8 @@ void test_esp_gmf_alc_if()
     // Set gain function test
     TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(NULL, 0, 10), ESP_GMF_ERR_INVALID_ARG);
     TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, config.channel + 1, 10), ESP_GMF_ERR_INVALID_ARG);
-    TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, config.channel - 1, -10), ESP_GMF_ERR_OK);
+    TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, sound_info.channels, -10), ESP_GMF_ERR_INVALID_ARG);
+    TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, sound_info.channels - 1, -10), ESP_GMF_ERR_OK);
     // Test gain boundary values [-64, 63]
     TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, 0, -64), ESP_GMF_ERR_OK);
     TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, 0, 63), ESP_GMF_ERR_OK);
@@ -128,6 +133,17 @@ void test_esp_gmf_alc_if()
     TEST_ASSERT_EQUAL(esp_gmf_alc_get_gain(NULL, 0, &gain), ESP_GMF_ERR_INVALID_ARG);
     TEST_ASSERT_EQUAL(esp_gmf_alc_get_gain(handle, 0, NULL), ESP_GMF_ERR_INVALID_ARG);
     TEST_ASSERT_EQUAL(esp_gmf_alc_get_gain(handle, config.channel + 1, &gain), ESP_GMF_ERR_INVALID_ARG);
+    TEST_ASSERT_EQUAL(esp_gmf_alc_get_gain(handle, sound_info.channels, &gain), ESP_GMF_ERR_INVALID_ARG);
+    sound_info.channels = 2;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      ESP_GMF_ELEMENT_GET(handle)->ops.event_receiver(&sound_event, handle));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      ESP_GMF_ELEMENT_GET(handle)->ops.event_receiver(&sound_event, handle));
+    TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, 1, -6), ESP_GMF_ERR_OK);
+    gain = 0;
+    TEST_ASSERT_EQUAL(esp_gmf_alc_get_gain(handle, 1, &gain), ESP_GMF_ERR_OK);
+    TEST_ASSERT_EQUAL_INT8(-6, gain);
+    TEST_ASSERT_EQUAL(esp_gmf_alc_set_gain(handle, 2, -6), ESP_GMF_ERR_INVALID_ARG);
     check_element_bypass(handle);
     TEST_ASSERT_EQUAL(esp_gmf_element_process_close((esp_gmf_element_handle_t)handle, NULL), ESP_GMF_ERR_OK);
     // Deinitialize function test
@@ -136,6 +152,43 @@ void test_esp_gmf_alc_if()
     TEST_ASSERT_EQUAL(esp_gmf_alc_init(NULL, &handle), ESP_GMF_ERR_OK);
     TEST_ASSERT_NOT_EQUAL(NULL, OBJ_GET_CFG(handle));
     TEST_ASSERT_EQUAL(esp_gmf_obj_delete(handle), ESP_GMF_ERR_OK);
+}
+
+static void test_esp_gmf_audio_dec_frame_cfg(void)
+{
+    esp_audio_dec_register_default();
+    esp_audio_simple_dec_register_default();
+    esp_gmf_obj_handle_t handle = NULL;
+    esp_audio_simple_dec_cfg_t dec_config = DEFAULT_ESP_GMF_AUDIO_DEC_CONFIG();
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_audio_dec_init(&dec_config, &handle));
+
+    esp_gmf_info_sound_t info = {0};
+    info.format_id = ESP_AUDIO_SIMPLE_DEC_TYPE_MS_ADPCM;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_audio_dec_reconfig_by_sound_info(handle, &info));
+    esp_audio_simple_dec_cfg_t *cfg = OBJ_GET_CFG(handle);
+    TEST_ASSERT_NOT_NULL(cfg);
+    TEST_ASSERT_NOT_NULL(cfg->dec_cfg);
+    esp_ms_adpcm_dec_cfg_t *ms_cfg = (esp_ms_adpcm_dec_cfg_t *)cfg->dec_cfg;
+    TEST_ASSERT_EQUAL_UINT32(16000, ms_cfg->sample_rate);
+    TEST_ASSERT_EQUAL_UINT8(ESP_AUDIO_MONO, ms_cfg->channel);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_element_process_open((esp_gmf_element_handle_t)handle, NULL));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_element_process_close((esp_gmf_element_handle_t)handle, NULL));
+
+    info.format_id = ESP_AUDIO_SIMPLE_DEC_TYPE_G726;
+    info.sample_rates = 8000;
+    info.channels = 1;
+    info.bitrate = 24000;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_audio_dec_reconfig_by_sound_info(handle, &info));
+    cfg = OBJ_GET_CFG(handle);
+    TEST_ASSERT_NOT_NULL(cfg);
+    TEST_ASSERT_NOT_NULL(cfg->dec_cfg);
+    esp_g726_dec_cfg_t *g726_cfg = (esp_g726_dec_cfg_t *)cfg->dec_cfg;
+    TEST_ASSERT_EQUAL_INT32(8000, g726_cfg->sample_rate);
+    TEST_ASSERT_EQUAL_INT32(24000, g726_cfg->bitrate);
+    TEST_ASSERT_TRUE(g726_cfg->packed);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_obj_delete(handle));
+    esp_audio_dec_unregister_default();
+    esp_audio_simple_dec_unregister_default();
 }
 
 void test_esp_gmf_bit_cvt_if()
@@ -1345,6 +1398,7 @@ TEST_CASE("Test element if check", "[ESP_GMF_IF_CHECK][leaks=1400]")
 {
     esp_log_level_set("*", ESP_LOG_INFO);
     test_esp_gmf_alc_if();
+    test_esp_gmf_audio_dec_frame_cfg();
     test_esp_gmf_bit_cvt_if();
     test_esp_gmf_ch_cvt_if();
     test_esp_gmf_deinterleave_if();

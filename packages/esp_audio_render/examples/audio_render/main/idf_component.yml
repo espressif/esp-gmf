@@ -1,21 +1,42 @@
 dependencies:
   espressif/gmf_core:
-    version: "~1.1"
+    version: "~1.2"
     override_path:  ../../../../../gmf_core
   espressif/gmf_io:
-    version: "~1.1"
+    version: "~1.2"
     override_path:  ../../../../../elements/gmf_io
   espressif/gmf_audio:
-    version: "~1.1"
+    version: "~1.2"
     override_path: ../../../../../elements/gmf_audio
+  espressif/esp_asrc:
+    version: "~1.2"
+    override_path: ../../../../esp_asrc
   espressif/esp_audio_render:
-    version: "~1.1"
+    version: "~1.2"
     override_path: ../../../../esp_audio_render
   espressif/gmf_app_utils:
-    version: "~1.1"
+    version: "~1.2"
     override_path: ../../../../gmf_app_utils
   espressif/esp_audio_simple_player:
-    version: "~1.1"
+    version: "~1.2"
     override_path: ../../../../esp_audio_simple_player
   espressif/esp_board_manager:
     version: "~0.7"
+  espressif/esp_hosted:
+    matches:
+      - if: "idf_version <5.4.0"
+        version: "~1.1"
+      - if: "idf_version >=5.4.0"
+        version: "~2.12"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_wifi_remote:
+    matches:
+      - if: "idf_version <=5.4.0"
+        version: "~0.4"
+      - if: "idf_version >5.4.0, <5.5.0"
+        version: "~0.6"
+      - if: "idf_version >=5.5.0"
+        version: "~1.6"
+    rules:
+      - if: "target in [esp32p4]"

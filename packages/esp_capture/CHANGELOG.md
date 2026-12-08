@@ -1,12 +1,28 @@
 # Changelog
 
-## 1.1.2~1
+## v1.2.0
+
+### Changes
+
+- Updated all depended GMF components to v1.2
+
+### Bug Fixes
+
+- `esp_capture_start` succeeds when either the audio or the video path starts
+- `esp_capture_sink_enable` clears the enable flag when start fails, so the next enable can retry
+- PCM file source returns `ESP_CAPTURE_ERR_NOT_FOUND` at end of file
+- A path that fails to start is stopped and released
+- DVP source rejects an unsupported resolution instead of falling back to QVGA
+- H.264 file source stops parsing a truncated SPS instead of reading past the buffer
+- Fixed capture source element start fail not report out in time
+
+## v1.1.2~1
 
 ### Changes
 
 - Updated `esp-sr` to version v2.6
 
-## 1.1.2
+## v1.1.2
 
 ### Changes
 
@@ -19,7 +35,7 @@
 - Fixed V4L2 dequeue timeout handling to use the `errno` returned by `ioctl`
 - Fixed a race between audio source queue release and teardown
 
-## 1.1.1
+## v1.1.1
 
 ### Changes
 
@@ -29,14 +45,14 @@
 
 - Fixed racing condition of `codec_dev_src` status
 
-## 1.1.0
+## v1.1.0
 
 ### Changes
 
 - Updated `esp_video` to version v2.5
 - Added "YUV422 UYVY" format support for v4l2
 
-## 1.0.5
+## v1.0.5
 
 ### Bug Fixes
 
@@ -48,7 +64,7 @@
 - Added hardware H264 dual-encode example on ESP32-P4 (`vid_ppa` + `vid_enc` per sink)
 - Added optional `get_default_format` on video source interface, implemented for V4L2 (initial format, resolution and fps)
 
-## 1.0.4
+## v1.0.4
 
 ### Bug Fixes
 
@@ -62,13 +78,13 @@
 - Updated `esp_video` to version v2.4
 - Enhanced to treat `v4l2` DQBUF timeout as a normal case, continue to capture without stopping pipeline
 
-## 1.0.3~1
+## v1.0.3~1
 
 ### Changes
 
 - Changed dependency version constraints from `^` (automatic minor updates) to `~` (automatic patch updates) to improve compatibility
 
-## 1.0.3
+## v1.0.3
 
 ### Bug Fixes
 
@@ -83,20 +99,20 @@
 
 - Added fast abort path for audio to avoid always wait for one huge frame
 
-## 1.0.2~1
+## v1.0.2~1
 
 ### Changes
 
 - Updated `esp-codec-dev` dependency to v2.0.0-beta
 
-## 1.0.2
+## v1.0.2
 
 ### Bug Fixes
 
 - Fixed bypass error when dual sink one sink match source exactly
 - Fixed build issue
 
-## 1.0.1
+## v1.0.1
 
 ### Features
 
@@ -275,7 +291,7 @@
 - Fixed audio source read hangup if read from device failed
 - Fixed AEC source crash for default microphone layout not set
 
-## 0.7.2
+## v0.7.2
 
 - Remove the dependency on the `codec_board` component.
 

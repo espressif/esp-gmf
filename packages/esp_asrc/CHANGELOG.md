@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.0
+
+### Bug Fixes
+
+- Closed already-opened sub-modules when `esp_asrc_open` fails partway through module creation
+- Cleared `buf_len` when freeing an undersized temp buffer so a failed reallocation is not reused as a valid buffer
+- Logged the `asrc_demo` success marker only after processing completes
+- Corrected the example directory in the `asrc_demo` README from `example/asrc_demo` to `examples/asrc_demo`
+
 ## v1.1.0
 
 ### Break Change

@@ -1,10 +1,14 @@
 set(srcs
  "main.c"
  "test_data.c"
- "test_player.c"
  "render_common.c"
+ "player_test_fixture.c"
  "test_interface.c"
- "test_scenario.c"
+ "test_lifecycle_seek.c"
+ "test_frame_mode.c"
+ "test_error_recovery.c"
+ "test_mixer_usecase.c"
+ "test_network_stream.c"
  "test_custom_decoder.c"
 )
 
@@ -31,3 +35,4 @@ idf_component_register(SRCS ${srcs}
                        REQUIRES
                        WHOLE_ARCHIVE TRUE)
 
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=tearDown")

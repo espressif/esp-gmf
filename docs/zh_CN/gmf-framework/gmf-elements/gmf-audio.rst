@@ -8,8 +8,8 @@ gmf_audio 是 ESP-GMF 的音频处理组件，提供编解码、格式转换、�
 功能清单
 -------------------------------------
 
-- aud_dec：多格式音频解码，支持 MP3、AAC、AMRNB、AMRWB、FLAC、WAV、M4A、TS、OPUS、SBC、LC3、ADPCM、ALAC、G711、VORBIS、OGG、G722，可在不重建处理单元的前提下按新格式重新配置
-- aud_enc：多格式音频编码，支持 AAC、AMRNB、AMRWB、ADPCM、OPUS、PCM、ALAC、SBC、LC3、G711、G722，可运行中调整 bitrate
+- aud_dec：多格式音频解码，支持 MP3、AAC、AMRNB、AMRWB、FLAC、WAV、M4A、TS、OPUS、SBC、LC3、ADPCM、ALAC、G711、VORBIS、OGG、G722、G726、MS-ADPCM，可在不重建处理单元的前提下按新格式重新配置
+- aud_enc：多格式音频编码，支持 AAC、AMRNB、AMRWB、ADPCM、OPUS、PCM、ALAC、SBC、LC3、G711、G722、G726、MS-ADPCM，可运行中调整 bitrate
 - aud_rate_cvt：采样率转换，运行中可通过 ``set_dest_rate`` 切换目标采样率
 - aud_asrc：硬件辅助采样率转换，\ ``perf_type`` 支持 AUTO / HW_ONLY / SW_MEMORY / SW_SPEED，\ ``complexity`` 0–3 控制精度，与 ``aud_rate_cvt`` 共用同一套运行时方法接口
 - aud_ch_cvt：声道数转换，支持单声道、立体声、多声道之间映射与下混
@@ -149,7 +149,7 @@ aud_dec 与 aud_enc 是播放与录音处理链的起点或终点处理单元，
     esp_gmf_info_sound_t info = { .format_id = ESP_FOURCC_AAC, ... };
     esp_gmf_audio_dec_reconfig_by_sound_info(dec, &info);
 
-**aud_enc**\ ：把 PCM 编码成压缩格式。\ :cpp:func:`esp_gmf_audio_enc_init` 接受 ``esp_audio_enc_config_t``\ ，\ ``type`` 指定输出格式（AAC、OPUS、SBC、LC3、G722 等）。运行中可调用 :cpp:func:`esp_gmf_audio_enc_set_bitrate` 改 bitrate；\ :cpp:func:`esp_gmf_audio_enc_reconfig` / ``..._by_sound_info`` 在元素处于 ``NONE`` 或 ``INITIALIZED`` 状态时切换格式或参数。
+**aud_enc**\ ：把 PCM 编码成压缩格式。\ :cpp:func:`esp_gmf_audio_enc_init` 接受 ``esp_audio_enc_config_t``\ ，\ ``type`` 指定输出格式（AAC、OPUS、SBC、LC3、G722、G726、MS-ADPCM 等）。运行中可调用 :cpp:func:`esp_gmf_audio_enc_set_bitrate` 改 bitrate；\ :cpp:func:`esp_gmf_audio_enc_reconfig` / ``..._by_sound_info`` 在元素处于 ``NONE`` 或 ``INITIALIZED`` 状态时切换格式或参数。
 
 aud_enc 内部用字节缓存（cache）处理"输入数据量不一定整帧对齐"的情况，调度上配合 job 返回码与执行线程协作：
 

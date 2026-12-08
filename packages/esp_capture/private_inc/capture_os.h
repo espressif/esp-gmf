@@ -50,6 +50,14 @@ typedef void *capture_event_grp_handle_t;
 
 #define capture_event_group_destroy(event_group) vEventGroupDelete((EventGroupHandle_t)event_group)
 
+#define CAPTURE_CHECK_WAIT_EVENT_GROUP(event_group, bits, timeout, err_str)  do {  \
+    uint32_t result = capture_event_group_wait_bits(event_group, bits, timeout);   \
+    if ((result & (bits)) != (bits)) {                                             \
+        ESP_LOGE(TAG, "%s:%d wait " err_str " timeout", __func__, __LINE__);       \
+        capture_event_group_wait_bits(event_group, bits, CAPTURE_MAX_LOCK_TIME);   \
+    }                                                                              \
+} while (0)
+
 /**
  * @brief  Mutex handle type
  */

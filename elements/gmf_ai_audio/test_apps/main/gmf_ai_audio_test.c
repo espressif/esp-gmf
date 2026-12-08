@@ -269,7 +269,7 @@ TEST_CASE("Test gmf aec process", "[ESP_GMF_AEC][leaks=1400]")
         .mode = AFE_MODE_HIGH_PERF,
         .input_format = (char *)"RM",
     };
-    esp_gmf_aec_init(&gmf_aec_cfg, &gmf_aec_handle);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_aec_init(&gmf_aec_cfg, &gmf_aec_handle));
     esp_gmf_cap_t *caps = NULL;
     esp_gmf_cap_t *out_caps = NULL;
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_element_get_caps(gmf_aec_handle, (const esp_gmf_cap_t **)&caps));

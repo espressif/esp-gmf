@@ -18,14 +18,16 @@ extern "C" {
 #endif  /* __cplusplus */
 
 #define PLAYER_PORTS_EMPTY_LOAD(load)  do {  \
-    load->buf        = NULL;                 \
-    load->valid_size = 0;                    \
-    load->is_done    = true;                 \
+    (load)->buf        = NULL;               \
+    (load)->valid_size = 0;                  \
+    (load)->pts        = 0;                  \
+    (load)->meta_flag  = 0;                  \
+    (load)->is_done    = true;               \
 } while (0)
 
 #define PLAYER_PORTS_DETACH_BUF(load)  do {  \
-    load->buf        = NULL;                 \
-    load->valid_size = 0;                    \
+    (load)->buf        = NULL;               \
+    (load)->valid_size = 0;                  \
 } while (0)
 
 /* -------- GMF port callbacks (player_ports.c, audio/video player_ports_*.c) -------- */
@@ -41,6 +43,7 @@ esp_gmf_err_io_t decoder_video_in_release(void *handle, esp_gmf_payload_t *load,
 
 esp_gmf_err_io_t player_ports_push_bounded(esp_player_stream_t *stream, esp_gmf_data_queue_t *q,
                                            esp_gmf_payload_t *load, bool is_audio);
+bool player_ports_is_track_skipped(esp_player_stream_t *stream, bool is_audio);
 esp_gmf_err_io_t player_ports_handle_stop_state(esp_player_stream_t *stream, esp_gmf_payload_t *load, const char *queue_name);
 
 /* Buffer gate for one acquire. False: still closed, retry; the wait is already done. */

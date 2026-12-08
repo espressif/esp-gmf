@@ -261,30 +261,30 @@ TEST_CASE("Audio Effects Data Weaver test", "[ESP_GMF_Effects][leaks=1400]")
     esp_gmf_db_handle_t db1 = NULL;
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_new_ringbuf(10, 1024, &db1));
     esp_gmf_port_handle_t out_port = NEW_ESP_GMF_PORT_OUT_BYTE(esp_gmf_db_acquire_write, esp_gmf_db_release_write, esp_gmf_db_deinit, db1,
-                                                               ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 300);
+                                                               ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     esp_gmf_port_handle_t in_port = NEW_ESP_GMF_PORT_IN_BYTE(esp_gmf_db_acquire_read, esp_gmf_db_release_read, esp_gmf_db_deinit, db1,
-                                                             ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 300);
+                                                             ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_connect_pipe(pipe1, "aud_deintlv", out_port, pipe2, "aud_alc", in_port));
     esp_gmf_db_handle_t db2 = NULL;
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_new_ringbuf(10, 1024, &db2));
     out_port = NEW_ESP_GMF_PORT_OUT_BYTE(esp_gmf_db_acquire_write, esp_gmf_db_release_write, esp_gmf_db_deinit, db2,
-                                         ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 3000);
+                                         ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     in_port = NEW_ESP_GMF_PORT_IN_BYTE(esp_gmf_db_acquire_read, esp_gmf_db_release_read, esp_gmf_db_deinit, db2,
-                                       ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 3000);
+                                       ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_connect_pipe(pipe1, "aud_deintlv", out_port, pipe3, "aud_alc", in_port));
     esp_gmf_db_handle_t db3 = NULL;
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_new_ringbuf(10, 1024, &db3));
     out_port = NEW_ESP_GMF_PORT_OUT_BYTE(esp_gmf_db_acquire_write, esp_gmf_db_release_write, esp_gmf_db_deinit, db3,
-                                         ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 3000);
+                                         ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     in_port = NEW_ESP_GMF_PORT_IN_BYTE(esp_gmf_db_acquire_read, esp_gmf_db_release_read, esp_gmf_db_deinit, db3,
-                                       ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 3000);
+                                       ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_connect_pipe(pipe2, "aud_alc", out_port, pipe4, "aud_intlv", in_port));
     esp_gmf_db_handle_t db4 = NULL;
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_new_ringbuf(10, 1024, &db4));
     out_port = NEW_ESP_GMF_PORT_OUT_BYTE(esp_gmf_db_acquire_write, esp_gmf_db_release_write, esp_gmf_db_deinit, db4,
-                                         ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 3000);
+                                         ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     in_port = NEW_ESP_GMF_PORT_IN_BYTE(esp_gmf_db_acquire_read, esp_gmf_db_release_read, esp_gmf_db_deinit, db4,
-                                       ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 3000);
+                                       ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_connect_pipe(pipe3, "aud_alc", out_port, pipe4, "aud_intlv", in_port));
 
     esp_gmf_task_cfg_t cfg1 = DEFAULT_ESP_GMF_TASK_CONFIG();
@@ -448,15 +448,15 @@ TEST_CASE("Audio mixer Play", "[ESP_GMF_Effects][leaks=1400]")
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_db_new_ringbuf(10, 1024, &db2));
 
     esp_gmf_port_handle_t out_port = NEW_ESP_GMF_PORT_OUT_BYTE(esp_gmf_db_acquire_write, esp_gmf_db_release_write, esp_gmf_db_deinit, db,
-                                                               ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 300);
+                                                               ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     esp_gmf_port_handle_t in_port = NEW_ESP_GMF_PORT_IN_BYTE(esp_gmf_db_acquire_read, esp_gmf_db_release_read, esp_gmf_db_deinit, db,
-                                                             ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 300);
+                                                             ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_connect_pipe(pipe1, "aud_bit_cvt", out_port, pipe3, "aud_mixer", in_port));
 
     out_port = NEW_ESP_GMF_PORT_OUT_BYTE(esp_gmf_db_acquire_write, esp_gmf_db_release_write, esp_gmf_db_deinit, db2,
-                                         ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 300);
+                                         ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     in_port = NEW_ESP_GMF_PORT_IN_BYTE(esp_gmf_db_acquire_read, esp_gmf_db_release_read, esp_gmf_db_deinit, db2,
-                                       ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, 300);
+                                       ESP_GMF_PORT_PAYLOAD_LEN_DEFAULT, portMAX_DELAY);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_connect_pipe(pipe2, "aud_bit_cvt", out_port, pipe3, "aud_mixer", in_port));
 
     esp_gmf_task_cfg_t cfg1 = DEFAULT_ESP_GMF_TASK_CONFIG();

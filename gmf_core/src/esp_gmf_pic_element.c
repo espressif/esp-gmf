@@ -49,13 +49,21 @@ esp_gmf_err_t esp_gmf_pic_el_set_metadata(esp_gmf_pic_element_handle_t handle, v
 
     esp_gmf_pic_element_t *pic = (esp_gmf_pic_element_t *)handle;
     esp_gmf_oal_mutex_lock(pic->lock);
-    pic->meta_info.content = (void *)esp_gmf_oal_calloc(1, len);
-    pic->meta_info.length = 0;
-    ESP_GMF_MEM_CHECK(TAG, pic->meta_info.content, esp_gmf_oal_mutex_unlock(pic->lock); return ESP_GMF_ERR_MEMORY_LACK);
-    pic->meta_info.length = len;
-    memcpy(pic->meta_info.content, value, len);
+    // Free the old content if it exists
+    void *old_content = pic->meta_info.content;
+    if (old_content) {
+        esp_gmf_oal_free(old_content);
+        pic->meta_info.content = NULL;
+        pic->meta_info.length = 0;
+    }
+    void *content = esp_gmf_oal_malloc(len);
+    if (content) {
+        memcpy(content, value, len);
+        pic->meta_info.content = content;
+        pic->meta_info.length = len;
+    }
     esp_gmf_oal_mutex_unlock(pic->lock);
-    return ESP_GMF_ERR_OK;
+    return content ? ESP_GMF_ERR_OK : ESP_GMF_ERR_MEMORY_LACK;
 }
 
 esp_gmf_err_t esp_gmf_pic_el_get_file_info(esp_gmf_pic_element_handle_t handle, esp_gmf_info_file_t *info)

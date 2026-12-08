@@ -528,7 +528,7 @@ esp_gmf_err_t esp_gmf_video_enc_set_qp(esp_gmf_element_handle_t self, uint32_t m
     venc->extra_set.min_qp = min_qp;
     venc->extra_set.max_qp = max_qp;
     venc->extra_set.mask |= VENC_EXTRA_SET_MASK_QP;
-    venc_el_apply_settings(venc, VENC_EXTRA_SET_MASK_QP);
+    ret = venc_el_apply_settings(venc, VENC_EXTRA_SET_MASK_QP);
     esp_gmf_oal_mutex_unlock(((esp_gmf_video_element_t *)self)->lock);
     return ret;
 }
@@ -593,7 +593,7 @@ esp_gmf_err_t esp_gmf_video_enc_init(esp_gmf_video_enc_cfg_t *cfg, esp_gmf_eleme
     obj->del_obj = venc_el_destroy;
 
     int ret = esp_gmf_obj_set_tag(obj, "vid_enc");
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto VENC_FAIL, "Failed set OBJ tag");
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto VENC_FAIL_EARLY, "Failed set OBJ tag");
 
     uint8_t align = esp_gmf_oal_get_spiram_cache_align();
     esp_gmf_element_cfg_t el_cfg = {
@@ -602,12 +602,12 @@ esp_gmf_err_t esp_gmf_video_enc_init(esp_gmf_video_enc_cfg_t *cfg, esp_gmf_eleme
     ESP_GMF_ELEMENT_IN_PORT_ATTR_SET(el_cfg.in_attr, ESP_GMF_EL_PORT_CAP_SINGLE, align, align,
                                      ESP_GMF_PORT_TYPE_BLOCK | ESP_GMF_PORT_TYPE_BYTE, ESP_GMF_ELEMENT_PORT_DATA_SIZE_DEFAULT);
     ESP_GMF_ELEMENT_OUT_PORT_ATTR_SET(el_cfg.out_attr, ESP_GMF_EL_PORT_CAP_SINGLE, align, align,
-                                     ESP_GMF_PORT_TYPE_BLOCK | ESP_GMF_PORT_TYPE_BYTE, ESP_GMF_ELEMENT_PORT_DATA_SIZE_DEFAULT);
+                                      ESP_GMF_PORT_TYPE_BLOCK | ESP_GMF_PORT_TYPE_BYTE, ESP_GMF_ELEMENT_PORT_DATA_SIZE_DEFAULT);
     ret = esp_gmf_video_el_init(venc, &el_cfg);
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto VENC_FAIL, "Failed init video encoder el");
     if (cfg) {
-        esp_gmf_video_enc_cfg_t *enc_cfg = (esp_gmf_video_enc_cfg_t *) calloc(1, sizeof(esp_gmf_video_enc_cfg_t));
-        ESP_GMF_MEM_CHECK(TAG, enc_cfg, { goto VENC_FAIL; });
+        esp_gmf_video_enc_cfg_t *enc_cfg = (esp_gmf_video_enc_cfg_t *)calloc(1, sizeof(esp_gmf_video_enc_cfg_t));
+        ESP_GMF_MEM_CHECK(TAG, enc_cfg, { ret = ESP_GMF_ERR_MEMORY_LACK; goto VENC_FAIL;});
         memcpy(enc_cfg, cfg, sizeof(esp_gmf_video_enc_cfg_t));
         esp_gmf_obj_set_config(obj, enc_cfg, sizeof(esp_gmf_video_enc_cfg_t));
     }
@@ -621,6 +621,14 @@ esp_gmf_err_t esp_gmf_video_enc_init(esp_gmf_video_enc_cfg_t *cfg, esp_gmf_eleme
     ESP_LOGI(TAG, "Create %s-%p", OBJ_GET_TAG(obj), obj);
     *handle = (esp_gmf_element_handle_t) obj;
     return ESP_OK;
+
+VENC_FAIL_EARLY:
+    if (obj->tag) {
+        esp_gmf_oal_free((void *)obj->tag);
+        obj->tag = NULL;
+    }
+    esp_gmf_oal_free(venc);
+    return ret;
 
 VENC_FAIL:
     esp_gmf_obj_delete(obj);

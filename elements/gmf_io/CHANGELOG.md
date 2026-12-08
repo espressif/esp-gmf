@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.2.0
+
+### Changes
+
+- Updated all depended GMF components to v1.2
+
+### Bug Fixes
+
+- Cleaned up HTTP client resources on open failure and handled abort signals during open, skip, and read
+- Fixed `embed_flash` IO out-of-range file index check and avoided truncating the stored URI in place during open
+- Fixed `FILE` handle leak and dangling pointer on `file` IO open failure paths
+- Used `fstat` instead of `stat` on opened reader files in `file` IO to avoid redundant path lookup and checked its return value
+- Bounded HTTP 301/302 redirects, handled `identity` and unsupported `Content-Encoding` headers properly, and propagated negative write results as failure in `http` IO
+- Reused the event group across reopens and deregistered the TX callback on close in `i2s_pdm` writer IO
+- Added output buffer size bounds check in `gzip_miniz_zip` and fixed `FEXTRA` length handling across split reads in `gzip_miniz`
+- Quoted filenames in generated CMake list and matched ESP-IDF embedded asm symbol names in `mk_flash_embed_tone.py`
+- Corrected header documentation in `esp_gmf_io_embed_flash.h` and `esp_gmf_io_http.h`, and removed stray backtick in `README_CN.md`
+
 ## v1.1.0
 
 ### Changes

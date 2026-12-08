@@ -13,54 +13,6 @@
 #include "player_state_path_ops.h"
 #include "player_pipeline.h"
 
-esp_gmf_db_handle_t player_audio_db(esp_player_stream_t *stream)
-{
-    (void)stream;
-    return NULL;
-}
-
-int8_t player_audio_track_idx(esp_player_stream_t *stream)
-{
-    (void)stream;
-    return -1;
-}
-
-esp_player_err_t player_pl_try_custom_decoder_audio(esp_player_stream_t *stream,
-                                                    esp_gmf_element_handle_t *out_el, bool *is_custom)
-{
-    (void)stream;
-    (void)out_el;
-    (void)is_custom;
-    return ESP_PLAYER_ERR_OK;
-}
-
-esp_player_err_t player_pl_install_builtin_audio_decoder(esp_player_stream_t *stream,
-                                                         esp_gmf_element_handle_t *decoder_el)
-{
-    (void)stream;
-    (void)decoder_el;
-    return ESP_PLAYER_ERR_FAIL;
-}
-
-esp_player_err_t player_pl_queues_init_audio(esp_player_stream_t *stream, uint32_t queue_size)
-{
-    (void)stream;
-    (void)queue_size;
-    return ESP_PLAYER_ERR_FAIL;
-}
-
-esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
-{
-    (void)stream;
-    return ESP_PLAYER_ERR_FAIL;
-}
-
-esp_player_err_t player_pl_create_audio_render(esp_player_stream_t *stream)
-{
-    (void)stream;
-    return ESP_PLAYER_ERR_FAIL;
-}
-
 static void st_stop_path(esp_player_stream_t *stream)
 {
     (void)stream;
@@ -124,14 +76,16 @@ static void st_seek_flush_render(esp_player_stream_t *stream, esp_gmf_element_ha
     }
 }
 
-static void st_seek_resume_or_create_decoder(esp_player_stream_t *stream)
+static esp_player_err_t st_seek_resume_or_create_decoder(esp_player_stream_t *stream)
 {
     (void)stream;
+    return ESP_PLAYER_ERR_OK;
 }
 
-static void st_seek_create_render_if_expected(esp_player_stream_t *stream)
+static esp_player_err_t st_seek_create_render_if_expected(esp_player_stream_t *stream)
 {
     (void)stream;
+    return ESP_PLAYER_ERR_OK;
 }
 
 static bool st_seek_wait_decoder_done(esp_player_stream_t *stream, uint32_t seek_done_bits)
@@ -163,6 +117,54 @@ static uint32_t st_seek_done_bit(esp_player_stream_t *stream)
 {
     (void)stream;
     return 0;
+}
+
+esp_gmf_db_handle_t player_audio_db(esp_player_stream_t *stream)
+{
+    (void)stream;
+    return NULL;
+}
+
+int8_t player_audio_track_idx(esp_player_stream_t *stream)
+{
+    (void)stream;
+    return -1;
+}
+
+esp_player_err_t player_pl_try_custom_decoder_audio(esp_player_stream_t *stream,
+                                                    esp_gmf_element_handle_t *out_el, bool *is_custom)
+{
+    (void)stream;
+    (void)out_el;
+    (void)is_custom;
+    return ESP_PLAYER_ERR_OK;
+}
+
+esp_player_err_t player_pl_install_builtin_audio_decoder(esp_player_stream_t *stream,
+                                                         esp_gmf_element_handle_t *decoder_el)
+{
+    (void)stream;
+    (void)decoder_el;
+    return ESP_PLAYER_ERR_FAIL;
+}
+
+esp_player_err_t player_pl_queues_init_audio(esp_player_stream_t *stream, uint32_t queue_size)
+{
+    (void)stream;
+    (void)queue_size;
+    return ESP_PLAYER_ERR_FAIL;
+}
+
+esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
+{
+    (void)stream;
+    return ESP_PLAYER_ERR_FAIL;
+}
+
+esp_player_err_t player_pl_create_audio_render(esp_player_stream_t *stream)
+{
+    (void)stream;
+    return ESP_PLAYER_ERR_FAIL;
 }
 
 const player_st_path_ops_t *player_st_get_audio_ops(void)

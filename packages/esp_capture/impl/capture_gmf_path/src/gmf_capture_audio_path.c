@@ -212,7 +212,7 @@ static esp_capture_err_t audio_path_prepare(gmf_capture_path_res_t *mngr_res)
     }
     if (res->sink_port == NULL) {
         res->sink_port = NEW_ESP_GMF_PORT_OUT_BLOCK(audio_sink_acquire, audio_sink_release, NULL, res, 0, ESP_GMF_MAX_DELAY);
-        if (res->audio_q == NULL) {
+        if (res->sink_port == NULL) {
             return ESP_CAPTURE_ERR_NO_MEM;
         }
         if (res->aenc_el) {
@@ -280,7 +280,8 @@ esp_capture_err_t gmf_audio_path_start(esp_capture_path_mngr_if_t *p)
 {
     gmf_audio_path_t *audio_path = (gmf_audio_path_t *)p;
     set_audio_source_sync_read(&audio_path->mngr, audio_path->src_sync_read);
-    return gmf_capture_path_mngr_start(&audio_path->mngr, audio_path_prepare_all, audio_path_prepare);
+    return gmf_capture_path_mngr_start(&audio_path->mngr, audio_path_prepare_all, audio_path_prepare,
+                                       audio_path_stop, audio_path_release);
 }
 
 esp_capture_err_t gmf_audio_path_set(esp_capture_path_mngr_if_t *p, uint8_t path,

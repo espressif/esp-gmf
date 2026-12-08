@@ -273,7 +273,8 @@ fft_radix2_fftr_s16:
     l16si a11, a2, 2
     add a13, a10, a11
     sub a11, a10, a11
-    s16i a11, a9, 0
+    clamps a12, a11, 15  // a12 = sat16(Nyquist), kept for data[1] after the loop
+    s16i a12, a9, 0
     movi a11, 0
     s16i a11, a9, 2
     addi a9, a9, -16
@@ -299,7 +300,9 @@ fft_radix2_fftr_s16:
         ee.fft.ams.s16.st.incp q6, q7, a11, a6, q3, q4, q5, 0
         ee.fft.vst.r32.decp q7, a9, 1
     loop_end_fftr:
-    s32i a13, a2, 0
+    clamps a13, a13, 15  // data[0] = sat16(DC), data[1] = sat16(Nyquist)
+    s16i a13, a2, 0
+    s16i a12, a2, 2
     retw
 
 /*
@@ -347,6 +350,8 @@ fft_radix2_ffti_s16:
         ee.fft.ams.s16.st.incp q6, q7, a11, a6, q3, q4, q5, 1
         ee.fft.vst.r32.decp q7, a9, 0
     loop_end_ffti:
+    clamps a13, a13, 15  // data[0] = sat16(DC+Nyq), data[1] = sat16(DC-Nyq), as the C reference
+    clamps a12, a12, 15
     s16i a13, a2, 0
     s16i a12, a2, 2
     retw

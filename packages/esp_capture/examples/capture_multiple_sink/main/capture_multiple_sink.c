@@ -45,6 +45,8 @@ static const esp_capture_sink_cfg_t s_sink_cfg[] = CAPTURE_SINKS_SETTINGS;
 
 _Static_assert(SINK_NUM <= CONFIG_ESP_CAPTURE_MAX_SINK_NUM,
                "CAPTURE_SINKS_SETTINGS count exceeds CONFIG_ESP_CAPTURE_MAX_SINK_NUM");
+_Static_assert(SINK_NUM > SINK_STREAM && SINK_NUM > SINK_SNAP && SINK_NUM > SINK_DISP,
+               "CAPTURE_SINKS_SETTINGS must contain the SINK_STREAM, SINK_SNAP and SINK_DISP entries");
 
 typedef struct {
     esp_capture_handle_t         capture;
@@ -257,6 +259,7 @@ static void scenario_streaming_only(capture_sys_t *sys)
     esp_capture_sink_enable(sys->sink[SINK_DISP], ESP_CAPTURE_RUN_MODE_DISABLE);
     if (esp_capture_start(sys->capture) != ESP_CAPTURE_ERR_OK) {
         ESP_LOGE(TAG, "start failed");
+        esp_capture_stop(sys->capture);
         return;
     }
     run_for(sys, 30000, true, false);
@@ -272,6 +275,7 @@ static void scenario_stream_and_display(capture_sys_t *sys)
     esp_capture_sink_enable(sys->sink[SINK_DISP], ESP_CAPTURE_RUN_MODE_ALWAYS);
     if (esp_capture_start(sys->capture) != ESP_CAPTURE_ERR_OK) {
         ESP_LOGE(TAG, "start failed");
+        esp_capture_stop(sys->capture);
         return;
     }
 
@@ -298,6 +302,7 @@ static void scenario_oneshot_fast(capture_sys_t *sys)
     esp_capture_sink_enable(sys->sink[SINK_DISP], ESP_CAPTURE_RUN_MODE_DISABLE);
     if (esp_capture_start(sys->capture) != ESP_CAPTURE_ERR_OK) {
         ESP_LOGE(TAG, "start failed");
+        esp_capture_stop(sys->capture);
         return;
     }
 
@@ -339,6 +344,7 @@ static void scenario_oneshot_low_mem(capture_sys_t *sys)
     esp_capture_sink_enable(sys->sink[SINK_DISP], ESP_CAPTURE_RUN_MODE_DISABLE);
     if (esp_capture_start(sys->capture) != ESP_CAPTURE_ERR_OK) {
         ESP_LOGE(TAG, "start failed");
+        esp_capture_stop(sys->capture);
         return;
     }
 

@@ -14,6 +14,10 @@
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "esp_log.h"
+#if CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) || defined(CONFIG_GMF_EXAMPLE_HFP_AG))
+#include "esp_bt_hub.h"
+#include "esp_bt_hub_classic.h"
+#endif  /* CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) || defined(CONFIG_GMF_EXAMPLE_HFP_AG)) */
 
 #include "esp_bt_audio_defs.h"
 #include "esp_bt_audio_classic.h"
@@ -28,13 +32,58 @@
 #include "esp_board_manager.h"
 #include "esp_board_manager_defs.h"
 #include "dev_audio_codec.h"
+
 #include "cmd_reg.h"
 
 static uint8_t target_device_bda[6] = {0};
-#if CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE)
 static char target_device_name[32] = {0};
 static const char *TAG = "CMD_REG";
-#endif  /* CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) */
+
+#if CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) || defined(CONFIG_GMF_EXAMPLE_HFP_AG))
+static esp_bt_hub_discovery_handle_t s_discovery;
+
+static esp_err_t cli_classic_discovery_stop(void)
+{
+    esp_err_t ret;
+
+    if (!s_discovery) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ret = esp_bt_hub_classic_discovery_stop(s_discovery);
+    if (ret == ESP_OK) {
+        s_discovery = NULL;
+    }
+    return ret;
+}
+
+#define CLI_DISCOVERY_CLIENT_NAME  "bt_audio_cli"
+#define CLI_CLASSIC_INQUIRY_LEN    10
+
+static esp_bt_hub_client_handle_t s_discovery_client;
+
+static esp_err_t cli_classic_discovery_start(void)
+{
+    esp_err_t ret;
+
+    if (!s_discovery_client) {
+        ret = esp_bt_hub_client_open(CLI_DISCOVERY_CLIENT_NAME, &s_discovery_client);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+    }
+    if (s_discovery) {
+        ret = cli_classic_discovery_stop();
+        if (ret != ESP_OK) {
+            return ret;
+        }
+    }
+
+    ret = esp_bt_hub_classic_discovery_start(s_discovery_client, ESP_BT_INQ_MODE_GENERAL_INQUIRY,
+                                             CLI_CLASSIC_INQUIRY_LEN, 0, &s_discovery);
+    return ret;
+}
+#endif  /* CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) || defined(CONFIG_GMF_EXAMPLE_HFP_AG)) */
 
 #if CONFIG_GMF_EXAMPLE_A2DP_SOURCE || defined(CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_UMS)
 #define CMD_VOLUME_REMOTE_CTRL 1
@@ -100,7 +149,7 @@ static int cmd_playback_metadata(int argc, char **argv)
     if (argc != 2) {
         printf("Usage: metadata <mask>\n");
         printf("  mask bits: 0x1 title, 0x2 artist, 0x4 album, 0x8 track_num,\n");
-        printf("             0x10 num_tracks, 0x20 genre, 0x40 time, 0x80 cover\n");
+        printf("             0x10 num_tracks, 0x20 genre, 0x40 time, 0x80 cover, 0x100 player\n");
         return 1;
     }
 
@@ -230,8 +279,8 @@ static bool parse_bda(const char *str, uint8_t *bda)
 static int cmd_connect_device(int argc, char **argv)
 {
     if (argc != 2) {
-        printf("Usage: connect <mac_address>\n");
-        printf("Example: connect 01:02:03:04:05:06\n");
+        printf("Usage: classic_connect <mac_address>\n");
+        printf("Example: classic_connect 01:02:03:04:05:06\n");
         return 1;
     }
 
@@ -333,7 +382,11 @@ static int cmd_ag_connect(int argc, char **argv)
         return 1;
     }
 
-    esp_bt_audio_classic_discovery_stop();
+    esp_err_t stop_ret = cli_classic_discovery_stop();
+    if (stop_ret != ESP_OK && stop_ret != ESP_ERR_INVALID_STATE) {
+        printf("Failed to stop discovery: %s\n", esp_err_to_name(stop_ret));
+        return 1;
+    }
 
     esp_err_t ret = esp_bt_audio_classic_connect(ESP_BT_AUDIO_CLASSIC_ROLE_HFP_AG, bda);
     if (ret == ESP_OK) {
@@ -459,33 +512,6 @@ static int cmd_pb_fetch(int argc, char **argv)
 }
 
 #if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
-static int cmd_le_scan_start(int argc, char **argv)
-{
-    uint32_t timeout_ms = CONFIG_GMF_EXAMPLE_LE_SCAN_TIMEOUT_MS;
-
-    if (argc >= 2) {
-        timeout_ms = (uint32_t)strtoul(argv[1], NULL, 0);
-    }
-    esp_err_t ret = esp_bt_audio_le_scan_start(timeout_ms);
-    if (ret == ESP_OK) {
-        printf("LE scan started (%u ms)\n", (unsigned)timeout_ms);
-    } else {
-        printf("Failed to start LE scan: %s\n", esp_err_to_name(ret));
-    }
-    return ret == ESP_OK ? 0 : 1;
-}
-
-static int cmd_le_scan_stop(int argc, char **argv)
-{
-    esp_err_t ret = esp_bt_audio_le_scan_stop();
-    if (ret == ESP_OK) {
-        printf("LE scan stopped\n");
-    } else {
-        printf("Failed to stop LE scan: %s\n", esp_err_to_name(ret));
-    }
-    return ret == ESP_OK ? 0 : 1;
-}
-
 static int cmd_le_connect(int argc, char **argv)
 {
     uint8_t bda[6] = {0};
@@ -493,27 +519,26 @@ static int cmd_le_connect(int argc, char **argv)
     uint32_t timeout_ms = CONFIG_GMF_EXAMPLE_LE_SCAN_TIMEOUT_MS;
 
     if (argc < 3) {
-        printf("Usage: le_connect <addr_type> <mac_address> [timeout_ms]\n");
+        printf("Usage: le_connect <addr_type> <address> [timeout_ms]\n");
+        printf("Address is LSB-first (first octet is the least significant), same as LE scan results.\n");
         printf("Example: le_connect 0 01:02:03:04:05:06 10000\n");
         return 1;
     }
     addr_type = (uint8_t)strtoul(argv[1], NULL, 0);
     if (sscanf(argv[2], "%02hhx:%02hhx:%02hhx:%02hhx:%02hhx:%02hhx",
                &bda[0], &bda[1], &bda[2], &bda[3], &bda[4], &bda[5]) != 6) {
-        printf("Invalid MAC address format. Use: XX:XX:XX:XX:XX:XX\n");
+        printf("Invalid address format. Use LSB-first XX:XX:XX:XX:XX:XX\n");
         return 1;
     }
     if (argc >= 4) {
         timeout_ms = (uint32_t)strtoul(argv[3], NULL, 0);
     }
     esp_bt_audio_le_scan_stop();
-    esp_bt_audio_le_set_advertising(false);
     esp_err_t ret = esp_bt_audio_le_connect(addr_type, bda, timeout_ms);
     if (ret == ESP_OK) {
         printf("LE connect started (%s)\n", argv[2]);
         return 0;
     }
-    esp_bt_audio_le_set_advertising(true);
     printf("Failed to start LE connect: %s\n", esp_err_to_name(ret));
     return 1;
 }
@@ -532,8 +557,13 @@ static int cmd_le_disconnect(int argc, char **argv)
 #ifdef CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS
 static int cmd_bms_start(int argc, char **argv)
 {
-    bool adv_was_running = esp_bt_audio_le_is_advertising();
-    esp_err_t ret = esp_bt_audio_le_set_advertising(true);
+    bool adv_was_running = false;
+    esp_err_t ret = esp_bt_audio_le_is_advertising(&adv_was_running);
+    if (ret != ESP_OK) {
+        printf("Failed to query BMS advertising: %s\n", esp_err_to_name(ret));
+        return 1;
+    }
+    ret = esp_bt_audio_le_set_advertising(true);
     if (ret != ESP_OK) {
         printf("Failed to start BMS advertising: %s\n", esp_err_to_name(ret));
         return 1;
@@ -597,44 +627,6 @@ static int cmd_ums_stop(int argc, char **argv)
 #endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
 
 #if CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE)
-static int cmd_start_discovery(int argc, char **argv)
-{
-    memset(target_device_name, 0, sizeof(target_device_name));
-
-    if (argc == 2) {
-        strncpy(target_device_name, argv[1], sizeof(target_device_name) - 1);
-        target_device_name[sizeof(target_device_name) - 1] = '\0';
-        printf("Discovery started - looking for device: %s\n", target_device_name);
-    } else if (argc == 1) {
-        printf("Discovery started - scanning for all devices\n");
-    } else {
-        printf("Usage: start_discovery [device_name]\n");
-        printf("  device_name: Optional. If provided, will auto-connect to this device\n");
-        return 1;
-    }
-
-    esp_err_t ret = esp_bt_audio_classic_discovery_start();
-    if (ret == ESP_OK) {
-        if (strlen(target_device_name) > 0) {
-            printf("Will auto-connect to '%s' when found\n", target_device_name);
-        }
-    } else {
-        printf("Failed to start discovery: %s\n", esp_err_to_name(ret));
-    }
-    return ret == ESP_OK ? 0 : 1;
-}
-
-static int cmd_stop_discovery(int argc, char **argv)
-{
-    esp_err_t ret = esp_bt_audio_classic_discovery_stop();
-    if (ret == ESP_OK) {
-        printf("Discovery stopped\n");
-    } else {
-        printf("Failed to stop discovery: %s\n", esp_err_to_name(ret));
-    }
-    return ret == ESP_OK ? 0 : 1;
-}
-
 static int cmd_start_media(int argc, char **argv)
 {
     esp_err_t ret = esp_bt_audio_media_start(ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SRC, NULL);
@@ -657,6 +649,101 @@ static int cmd_stop_media(int argc, char **argv)
     return ret == ESP_OK ? 0 : 1;
 }
 #endif  /* CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) */
+static int disc_session_stop(void)
+{
+    int started = 0;
+
+#if CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) || defined(CONFIG_GMF_EXAMPLE_HFP_AG))
+    esp_err_t classic_ret = cli_classic_discovery_stop();
+    if (classic_ret == ESP_OK) {
+        printf("Classic inquiry stopped\n");
+        started++;
+    } else if (classic_ret != ESP_ERR_INVALID_STATE) {
+        printf("Failed to stop classic inquiry: %s\n", esp_err_to_name(classic_ret));
+    }
+#endif  /* CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) || defined(CONFIG_GMF_EXAMPLE_HFP_AG)) */
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+    esp_err_t le_ret = esp_bt_audio_le_scan_stop();
+    if (le_ret == ESP_OK) {
+        printf("LE scan stopped\n");
+        started++;
+    } else {
+        printf("Failed to stop LE scan: %s\n", esp_err_to_name(le_ret));
+    }
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+    return started > 0 ? 0 : 1;
+}
+
+void cli_bt_discovery_stop(void)
+{
+    disc_session_stop();
+}
+
+static int cmd_disc_start(int argc, char **argv)
+{
+    const char *name = NULL;
+    uint32_t timeout_ms = 0;
+#define ERR_RETURN()  {                                                  \
+    printf("Usage: disc_start [-n <device_name>] [-t <timeout_ms>]\n");  \
+    return 1;                                                            \
+}
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-n") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                ERR_RETURN();
+            }
+            name = argv[++i];
+        } else if (strcmp(argv[i], "-t") == 0) {
+            char *end = NULL;
+
+            if (i + 1 >= argc) {
+                ERR_RETURN();
+            }
+            unsigned long value = strtoul(argv[++i], &end, 0);
+            if (end == argv[i] || *end != '\0') {
+                ERR_RETURN();
+            }
+            timeout_ms = (uint32_t)value;
+        } else {
+            ERR_RETURN();
+        }
+    }
+
+    memset(target_device_name, 0, sizeof(target_device_name));
+    if (name) {
+        strncpy(target_device_name, name, sizeof(target_device_name) - 1);
+        target_device_name[sizeof(target_device_name) - 1] = '\0';
+        printf("Will auto-connect to '%s' when found\n", target_device_name);
+    }
+
+    int started = 0;
+#if CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) || defined(CONFIG_GMF_EXAMPLE_HFP_AG))
+    esp_err_t classic_ret = cli_classic_discovery_start();
+    if (classic_ret == ESP_OK) {
+        printf("Classic inquiry started\n");
+        started++;
+    } else {
+        printf("Failed to start classic inquiry: %s\n", esp_err_to_name(classic_ret));
+    }
+#endif  /* CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) || defined(CONFIG_GMF_EXAMPLE_HFP_AG)) */
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+    timeout_ms = timeout_ms > 0 ? timeout_ms : CONFIG_GMF_EXAMPLE_LE_SCAN_TIMEOUT_MS;
+    esp_err_t le_ret = esp_bt_audio_le_scan_start(timeout_ms);
+    if (le_ret == ESP_OK) {
+        printf("LE scan started (%u ms)\n", (unsigned)timeout_ms);
+        started++;
+    } else {
+        printf("Failed to start LE scan: %s\n", esp_err_to_name(le_ret));
+    }
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+    return started > 0 ? 0 : 1;
+}
+
+static int cmd_disc_stop(int argc, char **argv)
+{
+    return disc_session_stop();
+}
 
 void cli_register_bt(void)
 {
@@ -735,8 +822,8 @@ void cli_register_bt(void)
 #if CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC && (CONFIG_GMF_EXAMPLE_A2DP_SOURCE || CONFIG_GMF_EXAMPLE_A2DP_SINK)
     {
         const esp_console_cmd_t connect_cmd = {
-            .command = "connect",
-            .help = "Connect to a Bluetooth device",
+            .command = "classic_connect",
+            .help = "Connect to a Classic Bluetooth device",
             .hint = "<mac_address>",
             .func = &cmd_connect_device,
         };
@@ -745,8 +832,8 @@ void cli_register_bt(void)
 
     {
         const esp_console_cmd_t disconnect_cmd = {
-            .command = "disconnect",
-            .help = "Disconnect from current Bluetooth device",
+            .command = "classic_disconnect",
+            .help = "Disconnect from current Classic Bluetooth device",
             .hint = NULL,
             .func = &cmd_disconnect_device,
         };
@@ -835,22 +922,6 @@ void cli_register_bt(void)
     ESP_ERROR_CHECK(esp_console_cmd_register(&pb_fetch_cmd));
 
 #if CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE)
-    const esp_console_cmd_t start_discovery_cmd = {
-        .command = "start_discovery",
-        .help = "Start Bluetooth device discovery with optional auto-connect",
-        .hint = "[device_name]",
-        .func = &cmd_start_discovery,
-    };
-    ESP_ERROR_CHECK(esp_console_cmd_register(&start_discovery_cmd));
-
-    const esp_console_cmd_t stop_discovery_cmd = {
-        .command = "stop_discovery",
-        .help = "Stop Bluetooth device discovery",
-        .hint = NULL,
-        .func = &cmd_stop_discovery,
-    };
-    ESP_ERROR_CHECK(esp_console_cmd_register(&stop_discovery_cmd));
-
     const esp_console_cmd_t start_media_cmd = {
         .command = "start_media",
         .help = "Start media playback",
@@ -868,27 +939,29 @@ void cli_register_bt(void)
     ESP_ERROR_CHECK(esp_console_cmd_register(&stop_media_cmd));
 #endif  /* CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) */
 
-#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC || CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
     {
-        const esp_console_cmd_t le_scan_start_cmd = {
-            .command = "le_scan_start",
-            .help = "Start LE scan",
-            .hint = "[timeout_ms]",
-            .func = &cmd_le_scan_start,
+        const esp_console_cmd_t disc_start_cmd = {
+            .command = "disc_start",
+            .help = "Start discovery for enabled Classic and/or LE",
+            .hint = "[-n <device_name>] [-t <timeout_ms>]",
+            .func = &cmd_disc_start,
         };
-        ESP_ERROR_CHECK(esp_console_cmd_register(&le_scan_start_cmd));
+        ESP_ERROR_CHECK(esp_console_cmd_register(&disc_start_cmd));
     }
 
     {
-        const esp_console_cmd_t le_scan_stop_cmd = {
-            .command = "le_scan_stop",
-            .help = "Stop LE scan",
+        const esp_console_cmd_t disc_stop_cmd = {
+            .command = "disc_stop",
+            .help = "Stop discovery started by disc_start",
             .hint = NULL,
-            .func = &cmd_le_scan_stop,
+            .func = &cmd_disc_stop,
         };
-        ESP_ERROR_CHECK(esp_console_cmd_register(&le_scan_stop_cmd));
+        ESP_ERROR_CHECK(esp_console_cmd_register(&disc_stop_cmd));
     }
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC || CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
 
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
     {
         const esp_console_cmd_t le_connect_cmd = {
             .command = "le_connect",
@@ -1051,7 +1124,7 @@ void cli_register_sys()
     }
 }
 
-void cli_init()
+void cli_init(void)
 {
     esp_console_repl_t *repl = NULL;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
@@ -1073,23 +1146,35 @@ void cli_init()
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
 }
 
-void cli_bt_device_found(const char *name, const uint8_t *bda)
+bool cli_bt_device_found(esp_bt_audio_tech_t tech, const char *name)
 {
+    bool connect = false;
+
+    if (!name || target_device_name[0] == '\0' || strstr(name, target_device_name) == NULL) {
+        return false;
+    }
+
 #if CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_A2DP_SOURCE
-    if (strlen(target_device_name) > 0) {
-        if (strstr(name, target_device_name) != NULL) {
-            ESP_LOGI(TAG, "Found target device '%s', initiating auto-connect...", target_device_name);
-            esp_bt_audio_classic_discovery_stop();
-            esp_err_t ret = esp_bt_audio_classic_connect(ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SRC, (uint8_t *)bda);
-            if (ret == ESP_OK) {
-                ESP_LOGI(TAG, "Connecting to %s...\n", name);
-                memset(target_device_name, 0, sizeof(target_device_name));
-            } else {
-                ESP_LOGE(TAG, "Failed to connect to %s: %s\n", name, esp_err_to_name(ret));
-            }
-        }
+    if (tech == ESP_BT_AUDIO_TECH_CLASSIC) {
+        connect = true;
     }
 #endif  /* CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_A2DP_SOURCE */
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+    if (tech == ESP_BT_AUDIO_TECH_LE) {
+        connect = true;
+    }
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+    if (!connect) {
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Found target device '%s', scheduling auto-connect...", target_device_name);
+    return true;
+}
+
+void cli_bt_target_consume(void)
+{
+    memset(target_device_name, 0, sizeof(target_device_name));
 }
 
 void cli_bt_device_conn_st_chg(const uint8_t *bda, bool connected)

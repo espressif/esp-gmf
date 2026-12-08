@@ -30,7 +30,8 @@ esp_gmf_err_io_t extractor_video_out_release(void *handle, esp_gmf_payload_t *lo
     if (ret != ESP_GMF_IO_OK) {
         return ret;
     }
-    if (!stream->video_side || stream->video_side->frame_queue == NULL) {
+    if (!stream->video_side || stream->video_side->frame_queue == NULL
+        || player_ports_is_track_skipped(stream, false)) {
         player_release_extractor_payload(stream, load);
         PLAYER_PORTS_EMPTY_LOAD(load);
         return ESP_GMF_IO_OK;
@@ -60,6 +61,10 @@ esp_gmf_err_io_t extractor_video_out_release(void *handle, esp_gmf_payload_t *lo
     }
     player_release_extractor_payload(stream, load);
     PLAYER_PORTS_EMPTY_LOAD(load);
+    if (!stream->is_stop && stream->error_source != ESP_PLAYER_ERROR_SOURCE_EXTRACTOR
+        && player_ports_is_track_skipped(stream, false)) {
+        return ESP_GMF_IO_OK;
+    }
     return push_ret;
 }
 
@@ -74,7 +79,7 @@ esp_gmf_err_io_t decoder_video_in_acquire(void *handle, esp_gmf_payload_t *load,
         recv_wait_ms = 10;
     }
 _rec_dec_video_in_frame:
-    if (stream->_is_stop || stream->error_source == ESP_PLAYER_ERROR_SOURCE_EXTRACTOR || stream->error_source == ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER) {
+    if (stream->is_stop || stream->error_source == ESP_PLAYER_ERROR_SOURCE_EXTRACTOR || stream->error_source == ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER) {
         ESP_LOGD(TAG, "Video queue receive abort, line: %d", __LINE__);
         PLAYER_PORTS_EMPTY_LOAD(load);
         esp_gmf_db_handle_t vid_db = player_video_db(stream);
@@ -88,11 +93,7 @@ _rec_dec_video_in_frame:
     }
     if (player_frame_queue_acquire(stream->video_side->frame_queue, &stream->video_side->read_node,
                                    load, recv_wait_ms) == ESP_GMF_IO_OK) {
-        if (stream->is_seeking
-            && load->pts >= player_sync_get_seek_target(stream->sync_handle)) {
-            player_set_events(stream, _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE);
-        }
-        if (stream->_is_stop) {
+        if (stream->is_stop) {
             player_frame_queue_release(stream, stream->video_side->frame_queue,
                                        &stream->video_side->read_node);
             PLAYER_PORTS_EMPTY_LOAD(load);
@@ -102,16 +103,20 @@ _rec_dec_video_in_frame:
             }
             return ESP_GMF_IO_ABORT;
         }
-        if (load->is_done == true) {
-            esp_gmf_db_handle_t vid_db = player_video_db(stream);
-            if (vid_db) {
-                esp_gmf_db_done_write(vid_db);
-            }
-        }
         if (load->valid_size == 0) {
+            if (load->is_done == true) {
+                esp_gmf_db_handle_t vid_db = player_video_db(stream);
+                if (vid_db) {
+                    esp_gmf_db_done_write(vid_db);
+                }
+            }
             player_frame_queue_release(stream, stream->video_side->frame_queue,
                                        &stream->video_side->read_node);
             return ESP_GMF_IO_OK;
+        }
+        if (stream->is_seeking
+            && load->pts >= player_sync_get_seek_target(stream->sync_handle)) {
+            player_set_events(stream, _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE);
         }
         /* Count as consumed even if the frame is dropped below. */
         player_ports_buffer_note_consumed(stream, false, load->pts);
@@ -122,8 +127,6 @@ _rec_dec_video_in_frame:
                                                &stream->video_side->read_node) != ESP_GMF_IO_OK) {
                     return ESP_GMF_IO_FAIL;
                 }
-                load->pts = 0;
-                load->meta_flag = 0;
                 PLAYER_PORTS_EMPTY_LOAD(load);
                 goto _rec_dec_video_in_frame;
             }

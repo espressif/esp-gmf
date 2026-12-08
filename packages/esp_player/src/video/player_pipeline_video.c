@@ -205,6 +205,7 @@ esp_player_err_t player_pl_run_create_video_decoder(esp_player_stream_t *stream)
         }
 
         bool bus_owned_locally = false;
+        bool ports_handed_to_config = false;
         ret = ESP_PLAYER_ERR_OK;
         do {
             decoder_inport = NEW_ESP_GMF_PORT_IN_BLOCK(decoder_video_in_acquire, decoder_video_in_release, NULL, stream, 0, ESP_GMF_MAX_DELAY);
@@ -237,6 +238,7 @@ esp_player_err_t player_pl_run_create_video_decoder(esp_player_stream_t *stream)
             }
             player_cfg_fill_video_decoder_task(stream, &cfg);
             esp_gmf_task_handle_t task_hd = NULL;
+            ports_handed_to_config = true;
             ret = player_config_decoder_pipeline(stream, false, &stream->video_side->decoder, decoder_inport, decoder_outport,
                                                  _video_decoder_pipe_event_handler, &cfg, &task_hd);
             if (ret != ESP_PLAYER_ERR_OK) {
@@ -249,17 +251,18 @@ esp_player_err_t player_pl_run_create_video_decoder(esp_player_stream_t *stream)
         xSemaphoreGive(stream->lock_resource);
 
         if (ret != ESP_PLAYER_ERR_OK) {
+            if (!ports_handed_to_config) {
+                if (decoder_inport) {
+                    esp_gmf_port_deinit(decoder_inport);
+                }
+                if (decoder_outport) {
+                    esp_gmf_port_deinit(decoder_outport);
+                }
+            }
             if (bus_owned_locally) {
                 player_data_bus_release(&stream->video_side->data_bus);
             }
             return ret;
-        }
-        if (!(stream->expected_tasks & TASK_STATUS_EXTRACTOR_RUNNING) &&
-            stream->video_side->track_info.video_info.fps > 0) {
-            player_sync_set_video_fps(stream->sync_handle, stream->video_side->track_info.video_info.fps);
-            player_sync_enable_video_fps_sync(stream->sync_handle, true);
-        } else {
-            player_sync_enable_video_fps_sync(stream->sync_handle, false);
         }
     } else {
         esp_gmf_pipeline_reset(stream->video_side->decoder);
@@ -267,6 +270,14 @@ esp_player_err_t player_pl_run_create_video_decoder(esp_player_stream_t *stream)
             ESP_LOGE(TAG, "video_decoder: esp_gmf_pipeline_report_info(VIDEO) failed after reset");
             player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_VIDEO_DECODER, "report_stream_info after reset");
             return ESP_PLAYER_ERR_FAIL;
+        }
+    }
+    if (!player_pipe_is_expected(stream, PLAYER_PIPE_EXTRACTOR)) {
+        if (stream->video_side->track_info.video_info.fps > 0) {
+            player_sync_set_video_fps(stream->sync_handle, stream->video_side->track_info.video_info.fps);
+            player_sync_enable_video_fps_sync(stream->sync_handle, true);
+        } else {
+            player_sync_enable_video_fps_sync(stream->sync_handle, false);
         }
     }
     esp_gmf_task_handle_t vid_dec_task = player_pipeline_task(stream->video_side->decoder);
@@ -281,7 +292,7 @@ esp_player_err_t player_pl_run_create_video_decoder(esp_player_stream_t *stream)
 esp_player_err_t player_pl_create_video_render(esp_player_stream_t *stream)
 {
     ESP_LOGI(TAG, "Starting video renderer");
-    if (stream->_is_stop) {
+    if (stream->is_stop) {
         return ESP_PLAYER_ERR_OK;
     }
     if (stream->video_side == NULL) {
@@ -371,6 +382,24 @@ esp_player_err_t player_pl_create_video_render(esp_player_stream_t *stream)
             return ret;
         }
     } else {
+        esp_gmf_element_handle_t video_render_el = NULL;
+        if (esp_gmf_pipeline_get_el_by_name(stream->video_side->render, VIDEO_RENDER_TAG, &video_render_el) != ESP_GMF_ERR_OK
+            || video_render_el == NULL) {
+            player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER, "get_render_el");
+            return ESP_PLAYER_ERR_FAIL;
+        }
+        player_video_render_config_t video_render_cfg = DEFAULT_PLAYER_VIDEO_RENDER_CONFIG();
+        video_render_cfg.render_handle = stream->video_render_hd;
+        video_render_cfg.width = stream->video_side->track_info.video_info.width;
+        video_render_cfg.height = stream->video_side->track_info.video_info.height;
+        player_get_video_visible_size(stream, &video_render_cfg.display_width, &video_render_cfg.display_height);
+        video_render_cfg.fps = stream->video_side->track_info.video_info.fps;
+        video_render_cfg.sync_handle = stream->sync_handle;
+        video_render_cfg.decoded_format = stream->video_side->decoded_format;
+        if (player_video_render_set_config(video_render_el, &video_render_cfg) != ESP_GMF_ERR_OK) {
+            player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER, "refresh video_render_cfg");
+            return ESP_PLAYER_ERR_FAIL;
+        }
         esp_gmf_pipeline_reset(stream->video_side->render);
     }
     return player_run_pipeline_with_timeout(stream, player_pipeline_task(stream->video_side->render), TASK_TIMEOUT_MS,

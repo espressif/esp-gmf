@@ -131,22 +131,24 @@ esp_gmf_err_t esp_gmf_afe_manager_destroy(esp_gmf_afe_manager_handle_t handle)
     esp_gmf_afe_manager_t *afe_manager = (esp_gmf_afe_manager_t *)handle;
     ESP_RETURN_ON_FALSE(afe_manager, ESP_GMF_ERR_INVALID_ARG, TAG, "AFE destroy: handle NULL");
 
-    xEventGroupSetBits(afe_manager->ctrl_events, AFE_DESTROYING_EVENT);
-    EventBits_t wait_bits = 0;
-    if (afe_manager->feed.task) {
-        afe_manager->feed.running = false;
-        wait_bits |= FEED_TASK_DESTROYED;
-    }
-    if (afe_manager->fetch.task) {
-        afe_manager->fetch.running = false;
-        wait_bits |= FETCH_TASK_DESTROYED;
-    }
-    EventBits_t bits = xEventGroupWaitBits(afe_manager->ctrl_events, wait_bits, true, true, portMAX_DELAY);
-    if ((bits & wait_bits) != wait_bits) {
-        ESP_LOGE(TAG, "AFE destroy wait bits timeout %" PRIu32, bits);
-        return ESP_GMF_ERR_TIMEOUT;
-    }
     if (afe_manager->ctrl_events) {
+        xEventGroupSetBits(afe_manager->ctrl_events, AFE_DESTROYING_EVENT);
+        EventBits_t wait_bits = 0;
+        if (afe_manager->feed.task) {
+            afe_manager->feed.running = false;
+            wait_bits |= FEED_TASK_DESTROYED;
+        }
+        if (afe_manager->fetch.task) {
+            afe_manager->fetch.running = false;
+            wait_bits |= FETCH_TASK_DESTROYED;
+        }
+        if (wait_bits) {
+            EventBits_t bits = xEventGroupWaitBits(afe_manager->ctrl_events, wait_bits, true, true, portMAX_DELAY);
+            if ((bits & wait_bits) != wait_bits) {
+                ESP_LOGE(TAG, "AFE destroy wait bits timeout %" PRIu32, bits);
+                return ESP_GMF_ERR_TIMEOUT;
+            }
+        }
         vEventGroupDelete(afe_manager->ctrl_events);
     }
     if (afe_manager->read_cb_lock) {

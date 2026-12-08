@@ -5,9 +5,10 @@
  * See LICENSE file for details.
  */
 
+#include <string.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include <string.h>
 #include "esp_log.h"
 
 #include "esp_video_render.h"
@@ -17,14 +18,14 @@
 #include "player_video_render.h"
 #include "player_sync.h"
 
-static const char *TAG = "ESP_PLAYER_VIDEO_RENDER";
-
 typedef struct {
     esp_gmf_element_t                 parent;
     esp_video_render_stream_handle_t  stream_hd;
     uint32_t                          frame_size;
     bool                              is_seeking;
 } player_video_render_t;
+
+static const char *TAG = "ESP_PLAYER_VIDEO_RENDER";
 
 static uint32_t get_frame_data_size(uint16_t width, uint16_t height, uint32_t format)
 {
@@ -126,12 +127,14 @@ static esp_gmf_job_err_t player_video_render_open(esp_gmf_element_handle_t self,
 
     video_render->frame_size = get_frame_data_size(cfg->width, cfg->height, cfg->decoded_format);
 
+    /* Frame pacing and A/V sync are managed by player_sync; pass fps=0 when sync_handle
+     * is bound so esp_video_render does not apply a second stateless rate controller. */
     esp_video_render_stream_info_t stream_info = {
         .info = {
             .format = (esp_video_render_format_t)cfg->decoded_format,
             .width = cfg->width,
             .height = cfg->height,
-            .fps = (uint8_t)cfg->fps,
+            .fps = (cfg->sync_handle != NULL) ? 0 : (uint8_t)cfg->fps,
         },
         .cached = false,
     };
@@ -206,13 +209,6 @@ static esp_gmf_job_err_t player_video_render_process(esp_gmf_element_handle_t se
     if (in_load->valid_size == 0 && !in_load->is_done) {
         goto _process_release;
     }
-    if (cfg->sync_handle) {
-        player_sync_video_fps_sync(cfg->sync_handle);
-        if (!in_load->is_done && !player_sync_video_render_frame(cfg->sync_handle, in_load->pts)) {
-            ESP_LOGD(TAG, "Drop frame at render (PTS %llu)", (unsigned long long)in_load->pts);
-            goto _process_release;
-        }
-    }
     if (in_load->is_done == true) {
         if (cfg->sync_handle && player_sync_get_seek_in_progress(cfg->sync_handle)) {
             esp_gmf_port_release_in(in_port, in_load, ESP_GMF_MAX_DELAY);
@@ -223,6 +219,13 @@ static esp_gmf_job_err_t player_video_render_process(esp_gmf_element_handle_t se
         if (in_load->valid_size != video_render->frame_size) {
             goto _process_release;
         }
+    }
+    if (cfg->sync_handle) {
+        if (!in_load->is_done && !player_sync_video_render_frame(cfg->sync_handle, in_load->pts)) {
+            ESP_LOGD(TAG, "Drop frame at render (PTS %llu)", (unsigned long long)in_load->pts);
+            goto _process_release;
+        }
+        player_sync_video_fps_sync(cfg->sync_handle);
     }
 
     esp_video_render_frame_t frame = {
@@ -316,6 +319,16 @@ esp_gmf_err_t player_video_render_init(player_video_render_config_t *config, esp
 VIDEO_RENDER_INIT_FAIL:
     player_video_render_destroy((esp_gmf_obj_t *)video_render);
     return ret;
+}
+
+esp_gmf_err_t player_video_render_set_config(esp_gmf_element_handle_t handle, const player_video_render_config_t *config)
+{
+    ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG;);
+    ESP_GMF_NULL_CHECK(TAG, config, return ESP_GMF_ERR_INVALID_ARG;);
+    player_video_render_config_t *cfg = (player_video_render_config_t *)OBJ_GET_CFG(handle);
+    ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_INVALID_STATE;);
+    *cfg = *config;
+    return ESP_GMF_ERR_OK;
 }
 
 esp_gmf_err_t player_video_render_flush_enable(esp_gmf_element_handle_t handle, bool enable)

@@ -154,9 +154,10 @@ esp_video_render_err_t esp_video_render_set_event_cb(esp_video_render_handle_t r
  * @param[in]  backend  Backend configuration
  *
  * @return
- *       - ESP_VIDEO_RENDER_ERR_OK           On success
- *       - ESP_VIDEO_RENDER_ERR_INVALID_ARG  Invalid input argument
- *       - ESP_VIDEO_RENDER_ERR_NO_MEM       Not enough memory
+ *       - ESP_VIDEO_RENDER_ERR_OK             On success
+ *       - ESP_VIDEO_RENDER_ERR_INVALID_ARG    Invalid input argument
+ *       - ESP_VIDEO_RENDER_ERR_NO_MEM         Not enough memory
+ *       - ESP_VIDEO_RENDER_ERR_INVALID_STATE  Called when any stream is opened
  */
 esp_video_render_err_t esp_video_render_set_display(esp_video_render_handle_t render,
                                                     esp_video_render_backend_cfg_t *backend);
@@ -303,6 +304,19 @@ esp_video_render_err_t esp_video_render_stream_set_src_rect(esp_video_render_str
  *       - ESP_VIDEO_RENDER_ERR_INVALID_ARG  Invalid input argument
  */
 esp_video_render_err_t esp_video_render_stream_set_disp_rect(esp_video_render_stream_handle_t stream,
+                                                             esp_video_render_rect_t *disp_rect);
+
+/**
+ * @brief  Get display rectangle for stream
+ *
+ * @param[in]   stream     Stream handle
+ * @param[out]  disp_rect  Display rectangle to store
+ *
+ * @return
+ *       - ESP_VIDEO_RENDER_ERR_OK           On success
+ *       - ESP_VIDEO_RENDER_ERR_INVALID_ARG  Invalid input argument
+ */
+esp_video_render_err_t esp_video_render_stream_get_disp_rect(esp_video_render_stream_handle_t stream,
                                                              esp_video_render_rect_t *disp_rect);
 
 /**

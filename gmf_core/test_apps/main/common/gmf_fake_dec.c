@@ -126,15 +126,57 @@ static esp_err_t fake_dec_new(void *cfg, esp_gmf_obj_handle_t *handle)
     return ESP_OK;
 }
 
+static esp_gmf_err_t fake_dec_check_args_buf(esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
+{
+    size_t total_size = 0;
+    if (arg_desc == NULL || buf == NULL || buf_len < 0) {
+        ESP_LOGE(TAG, "Invalid argument buffer");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (esp_gmf_args_desc_get_total_size(arg_desc, &total_size) != ESP_GMF_ERR_OK || (size_t)buf_len < total_size) {
+        ESP_LOGE(TAG, "Buffer too small, buf_len:%d, need:%u", buf_len, (unsigned)total_size);
+        return ESP_ERR_INVALID_ARG;
+    }
+    return ESP_GMF_ERR_OK;
+}
+
+static esp_gmf_err_t fake_dec_check_field(esp_gmf_args_desc_t *desc, int buf_len, size_t expect_size)
+{
+    if (desc == NULL) {
+        ESP_LOGE(TAG, "Argument list ended early");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (desc->size != expect_size) {
+        ESP_LOGE(TAG, "Argument %s size %u != %u", desc->name ? desc->name : "(null)",
+                 (unsigned)desc->size, (unsigned)expect_size);
+        return ESP_ERR_INVALID_ARG;
+    }
+    if ((size_t)desc->offset + desc->size > (size_t)buf_len) {
+        ESP_LOGE(TAG, "Argument %s out of range, offset:%u, size:%u, buf_len:%d",
+                 desc->name ? desc->name : "(null)", (unsigned)desc->offset, (unsigned)desc->size, buf_len);
+        return ESP_ERR_INVALID_ARG;
+    }
+    return ESP_GMF_ERR_OK;
+}
+
 static esp_gmf_err_t __set_para(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *para_desc = arg_desc;
+    if (fake_dec_check_field(para_desc, buf_len, sizeof(uint8_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     uint8_t idx = 0;
     memcpy(&idx, buf + para_desc->offset, para_desc->size);
     para_desc = para_desc->next;
+    if (fake_dec_check_field(para_desc, buf_len, sizeof(mock_para_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     mock_para_t para = {0};
-    memcpy(&para, buf + para_desc->offset, sizeof(para));
+    memcpy(&para, buf + para_desc->offset, para_desc->size);
     ESP_LOGI(TAG, "%s, idx:%d, fc:%ld, type:%ld, %f, %f", __func__, idx, para.fc, para.type, para.q, para.gain);
     int ret = mock_dec_set_para(el->mock_hd, idx, &para);
     return ret;
@@ -142,52 +184,90 @@ static esp_gmf_err_t __set_para(esp_gmf_element_handle_t handle, esp_gmf_args_de
 
 static esp_gmf_err_t __get_para(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *para_desc = arg_desc;
-
-    uint8_t *idx = (uint8_t *)(buf + para_desc->offset);
+    if (fake_dec_check_field(para_desc, buf_len, sizeof(uint8_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t idx = 0;
+    memcpy(&idx, buf + para_desc->offset, para_desc->size);
     para_desc = para_desc->next;
-    mock_para_t *para = (mock_para_t *)(buf + para_desc->offset);
-    int ret = mock_dec_get_para(el->mock_hd, *idx, para);
-    ESP_LOGI(TAG, "%s, idx:%d, fc:%ld, type:%ld, %f, %f", __func__, *idx, para->fc, para->type, para->q, para->gain);
+    if (fake_dec_check_field(para_desc, buf_len, sizeof(mock_para_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    mock_para_t para = {0};
+    int ret = mock_dec_get_para(el->mock_hd, idx, &para);
+    memcpy(buf + para_desc->offset, &para, para_desc->size);
+    ESP_LOGI(TAG, "%s, idx:%d, fc:%ld, type:%ld, %f, %f", __func__, idx, para.fc, para.type, para.q, para.gain);
     return ret;
 }
 
 static esp_gmf_err_t __set_args(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *args_desc = arg_desc;
+    if (fake_dec_check_field(args_desc, buf_len, sizeof(el->args.desc)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     memcpy(&el->args.desc, buf + args_desc->offset, args_desc->size);
     args_desc = args_desc->next;
+    if (fake_dec_check_field(args_desc, buf_len, sizeof(el->args.label)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     memcpy(&el->args.label, buf + args_desc->offset, args_desc->size);
-    ESP_LOGI(TAG, "%s, f[a:%x,b:%lx,c:%x],s[a:%x,b:%lx,c:%x],val:%x, name:%s", __func__, el->args.desc.first.a, el->args.desc.first.b, el->args.desc.first.c, el->args.desc.second.d, el->args.desc.second.e, el->args.desc.second.f, el->args.desc.value, el->args.label);
+    ESP_LOGI(TAG, "%s, f[a:%x,b:%lx,c:%x],s[a:%x,b:%lx,c:%x],val:%x, name:%.*s", __func__, el->args.desc.first.a, el->args.desc.first.b, el->args.desc.first.c, el->args.desc.second.d, el->args.desc.second.e, el->args.desc.second.f, el->args.desc.value, (int)sizeof(el->args.label), el->args.label);
     return ESP_GMF_ERR_OK;
 }
 
 static esp_gmf_err_t __get_args(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *args_desc = arg_desc;
-
+    if (fake_dec_check_field(args_desc, buf_len, sizeof(el->args.desc)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     memcpy(buf + args_desc->offset, &el->args.desc, args_desc->size);
     args_desc = args_desc->next;
+    if (fake_dec_check_field(args_desc, buf_len, sizeof(el->args.label)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     memcpy(buf + args_desc->offset, &el->args.label, args_desc->size);
-    ESP_LOGI(TAG, "%s, f[a:%x,b:%lx,c:%x],s[a:%x,b:%lx,c:%x],val:%x, name:%s", __func__, el->args.desc.first.a, el->args.desc.first.b, el->args.desc.first.c, el->args.desc.second.d, el->args.desc.second.e, el->args.desc.second.f, el->args.desc.value, el->args.label);
+    ESP_LOGI(TAG, "%s, f[a:%x,b:%lx,c:%x],s[a:%x,b:%lx,c:%x],val:%x, name:%.*s", __func__, el->args.desc.first.a, el->args.desc.first.b, el->args.desc.first.c, el->args.desc.second.d, el->args.desc.second.e, el->args.desc.second.f, el->args.desc.value, (int)sizeof(el->args.label), el->args.label);
     return ESP_GMF_ERR_OK;
 }
 
 static esp_gmf_err_t __set_info(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *info_desc = arg_desc;
-
+    if (fake_dec_check_field(info_desc, buf_len, sizeof(uint32_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     uint32_t sample_rate = 0;
     memcpy(&sample_rate, buf + info_desc->offset, info_desc->size);
     uint16_t channel = 0;
     info_desc = info_desc->next;
+    if (fake_dec_check_field(info_desc, buf_len, sizeof(uint16_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     memcpy(&channel, buf + info_desc->offset, info_desc->size);
     uint16_t bits = 0;
     info_desc = info_desc->next;
+    if (fake_dec_check_field(info_desc, buf_len, sizeof(uint16_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     memcpy(&bits, buf + info_desc->offset, info_desc->size);
     ESP_LOGI(TAG, "%s, rate:%ld, ch:%d, bit:%d", __func__, sample_rate, channel, bits);
     int ret = mock_dec_set_info(el->mock_hd, sample_rate, channel, bits);
@@ -196,42 +276,78 @@ static esp_gmf_err_t __set_info(esp_gmf_element_handle_t handle, esp_gmf_args_de
 
 static esp_gmf_err_t __get_info(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
-    esp_gmf_args_desc_t *info_desc = arg_desc;
-
-    uint32_t *sample_rate = (uint32_t *)(buf + info_desc->offset);
-    info_desc = info_desc->next;
-    uint16_t *channel = (uint16_t *)(buf + info_desc->offset);
-    info_desc = info_desc->next;
-    uint16_t *bits = (uint16_t *)(buf + info_desc->offset);
-    int ret = mock_dec_get_info(el->mock_hd, sample_rate, channel, bits);
-    ESP_LOGI(TAG, "%s, rate:%ld, ch:%d, bit:%d", __func__, *sample_rate, *channel, *bits);
+    esp_gmf_args_desc_t *rate_desc = arg_desc;
+    if (fake_dec_check_field(rate_desc, buf_len, sizeof(uint32_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_gmf_args_desc_t *ch_desc = rate_desc->next;
+    if (fake_dec_check_field(ch_desc, buf_len, sizeof(uint16_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_gmf_args_desc_t *bits_desc = ch_desc->next;
+    if (fake_dec_check_field(bits_desc, buf_len, sizeof(uint16_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint32_t sample_rate = 0;
+    uint16_t channel = 0;
+    uint16_t bits = 0;
+    int ret = mock_dec_get_info(el->mock_hd, &sample_rate, &channel, &bits);
+    memcpy(buf + rate_desc->offset, &sample_rate, rate_desc->size);
+    memcpy(buf + ch_desc->offset, &channel, ch_desc->size);
+    memcpy(buf + bits_desc->offset, &bits, bits_desc->size);
+    ESP_LOGI(TAG, "%s, rate:%ld, ch:%d, bit:%d", __func__, sample_rate, channel, bits);
     return ret;
 }
 
 static esp_gmf_err_t __set_name(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *name_desc = arg_desc;
-    strlcpy(el->fake_name, (char *)buf, name_desc->size);
+    if (fake_dec_check_field(name_desc, buf_len, sizeof(el->fake_name)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t len = strnlen((char *)buf + name_desc->offset, name_desc->size);
+    if (len >= sizeof(el->fake_name)) {
+        len = sizeof(el->fake_name) - 1;
+    }
+    memcpy(el->fake_name, buf + name_desc->offset, len);
+    el->fake_name[len] = '\0';
     ESP_LOGI(TAG, "%s, name:%s", __func__, el->fake_name);
     return ESP_GMF_ERR_OK;
 }
 
 static esp_gmf_err_t __get_name(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *name_desc = arg_desc;
-    strncpy((char *)buf, el->fake_name, name_desc->size);
+    if (fake_dec_check_field(name_desc, buf_len, sizeof(el->fake_name)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    strncpy((char *)buf + name_desc->offset, el->fake_name, name_desc->size);
     ESP_LOGI(TAG, "%s, name:%s", __func__, el->fake_name);
     return ESP_GMF_ERR_OK;
 }
 
 static esp_gmf_err_t __set_size(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *size_desc = arg_desc;
-
+    if (fake_dec_check_field(size_desc, buf_len, sizeof(el->data_size)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     memcpy(&el->data_size, buf + size_desc->offset, size_desc->size);
     ESP_LOGI(TAG, "%s, data_size:%llx", __func__, el->data_size);
     return ESP_OK;
@@ -239,36 +355,64 @@ static esp_gmf_err_t __set_size(esp_gmf_element_handle_t handle, esp_gmf_args_de
 
 static esp_gmf_err_t __get_size(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *size_desc = arg_desc;
-
-    memcpy(buf + size_desc->offset, &el->data_size, sizeof(size_desc->size));
+    if (fake_dec_check_field(size_desc, buf_len, sizeof(el->data_size)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(buf + size_desc->offset, &el->data_size, size_desc->size);
     ESP_LOGI(TAG, "%s, data_size:%llx", __func__, el->data_size);
     return ESP_OK;
 }
 
 static esp_gmf_err_t __set_filter(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *filter_desc = arg_desc;
-
+    if (fake_dec_check_field(filter_desc, buf_len, sizeof(uint8_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     uint8_t idx = 0;
     memcpy(&idx, buf + filter_desc->offset, filter_desc->size);
+    if (idx >= sizeof(el->filter) / sizeof(el->filter[0])) {
+        ESP_LOGE(TAG, "%s, index %u out of range", __func__, idx);
+        return ESP_ERR_INVALID_ARG;
+    }
     filter_desc = filter_desc->next;
+    if (fake_dec_check_field(filter_desc, buf_len, sizeof(uint64_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     memcpy(&el->filter[idx], buf + filter_desc->offset, filter_desc->size);
     ESP_LOGI(TAG, "%s, idx:%d, filter:%llx", __func__, idx, el->filter[idx]);
-
     return ESP_OK;
 }
 
 static esp_gmf_err_t __get_filter(esp_gmf_element_handle_t handle, esp_gmf_args_desc_t *arg_desc, uint8_t *buf, int buf_len)
 {
+    if (fake_dec_check_args_buf(arg_desc, buf, buf_len) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     fake_decoder_t *el = (fake_decoder_t *)handle;
     esp_gmf_args_desc_t *filter_desc = arg_desc;
-
+    if (fake_dec_check_field(filter_desc, buf_len, sizeof(uint8_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     uint8_t idx = 0;
     memcpy(&idx, buf + filter_desc->offset, filter_desc->size);
+    if (idx >= sizeof(el->filter) / sizeof(el->filter[0])) {
+        ESP_LOGE(TAG, "%s, index %u out of range", __func__, idx);
+        return ESP_ERR_INVALID_ARG;
+    }
     filter_desc = filter_desc->next;
+    if (fake_dec_check_field(filter_desc, buf_len, sizeof(uint64_t)) != ESP_GMF_ERR_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     memcpy(buf + filter_desc->offset, &el->filter[idx], filter_desc->size);
     ESP_LOGI(TAG, "%s, idx:%d, filter:%llx", __func__, idx, el->filter[idx]);
     return ESP_OK;

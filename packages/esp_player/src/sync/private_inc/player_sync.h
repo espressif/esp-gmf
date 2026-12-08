@@ -63,7 +63,6 @@ uint64_t player_sync_get_audio_render_pts_ms(player_sync_handle_t handle);
 uint64_t player_sync_get_audio_decode_pts_ms(player_sync_handle_t handle);
 uint64_t player_sync_get_video_render_pts_ms(player_sync_handle_t handle);
 
-esp_player_err_t player_sync_set_render_pts(player_sync_handle_t handle, uint64_t time_ms);
 esp_player_err_t player_sync_set_seek_target(player_sync_handle_t handle, uint64_t time_ms);
 uint64_t player_sync_get_seek_target(player_sync_handle_t handle);
 esp_player_err_t player_sync_set_seek_in_progress(player_sync_handle_t handle, bool in_progress);

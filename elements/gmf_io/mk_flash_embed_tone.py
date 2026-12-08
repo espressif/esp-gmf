@@ -59,6 +59,12 @@ def sanitize_filename(filename: str) -> str:
         sanitized = 'tone_' + sanitized
     return sanitized
 
+def embed_symbol_name(filename: str) -> str:
+    # Mirror ESP-IDF data_file_embed_asm.cmake: string(MAKE_C_IDENTIFIER "_binary_<name>_start") turns every
+    # byte that is not an ASCII letter, digit or underscore into '_' and adds no prefix (the symbol starts with '_')
+    ident = ''.join(chr(b) if (b < 0x80 and (chr(b).isalnum() or chr(b) == '_')) else '_' for b in filename.encode('utf-8'))
+    return f'_binary_{ident}_start'
+
 def get_file_info(path: str) -> Dict[str, int]:
     try:
         file_list = [x for x in os.listdir(path) if x.lower().endswith(SUPPORTED_EXTENSIONS)]
@@ -112,11 +118,11 @@ def gen_h_file(file_info: Dict[str, int]) -> Tuple[str, str]:
             '/**',
             f' * @brief External reference to embedded tone data: {filename}',
             ' */',
-            f'extern const uint8_t {sanitized}[] asm("_binary_{sanitized}_start");',
+            f'extern const uint8_t {sanitized}[] asm("{embed_symbol_name(filename)}");',
             ''
         ])
         # Add to CMake file
-        cmake_file.append(f' {filename}')
+        cmake_file.append(f' "{filename}"')
         # Add tone entry
         tone_entries.append(
             f'    [{idx}] = {{\n'

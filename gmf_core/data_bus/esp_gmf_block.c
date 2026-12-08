@@ -15,6 +15,8 @@
 #include "esp_log.h"
 #include "esp_gmf_oal_mem.h"
 
+#define IS_ALIGNED(check, align)  ((align) <= 1 || (((check) & ((align) - 1)) == 0))
+
 static const char *TAG = "ESP_GMF_BLOCK";
 
 /**
@@ -153,29 +155,35 @@ esp_gmf_err_t esp_gmf_block_set_align(esp_gmf_block_handle_t handle, uint8_t add
         ESP_LOGE(TAG, "Invalid size_align:%u", (unsigned)size_align);
         return ESP_GMF_ERR_INVALID_ARG;
     }
-
     esp_gmf_block_t *hd = (esp_gmf_block_t *)handle;
+    size_t alloc_total = (size_t)ESP_GMF_OAL_ALIGN_UP((size_t)hd->total_size, (size_t)resolved_size);
     esp_gmf_oal_mutex_lock(hd->lock);
     if (hd->fill_size != 0) {
         esp_gmf_oal_mutex_unlock(hd->lock);
         ESP_LOGE(TAG, "Set align failed: buffer not idle");
         return ESP_GMF_ERR_INVALID_STATE;
     }
-
-    size_t alloc_total = (size_t)ESP_GMF_OAL_ALIGN_UP((size_t)hd->total_size, (size_t)resolved_size);
     if (hd->buf) {
+        size_t cur_size = hd->buf_end - hd->buf;
+        /* Reuse only when both base address and total_size already meet the requested alignment */
+        if (IS_ALIGNED((intptr_t)hd->buf, resolved_addr) && IS_ALIGNED(cur_size, resolved_size)) {
+            hd->p_rd = hd->buf;
+            hd->p_wr = hd->buf;
+            hd->p_wr_end = hd->buf;
+            hd->_is_write_done = 0;
+            hd->_is_abort = 0;
+            esp_gmf_oal_mutex_unlock(hd->lock);
+            return ESP_GMF_ERR_OK;
+        }
         esp_gmf_oal_free(hd->buf);
         hd->buf = NULL;
     }
 
     uint8_t *new_buf = NULL;
     if (resolved_addr <= 1) {
-        new_buf = (uint8_t *)esp_gmf_oal_calloc(1, alloc_total);
+        new_buf = (uint8_t *)esp_gmf_oal_malloc(alloc_total);
     } else {
         new_buf = (uint8_t *)esp_gmf_oal_malloc_align(resolved_addr, alloc_total);
-        if (new_buf) {
-            memset(new_buf, 0, alloc_total);
-        }
     }
     if (!new_buf) {
         hd->buf_end = NULL;
@@ -217,6 +225,10 @@ esp_gmf_err_io_t esp_gmf_block_acquire_read(esp_gmf_block_handle_t handle, esp_g
     }
     ESP_LOGD(TAG, "ACQ_R+, rd:%p, wr:%p, wr_e:%p, f:%ld, done:%d, wanted:%ld", hd->p_rd, hd->p_wr, hd->p_wr_end, hd->fill_size, hd->_is_write_done, wanted_size);
     esp_gmf_oal_mutex_lock(hd->lock);
+    if (hd->buf == NULL) {
+        esp_gmf_oal_mutex_unlock(hd->lock);
+        return ESP_GMF_IO_FAIL;
+    }
     if (hd->fill_size == 0 && hd->_is_write_done) {
         esp_gmf_oal_mutex_unlock(hd->lock);
         blk->is_last = 1;
@@ -324,6 +336,10 @@ esp_gmf_err_io_t esp_gmf_block_acquire_write(esp_gmf_block_handle_t handle, esp_
         return ESP_GMF_IO_FAIL;
     }
     esp_gmf_oal_mutex_lock(hd->lock);
+    if (hd->buf == NULL) {
+        esp_gmf_oal_mutex_unlock(hd->lock);
+        return ESP_GMF_IO_FAIL;
+    }
     if (hd->fill_size == 0) {
         hd->p_rd = hd->buf;
         hd->p_wr = hd->buf;

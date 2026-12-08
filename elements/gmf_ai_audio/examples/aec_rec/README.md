@@ -5,7 +5,7 @@
 
 ## Example Brief
 
-This example uses two pipelines to demonstrate AEC-based recording. One pipeline reads MP3 files from the SD card via File IO, decodes them with a decoder element, applies audio effects, and outputs music through CODEC_DEV_TX IO. The other pipeline reads PCM from the I2S device via CODEC_DEV_RX IO, processes it with AEC, encodes the audio, and saves it via File IO.
+This example uses two pipelines to demonstrate AEC-based recording. One pipeline reads MP3 files from the SD card via File IO, decodes them with a decoder element, applies audio effects, and outputs music through CODEC_DEV_TX IO. The other pipeline reads PCM from the I2S device via CODEC_DEV_RX IO, processes it with AEC (optionally encodes it), and writes the result through a custom output port into a PSRAM buffer. The recording pipeline does not use File IO: after the 20 s recording window the pipelines are stopped and the buffer is written to the SD card in one go. The buffer is sized for the recording window; data beyond its capacity is dropped and reported in the log.
 
 This example can compress the AEC output to `AAC` format, enabled by the macro `ENCODER_ENABLE` in [main.c](./main/main.c):
 
@@ -14,6 +14,7 @@ This example can compress the AEC output to `AAC` format, enabled by the macro `
 ```
 
 - `ENCODER_ENABLE`: When enabled, the recording pipeline uses the `AAC` encoder and saves the result as `aec.aac`
+- The encoder is not registered with the shipped `sdkconfig.defaults`. Before enabling `ENCODER_ENABLE`, enable `CONFIG_GMF_AUDIO_CODEC_INIT_ENCODER` and `CONFIG_AUDIO_ENCODER_AAC_SUPPORT` in menuconfig and select `CONFIG_GMF_AUDIO_CODEC_ENCODER_TYPE_AAC` as the default GMF encoder type; otherwise the build stops with an error
 
 ### Typical Scenarios
 
@@ -34,8 +35,9 @@ graph TD
         A[File IO] --> B[Decoder: MP3] --> C[Audio Effects] --> D[CODEC_DEV_TX]
     end
     subgraph Path2 [AEC Recorder]
-        E[CODEC_DEV_RX] --> F[Rate_cvt] --> G[AEC] --> H[Encoder: AAC] --> I[File IO]
+        E[CODEC_DEV_RX] --> F[Rate_cvt] --> G[AEC] --> H[Encoder: AAC, optional] --> I[PSRAM buffer]
     end
+    I -.->|after stop| J[SDCard file]
 ```
 
 ### AEC Element Initialization Parameters
@@ -150,7 +152,7 @@ idf.py bmgr -b 10
 idf.py bmgr -b esp32_s3_korvo_2_3
 ```
 
-  On first invocation, the component is downloaded automatically based on the `espressif/esp_board_manager` dependency declared in `main/idf_component.yml`.
+  On first invocation, the component is downloaded automatically. `espressif/esp_board_manager` is not listed in `main/idf_component.yml`; it is pulled in as a public dependency of `espressif/gmf_app_utils`.
 
 > [!NOTE]
 > To switch to a different board supported by `esp_board_manager`, repeat the same steps with the new board name or index.
@@ -178,7 +180,7 @@ Exit the monitor with `Ctrl-]`.
 ### Functionality and Usage
 
 - This example requires an SDCard and an MP3 file; place one MP3 file in the SDCard root (default `test.mp3`)
-- Before building, set `ENCODER_ENABLE` in `main.c` to enable or disable the `AAC` encoder
+- Before building, set `ENCODER_ENABLE` in `main.c` to enable or disable the `AAC` encoder (enabling it also requires the menuconfig options listed in the Example Brief)
 - Before running, ensure the SDCard is correctly installed on the board
 - During run, speak to the board to verify AEC effect later
 - After run, export files from the SDCard and use software to check the recording:

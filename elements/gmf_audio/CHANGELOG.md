@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.2.0
+
+### Features
+
+- Added support for `G726` and `MS-ADPCM` encoding and decoding
+
+### Changes
+
+- Updated all depended GMF components to v1.2
+- Updated `esp_audio_codec` dependency to `~2.7`
+
+### Bug Fixes
+
+- `esp_gmf_alc_set_gain` and `esp_gmf_alc_get_gain` return `ESP_GMF_ERR_INVALID_ARG` when the channel index is outside the opened channel count. While a reopen is pending, they update or read the cached gain instead of the old effect handle. A repeated sound-info event keeps that pending reopen until open
+- Deinterleave and interleave process now fail when the linked port count does not match the opened channel or source count
+- `esp_gmf_eq_get_para` returns pending configuration when a reopen is queued
+- Mixer process errors now release acquired in and out payloads
+- Reverb set/get helpers read the AE handle after taking the element lock
+- Sonic method loading now cleans up a partial method list on failure
+- Sonic close and reset clear stream state so a later open or rerun starts a fresh stream
+- Removed trailing semicolons from `esp_gmf_audio_param_set_fade_in` / `esp_gmf_audio_param_set_fade_out`
+
 ## v1.1.0
 
 ### Break Change

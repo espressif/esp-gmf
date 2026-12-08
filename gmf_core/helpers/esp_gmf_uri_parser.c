@@ -8,7 +8,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "esp_gmf_uri_parser.h"
+
+static int uri_scheme_default_port(const char *scheme)
+{
+    if (scheme == NULL) {
+        return 0;
+    }
+    if (strcasecmp(scheme, "http") == 0) {
+        return 80;
+    }
+    if (strcasecmp(scheme, "https") == 0) {
+        return 443;
+    }
+    if (strcasecmp(scheme, "ftp") == 0) {
+        return 21;
+    }
+    return 0;
+}
 
 void esp_gmf_uri_free(esp_gmf_uri_t *uri)
 {
@@ -65,13 +83,26 @@ int esp_gmf_uri_parse(const char *uri_str, esp_gmf_uri_t **uri_out)
     }
     size_t scheme_len = scheme_end - curr;
     uri->scheme = strndup(curr, scheme_len);
+    if (!uri->scheme) {
+        goto _uri_parse_fail;
+    }
     curr = scheme_end + 3;  // Move past "://"
 
-    // Parsing userinfo (if present)
-    const char *host_start = strchr(curr, '@');
+    // Parsing userinfo (if present), only within the authority which ends at the first '/', '?' or '#'
+    const size_t authority_len = strcspn(curr, "/?#");
+    const char *host_start = NULL;
+    for (size_t i = authority_len; i > 0; i--) {
+        if (curr[i - 1] == '@') {
+            host_start = curr + i - 1;
+            break;
+        }
+    }
     if (host_start) {
         size_t userinfo_len = host_start - curr;
         uri->userinfo = strndup(curr, userinfo_len);
+        if (!uri->userinfo) {
+            goto _uri_parse_fail;
+        }
         curr = host_start + 1;
 
         // Split userinfo into username and password
@@ -80,53 +111,61 @@ int esp_gmf_uri_parse(const char *uri_str, esp_gmf_uri_t **uri_out)
             size_t username_len = password_sep - uri->userinfo;
             uri->username = strndup(uri->userinfo, username_len);
             uri->password = strndup(password_sep + 1, userinfo_len - username_len - 1);
+            if (!uri->username || !uri->password) {
+                goto _uri_parse_fail;
+            }
         } else {
             uri->username = strdup(uri->userinfo);
-        }
-    }
-    // Parsing host
-    const char *port_start = strchr(curr, ':');
-    const char *path_start = strchr(curr, '/');
-    const char *host_end = path_start ? path_start : curr + strlen(curr);
-
-    if (port_start && port_start < host_end) {
-        uri->host = strndup(curr, port_start - curr);
-        uri->port = atoi(port_start + 1);
-        curr = port_start + 1;
-    } else {
-        uri->host = strndup(curr, host_end - curr);
-    }
-    if (path_start) {
-        curr = path_start;
-        // Parsing path
-        const char *query_start = strchr(curr, '?');
-        const char *fragment_start = strchr(curr, '#');
-
-        if (query_start) {
-            uri->path = strndup(curr, query_start - curr);
-            curr = query_start + 1;
-        } else if (fragment_start) {
-            uri->path = strndup(curr, fragment_start - curr);
-            curr = fragment_start;
-        } else {
-            uri->path = strdup(curr);
-            curr += strlen(curr);
-        }
-        // Parsing query
-        if (query_start) {
-            if (fragment_start) {
-                uri->query = strndup(query_start + 1, fragment_start - query_start - 1);
-                curr = fragment_start;
-            } else {
-                uri->query = strdup(query_start + 1);
-                curr += strlen(curr);
+            if (!uri->username) {
+                goto _uri_parse_fail;
             }
         }
-        // Parsing fragment
-        if (fragment_start) {
-            uri->fragment = strdup(fragment_start + 1);
+    }
+    // Parsing host, the authority ends at the first '/', '?' or '#'
+    const char *host_end = curr + strcspn(curr, "/?#");
+    const char *port_start = (const char *)memchr(curr, ':', host_end - curr);
+
+    if (port_start) {
+        uri->host = strndup(curr, port_start - curr);
+        uri->port = ((port_start + 1) < host_end) ? atoi(port_start + 1) : uri_scheme_default_port(uri->scheme);
+    } else {
+        uri->host = strndup(curr, host_end - curr);
+        uri->port = uri_scheme_default_port(uri->scheme);
+    }
+    if (!uri->host) {
+        goto _uri_parse_fail;
+    }
+    curr = host_end;
+    // The fragment starts at the first '#', the query at the first '?' before the fragment
+    const char *fragment_start = strchr(curr, '#');
+    const char *query_end = fragment_start ? fragment_start : curr + strlen(curr);
+    const char *query_start = (const char *)memchr(curr, '?', query_end - curr);
+    // Parsing path
+    if (*curr == '/') {
+        const char *path_end = query_start ? query_start : query_end;
+        uri->path = strndup(curr, path_end - curr);
+        if (!uri->path) {
+            goto _uri_parse_fail;
+        }
+    }
+    // Parsing query
+    if (query_start) {
+        uri->query = strndup(query_start + 1, query_end - query_start - 1);
+        if (!uri->query) {
+            goto _uri_parse_fail;
+        }
+    }
+    // Parsing fragment
+    if (fragment_start) {
+        uri->fragment = strdup(fragment_start + 1);
+        if (!uri->fragment) {
+            goto _uri_parse_fail;
         }
     }
     *uri_out = uri;
     return 0;
+
+_uri_parse_fail:
+    esp_gmf_uri_free(uri);
+    return -1;
 }

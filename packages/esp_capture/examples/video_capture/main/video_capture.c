@@ -750,6 +750,8 @@ int video_capture_run_with_overlay(int duration, bool with_storage)
     destroy_video_capture(&capture_sys);
     if (text_overlay) {
         text_overlay->close(text_overlay);
+        free(text_overlay);
+        text_overlay = NULL;
     }
     return 0;
 }

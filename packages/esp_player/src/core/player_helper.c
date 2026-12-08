@@ -20,6 +20,11 @@
 
 static const char *TAG = "ESP_PLAYER_HELPER";
 
+static bool ext_equals(const char *ext, size_t ext_len, const char *literal)
+{
+    return strlen(literal) == ext_len && strncasecmp(ext, literal, ext_len) == 0;
+}
+
 #if CONFIG_ESP_PLAYER_ENABLE_AUDIO
 esp_player_err_t player_dec_cfg_resolve(esp_player_format_t type, uint32_t *sz,
                                         esp_audio_simple_dec_type_t *dt, void *buf)
@@ -115,8 +120,7 @@ esp_player_err_t player_get_favor_type(const char *url, esp_player_format_t *for
         ESP_LOGE(TAG, "Invalid argument. url: %s, format: %p", url ? url : "(null)", format);
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
-    const char *query = strchr(url, '?');
-    size_t url_len = query ? (size_t)(query - url) : strlen(url);
+    size_t url_len = strcspn(url, "?#");
     const char *dot = NULL;
     for (size_t i = url_len; i > 0; i--) {
         if (url[i - 1] == '.') {
@@ -132,34 +136,36 @@ esp_player_err_t player_get_favor_type(const char *url, esp_player_format_t *for
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     const char *ext = dot;
-    if ((url_len - (size_t)(ext - url)) == 4 && strncasecmp(ext, ".pcm", 4) == 0) {
+    size_t ext_len = url_len - (size_t)(ext - url);
+    if (ext_equals(ext, ext_len, ".pcm")) {
         *format = (esp_player_format_t)ESP_EXTRACTOR_TYPE_RAW;
         return ESP_PLAYER_ERR_OK;
     }
-    if (strcasecmp(ext, ".avi") == 0) {
+    if (ext_equals(ext, ext_len, ".avi")) {
         *format = ESP_FOURCC_AVI;
-    } else if (strcasecmp(ext, ".caf") == 0) {
+    } else if (ext_equals(ext, ext_len, ".caf")) {
         *format = ESP_FOURCC_CAF;
-    } else if (strcasecmp(ext, ".flv") == 0) {
+    } else if (ext_equals(ext, ext_len, ".flv")) {
         *format = ESP_FOURCC_FLV;
-    } else if (strcasecmp(ext, ".mp4") == 0 || strcasecmp(ext, ".mov") == 0 || strcasecmp(ext, ".m4a") == 0) {
+    } else if (ext_equals(ext, ext_len, ".mp4") || ext_equals(ext, ext_len, ".mov")
+               || ext_equals(ext, ext_len, ".m4a")) {
         *format = ESP_FOURCC_MP4;
-    } else if (strcasecmp(ext, ".ogg") == 0 || strcasecmp(ext, ".ogm") == 0) {
+    } else if (ext_equals(ext, ext_len, ".ogg") || ext_equals(ext, ext_len, ".ogm")) {
         *format = ESP_FOURCC_OGG;
-    } else if (strcasecmp(ext, ".ts") == 0) {
+    } else if (ext_equals(ext, ext_len, ".ts")) {
         *format = ESP_FOURCC_TS;
-    } else if (strcasecmp(ext, ".wav") == 0) {
+    } else if (ext_equals(ext, ext_len, ".wav")) {
         *format = ESP_FOURCC_WAV;
-    } else if (strcasecmp(ext, ".aac") == 0) {
+    } else if (ext_equals(ext, ext_len, ".aac")) {
         *format = ESP_FOURCC_AAC;
-    } else if (strcasecmp(ext, ".mp3") == 0) {
+    } else if (ext_equals(ext, ext_len, ".mp3")) {
         *format = ESP_FOURCC_MP3;
-    } else if (strcasecmp(ext, ".flac") == 0) {
+    } else if (ext_equals(ext, ext_len, ".flac")) {
         *format = ESP_FOURCC_FLAC;
-    } else if (strcasecmp(ext, ".amr") == 0) {
+    } else if (ext_equals(ext, ext_len, ".amr")) {
         *format = ESP_FOURCC_AMRNB;
     } else {
-        ESP_LOGI(TAG, "Unsupported format: %s", ext);
+        ESP_LOGI(TAG, "Unsupported format: %.*s", (int)ext_len, ext);
         *format = ESP_PLAYER_FORMAT_NONE;
     }
     return ESP_PLAYER_ERR_OK;

@@ -21,9 +21,10 @@ menu "BT Audio Basic Example (GMF)"
             default n
             help
                 Enable the on-device LVGL touch-screen UI (splash, media control,
-                dialer, volume bar). Requires a board with LCD and touch
-                support (e.g. ESP32-S31 Korvo1), as well as the LVGL, esp_lvgl_port,
-                and esp_jpeg components in the project dependencies.
+                dialer, volume bar). Requires ESP-IDF >= v5.5.5 and a board with
+                LCD and touch support (e.g. ESP32-S31 Korvo1), as well as the
+                LVGL, esp_lvgl_adapter, and esp_jpeg components in the project
+                dependencies.
 
     endmenu
 
@@ -141,9 +142,11 @@ menu "BT Audio Basic Example (GMF)"
         config GMF_EXAMPLE_LE_TMAP_ROLE_UMR
             bool "TMAP unicast media receiver role"
             depends on GMF_EXAMPLE_LE_USER_CASE_TMAP
+            select GMF_EXAMPLE_LE_TMAP_ROLE_BMR
             default y
             help
-                Enable the TMAP Unicast Media Receiver role.
+                Enable the TMAP Unicast Media Receiver role. TMAP requires
+                devices with this role to also support Broadcast Media Receiver.
 
         config GMF_EXAMPLE_LE_TMAP_ROLE_UMS
             bool "TMAP unicast media sender role"

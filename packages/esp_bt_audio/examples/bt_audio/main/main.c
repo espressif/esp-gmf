@@ -8,47 +8,60 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
-#include "esp_bt_audio_stream.h"
 #include "sdkconfig.h"
-#include "esp_check.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
-#if CONFIG_BT_ENABLED
-#include "esp_bt.h"
-#endif  /* CONFIG_BT_ENABLED */
-
 #include "nvs_flash.h"
 
-#include "esp_bt_audio_defs.h"
-#include "esp_bt_audio_host.h"
-#include "esp_gmf_pool.h"
+#include "esp_bt_hub.h"
+#if CONFIG_BT_CLASSIC_ENABLED
+#include "esp_bt_hub_classic.h"
+#include "esp_gap_bt_api.h"
+#endif  /* CONFIG_BT_CLASSIC_ENABLED */
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
+#include "esp_bt_audio_classic.h"
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
 #if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+#include "esp_bt_audio_le.h"
 #include "esp_ble_audio_defs.h"
 #include "esp_ble_audio_tmap_api.h"
+#if CONFIG_BT_BLE_ENABLED
+#include "esp_gap_ble_api.h"
+#elif CONFIG_BT_NIMBLE_ENABLED
+#include "host/ble_gap.h"
+#endif  /* CONFIG_BT_BLE_ENABLED */
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+#include "esp_bt_hub_le.h"
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
 #endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+#include "esp_bt_audio_defs.h"
+#include "esp_bt_audio_event.h"
+#include "esp_bt_audio_media.h"
+#include "esp_bt_audio_playback.h"
+#include "esp_bt_audio_stream.h"
+#include "esp_bt_audio_tel.h"
+#include "esp_bt_audio_pb.h"
+#include "esp_bt_audio.h"
+#include "esp_gmf_pool.h"
 
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_types.h"
-#include "esp_bt_audio_media.h"
-#include "esp_bt_audio_playback.h"
-#include "esp_bt_audio_tel.h"
-#include "esp_bt_audio_classic.h"
-#include "esp_bt_audio_le.h"
-#include "esp_bt_audio_pb.h"
-#include "esp_bt_audio.h"
-
 #include "esp_board_manager.h"
 #include "esp_board_manager_defs.h"
+#include "dev_audio_codec.h"
+#ifdef CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
 #include "esp_board_device.h"
-#include "esp_board_manager_includes.h"
+#include "dev_display_lcd.h"
+#endif  /* CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT */
 
 #if CONFIG_EXAMPLE_BT_UI_ENABLE
 #include "bt_ui.h"
@@ -59,36 +72,72 @@
 #include "stream_proc.h"
 #include "codec_defs.h"
 
-
-#ifdef CONFIG_GMF_EXAMPLE_A2DP_SOURCE
-#define A2DP_SRC_SEND_TASK_CORE_ID     1
-#define A2DP_SRC_SEND_TASK_PRIO        10
-#define A2DP_SRC_SEND_TASK_STACK_SIZE  4096
-#endif  /* CONFIG_GMF_EXAMPLE_A2DP_SOURCE */
-
-#ifdef CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
-#define LE_SRC_SEND_TASK_CORE_ID        0
-#define LE_SRC_SEND_TASK_PRIO           16
-#define LE_SRC_SEND_TASK_STACK_SIZE     4096
-#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+#define APP_LE_RECONNECT_RETRY_MS  3000
+#define APP_LE_CONNECT_TIMEOUT_MS  10000
+#define APP_LE_SCAN_TIMEOUT_MS     20000
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
 
 #define PHONEBOOK_ENTRY_LOG_BUF_SIZE  512
 #define APP_CTRL_QUEUE_SIZE           12
 #define APP_CTRL_TASK_STACK_SIZE      3072
 #define APP_CTRL_TASK_PRIO            5
 #define APP_CTRL_TASK_CORE_ID         0
-
-#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE && defined(CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_UMS) && \
-    defined(CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT)
-#define APP_LE_AUTO_RECONNECT_ENABLED  1
-#define APP_LE_RECONNECT_RETRY_MS      3000
-#define APP_LE_CONNECT_TIMEOUT_MS      10000
-#define APP_LE_SCAN_TIMEOUT_MS         20000
+#define APP_HOST_CLIENT_NAME          "bt_audio_example"
+#if CONFIG_GMF_EXAMPLE_A2DP_SOURCE && !CONFIG_GMF_EXAMPLE_HFP_AG && !CONFIG_GMF_EXAMPLE_HFP_HF
+#define APP_CLASSIC_DISCOVERABLE  ESP_BT_HUB_DISCOVERABLE_NONE
 #else
-#define APP_LE_AUTO_RECONNECT_ENABLED  0
-#endif
+#define APP_CLASSIC_DISCOVERABLE  ESP_BT_HUB_DISCOVERABLE_GENERAL
+#endif  /* CONFIG_GMF_EXAMPLE_A2DP_SOURCE && !CONFIG_GMF_EXAMPLE_HFP_AG && !CONFIG_GMF_EXAMPLE_HFP_HF */
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+#define APP_LE_MAX_TRACKED_PEERS  4
+#define APP_LE_PEER_HANDLE_EMPTY  0xFFFF
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
 
 static const char *TAG = "BT_AUD_EXAMPLE";
+
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+typedef enum {
+    APP_LE_RECONNECT_IDLE,
+    APP_LE_RECONNECT_SCANNING,
+    APP_LE_RECONNECT_CONNECTING,
+} app_le_reconnect_state_t;
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
+
+/**
+ * @brief  Runtime state of the Bluetooth audio example
+ */
+typedef struct {
+    esp_bt_hub_client_handle_t   host_client;                 /*!< Bluetooth host client */
+    esp_bt_hub_gap_sub_handle_t  classic_gap_sub;             /*!< Classic GAP subscription */
+    esp_bt_hub_gap_sub_handle_t  le_gap_sub;                  /*!< LE GAP subscription */
+    esp_gmf_pool_handle_t        pool;                        /*!< GMF element pool */
+    QueueHandle_t                ctrl_queue;                  /*!< Application control queue */
+    bool                         phone_connected;             /*!< True while the active peer is connected */
+    esp_bt_audio_tech_t          active_connected_tech;       /*!< Technology of the active connection */
+    uint32_t                     classic_connected_profiles;  /*!< Connected Classic profile roles */
+    uint8_t                      le_connected_peers;          /*!< Number of connected LE peers */
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+    bool      le_adv_withdrawn;                           /*!< LE advertising was turned off for a connecting peer */
+    uint16_t  le_peer_handles[APP_LE_MAX_TRACKED_PEERS];  /*!< Conn handles counted in le_connected_peers */
+#endif                                                    /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+    esp_timer_handle_t        le_reconnect_timer;        /*!< LE bonded-peer reconnect retry timer */
+    esp_timer_handle_t        le_connect_timeout_timer;  /*!< LE connection attempt timeout timer */
+    app_le_reconnect_state_t  le_reconnect_state;        /*!< Current bonded-peer reconnect state */
+    uint32_t                  le_reconnect_attempt;      /*!< Monotonic reconnect attempt identifier */
+    uint8_t                   le_connection_count;       /*!< Active LE audio connection count */
+    uint8_t                   le_reconnect_target[6];    /*!< Peer address of the current reconnect */
+#endif                                                   /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
+#if CONFIG_EXAMPLE_BT_UI_ENABLE
+    bt_ui_t *ui;                   /*!< On-device UI instance */
+    char     playback_title[96];   /*!< Cached playback title */
+    char     playback_artist[96];  /*!< Cached playback artist */
+#endif                             /* CONFIG_EXAMPLE_BT_UI_ENABLE */
+} bt_audio_app_t;
+
+static bt_audio_app_t *s_app;
+
 static const char *media_ctrl_cmd_str[] = {
     "UNKNOWN",
     "PLAY",
@@ -106,6 +155,7 @@ static const char *playback_metadata_type_str[] = {
     "GENRE",
     "PLAYING_TIME",
     "COVER_ART",
+    "PLAYER_NAME",
 };
 
 static const char *call_state_str[] = {
@@ -144,18 +194,38 @@ static const char *le_audio_locations_to_str(uint32_t locations)
     }
     return "None";
 }
-#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
 
-static esp_gmf_pool_handle_t pool = NULL;
-static QueueHandle_t app_ctrl_queue = NULL;
-static bool phone_connected = false;
-static esp_bt_audio_tech_t active_connected_tech = ESP_BT_AUDIO_TECH_CLASSIC;
-#if APP_LE_AUTO_RECONNECT_ENABLED
-static esp_timer_handle_t le_reconnect_timer;
-static bool le_reconnect_connecting;
-static uint8_t le_connection_count;
-static uint8_t le_reconnect_target[6];
-#endif
+static void app_le_peer_track(uint16_t conn_handle)
+{
+    for (size_t i = 0; i < APP_LE_MAX_TRACKED_PEERS; i++) {
+        if (s_app->le_peer_handles[i] == conn_handle) {
+            return;
+        }
+    }
+    for (size_t i = 0; i < APP_LE_MAX_TRACKED_PEERS; i++) {
+        if (s_app->le_peer_handles[i] == APP_LE_PEER_HANDLE_EMPTY) {
+            s_app->le_peer_handles[i] = conn_handle;
+            s_app->le_connected_peers++;
+            return;
+        }
+    }
+    ESP_LOGW(TAG, "LE peer tracking table full");
+}
+
+static bool app_le_peer_untrack(uint16_t conn_handle)
+{
+    for (size_t i = 0; i < APP_LE_MAX_TRACKED_PEERS; i++) {
+        if (s_app->le_peer_handles[i] == conn_handle) {
+            s_app->le_peer_handles[i] = APP_LE_PEER_HANDLE_EMPTY;
+            if (s_app->le_connected_peers > 0) {
+                s_app->le_connected_peers--;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
 
 typedef enum {
     VOLUME_CTRL_CMD_ABSOLUTE,
@@ -170,45 +240,56 @@ typedef struct {
     esp_bt_audio_stream_context_t  context;
 } volume_ctrl_cmd_t;
 
+/**
+ * @brief  Auto-connect request copied from a GAP callback
+ */
+typedef struct {
+    esp_bt_audio_tech_t  tech;                               /*!< Bluetooth technology */
+    char                 name[ESP_BT_HUB_MAX_DEV_NAME_LEN];  /*!< Discovered device name */
+    uint8_t              addr[6];                            /*!< Discovered device address */
+    uint8_t              addr_type;                          /*!< LE address type */
+} app_auto_connect_request_t;
+
 typedef enum {
     APP_CTRL_MSG_VOLUME,
     APP_CTRL_MSG_CONNECTABLE_RESTORE,
     APP_CTRL_MSG_CONNECTABLE_DISABLE_PEER,
-#if APP_LE_AUTO_RECONNECT_ENABLED
+    APP_CTRL_MSG_AUTO_CONNECT,
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
     APP_CTRL_MSG_LE_RECONNECT_SCAN,
+    APP_CTRL_MSG_LE_RECONNECT_SCAN_COMPLETE,
     APP_CTRL_MSG_LE_RECONNECT_CONNECT,
+    APP_CTRL_MSG_LE_RECONNECT_TIMEOUT,
     APP_CTRL_MSG_LE_RECONNECT_FAILED,
     APP_CTRL_MSG_LE_CONNECTION_STATE,
-#endif
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
 } app_ctrl_msg_id_t;
 
-#if APP_LE_AUTO_RECONNECT_ENABLED
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+/**
+ * @brief  LE bonded-peer reconnect candidate
+ */
 typedef struct {
-    uint8_t  addr[6];
-    uint8_t  addr_type;
+    uint8_t  addr[6];    /*!< Peer address in LSB-first order */
+    uint8_t  addr_type;  /*!< Peer address type */
 } app_le_reconnect_candidate_t;
-#endif
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
 
 typedef union {
-    volume_ctrl_cmd_t    volume;
-    esp_bt_audio_tech_t  tech;
-#if APP_LE_AUTO_RECONNECT_ENABLED
-    app_le_reconnect_candidate_t           le_candidate;
-    esp_bt_audio_event_connection_st_t     le_connection;
-    esp_bt_audio_event_connection_failed_t le_failure;
-#endif
+    volume_ctrl_cmd_t           volume;
+    esp_bt_audio_tech_t         tech;
+    app_auto_connect_request_t  auto_connect;
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+    app_le_reconnect_candidate_t     le_candidate;
+    esp_bt_audio_event_le_peer_st_t  le_peer;
+    uint32_t                         le_attempt;
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
 } app_ctrl_msg_data_t;
 
 typedef struct {
     app_ctrl_msg_id_t    msg_id;
     app_ctrl_msg_data_t  msg_data;
 } app_ctrl_msg_t;
-
-#if CONFIG_EXAMPLE_BT_UI_ENABLE
-static bt_ui_t *ui = NULL;
-static char s_playback_title[96];
-static char s_playback_artist[96];
-#endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
 
 static inline const char *media_ctrl_cmd_to_str(esp_bt_audio_media_ctrl_cmd_t cmd)
 {
@@ -234,7 +315,7 @@ static inline const char *tel_event_to_str(esp_bt_audio_tel_event_t type)
 
 static bool app_ctrl_send_cmd(app_ctrl_msg_id_t msg_id, const app_ctrl_msg_data_t *msg_data)
 {
-    if (app_ctrl_queue == NULL) {
+    if (s_app->ctrl_queue == NULL) {
         ESP_LOGE(TAG, "App control task is not initialized");
         return false;
     }
@@ -246,7 +327,7 @@ static bool app_ctrl_send_cmd(app_ctrl_msg_id_t msg_id, const app_ctrl_msg_data_
         msg.msg_data = *msg_data;
     }
 
-    if (xQueueSend(app_ctrl_queue, &msg, 0) != pdTRUE) {
+    if (xQueueSend(s_app->ctrl_queue, &msg, 0) != pdTRUE) {
         ESP_LOGW(TAG, "App control queue full, drop msg %d", msg_id);
         return false;
     }
@@ -261,26 +342,59 @@ static bool volume_ctrl_post_cmd(const volume_ctrl_cmd_t *cmd)
     return app_ctrl_send_cmd(APP_CTRL_MSG_VOLUME, &msg_data);
 }
 
-static void bt_audio_restore_connectable(void)
+static bool app_auto_connect_post(esp_bt_audio_tech_t tech, const char *name,
+                                  const uint8_t *bda, uint8_t addr_type)
 {
-#if CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_HFP_AG) || defined(CONFIG_GMF_EXAMPLE_A2DP_SINK) || defined(CONFIG_GMF_EXAMPLE_HFP_HF))
+    app_ctrl_msg_data_t msg_data = {
+        .auto_connect = {
+            .tech = tech,
+            .addr_type = addr_type,
+        },
+    };
+    snprintf(msg_data.auto_connect.name, sizeof(msg_data.auto_connect.name), "%s", name);
+    memcpy(msg_data.auto_connect.addr, bda, sizeof(msg_data.auto_connect.addr));
+    return app_ctrl_send_cmd(APP_CTRL_MSG_AUTO_CONNECT, &msg_data);
+}
+
+static void app_auto_connect(const app_auto_connect_request_t *request)
+{
+    esp_err_t ret = ESP_FAIL;
+
+    cli_bt_discovery_stop();
+#if CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_A2DP_SOURCE
+    if (request->tech == ESP_BT_AUDIO_TECH_CLASSIC) {
+        ret = esp_bt_audio_classic_connect(ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SRC, (uint8_t *)request->addr);
+    }
+#endif  /* CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_A2DP_SOURCE */
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+    if (request->tech == ESP_BT_AUDIO_TECH_LE) {
+        ret = esp_bt_audio_le_connect(request->addr_type, request->addr, CONFIG_GMF_EXAMPLE_LE_SCAN_TIMEOUT_MS);
+    }
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "Connecting to %s...", request->name);
+    } else {
+        ESP_LOGE(TAG, "Failed to connect to %s: %s", request->name, esp_err_to_name(ret));
+    }
+}
+
+static void bt_audio_restore_connectable(esp_bt_audio_tech_t disconnected_tech)
+{
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
     {
-        esp_err_t ret = esp_bt_audio_classic_set_scan_mode(true, true);
+        esp_err_t ret = esp_bt_hub_classic_scan_mode_set(s_app->host_client, true, APP_CLASSIC_DISCOVERABLE);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Restore Classic scan mode failed: %s", esp_err_to_name(ret));
         }
     }
-#elif CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE)
-    {
-        esp_err_t ret = esp_bt_audio_classic_set_scan_mode(true, false);
-        if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Restore Classic scan mode failed: %s", esp_err_to_name(ret));
-        }
-    }
-#endif  /* CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_HFP_AG) || defined(CONFIG_GMF_EXAMPLE_A2DP_SINK) || defined(CONFIG_GMF_EXAMPLE_HFP_HF)) */
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
 
 #if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
-    {
+    if (s_app->le_adv_withdrawn) {
+        s_app->le_adv_withdrawn = false;
+        ESP_LOGI(TAG, "Restore LE advertising after %s peer disconnect",
+                 disconnected_tech == ESP_BT_AUDIO_TECH_CLASSIC ? "Classic" : "LE");
         esp_err_t ret = esp_bt_audio_le_set_advertising(true);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Restore LE advertising failed: %s", esp_err_to_name(ret));
@@ -293,18 +407,19 @@ static void bt_audio_disable_peer_connectable(esp_bt_audio_tech_t tech)
 {
     if (tech == ESP_BT_AUDIO_TECH_CLASSIC) {
 #if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+        s_app->le_adv_withdrawn = true;
         esp_err_t ret = esp_bt_audio_le_set_advertising(false);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Disable LE advertising failed: %s", esp_err_to_name(ret));
         }
 #endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
     } else if (tech == ESP_BT_AUDIO_TECH_LE) {
-#if CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) || defined(CONFIG_GMF_EXAMPLE_A2DP_SINK) || defined(CONFIG_GMF_EXAMPLE_HFP_AG) || defined(CONFIG_GMF_EXAMPLE_HFP_HF))
-        esp_err_t ret = esp_bt_audio_classic_set_scan_mode(false, false);
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
+        esp_err_t ret = esp_bt_hub_classic_scan_mode_set(s_app->host_client, false, ESP_BT_HUB_DISCOVERABLE_NONE);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Disable Classic scan mode failed: %s", esp_err_to_name(ret));
         }
-#endif  /* CONFIG_BT_CLASSIC_ENABLED && (defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE) || defined(CONFIG_GMF_EXAMPLE_A2DP_SINK) || defined(CONFIG_GMF_EXAMPLE_HFP_AG) || defined(CONFIG_GMF_EXAMPLE_HFP_HF)) */
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
     }
 }
 
@@ -339,42 +454,61 @@ static void app_ctrl_handle_volume(const volume_ctrl_cmd_t *cmd)
     }
 }
 
-#if APP_LE_AUTO_RECONNECT_ENABLED
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
 static void app_le_reconnect_timer_cb(void *arg)
 {
     app_ctrl_send_cmd(APP_CTRL_MSG_LE_RECONNECT_SCAN, NULL);
 }
 
+static void app_le_connect_timeout_timer_cb(void *arg)
+{
+    app_ctrl_msg_data_t msg_data = {
+        .le_attempt = s_app->le_reconnect_attempt,
+    };
+    app_ctrl_send_cmd(APP_CTRL_MSG_LE_RECONNECT_TIMEOUT, &msg_data);
+}
+
 static void app_le_reconnect_schedule(uint32_t delay_ms)
 {
-    if (!le_reconnect_timer) {
+    if (!s_app->le_reconnect_timer) {
         return;
     }
-    esp_timer_stop(le_reconnect_timer);
-    esp_err_t ret = esp_timer_start_once(le_reconnect_timer, (uint64_t)delay_ms * 1000ULL);
+    esp_timer_stop(s_app->le_reconnect_timer);
+    esp_err_t ret = esp_timer_start_once(s_app->le_reconnect_timer, (uint64_t)delay_ms * 1000ULL);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Schedule LE reconnect failed: %s", esp_err_to_name(ret));
     }
 }
 
+static void app_le_connect_timeout_schedule(uint32_t delay_ms)
+{
+    if (!s_app->le_connect_timeout_timer) {
+        return;
+    }
+    esp_timer_stop(s_app->le_connect_timeout_timer);
+    esp_err_t ret = esp_timer_start_once(s_app->le_connect_timeout_timer, (uint64_t)delay_ms * 1000ULL);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Schedule LE connect timeout failed: %s", esp_err_to_name(ret));
+    }
+}
+
 static void app_le_reconnect_scan(void)
 {
-    if (le_connection_count > 0) {
+    if (s_app->le_connection_count > 0 ||
+        s_app->le_reconnect_state != APP_LE_RECONNECT_IDLE) {
         return;
     }
-    if (esp_bt_audio_le_get_bond_count() == 0) {
+    size_t bond_count = 0;
+    if (esp_bt_hub_le_bond_count(&bond_count) != ESP_OK || bond_count == 0) {
         ESP_LOGI(TAG, "No bonded LE Audio peer to reconnect");
         return;
-    }
-    if (le_reconnect_connecting) {
-        ESP_LOGW(TAG, "LE reconnect attempt timed out");
-        esp_bt_audio_le_connect_cancel();
-        le_reconnect_connecting = false;
     }
 
     esp_bt_audio_le_set_advertising(true);
     esp_err_t ret = esp_bt_audio_le_scan_start(APP_LE_SCAN_TIMEOUT_MS);
     if (ret == ESP_OK) {
+        esp_timer_stop(s_app->le_reconnect_timer);
+        s_app->le_reconnect_state = APP_LE_RECONNECT_SCANNING;
         ESP_LOGI(TAG, "Scanning for bonded LE Audio peers");
     } else {
         ESP_LOGW(TAG, "Start bonded-peer scan failed: %s", esp_err_to_name(ret));
@@ -382,73 +516,105 @@ static void app_le_reconnect_scan(void)
     }
 }
 
+static void app_le_reconnect_scan_complete(void)
+{
+    if (s_app->le_reconnect_state != APP_LE_RECONNECT_SCANNING ||
+        s_app->le_connection_count > 0) {
+        return;
+    }
+    s_app->le_reconnect_state = APP_LE_RECONNECT_IDLE;
+    app_le_reconnect_scan();
+}
+
 static void app_le_reconnect_connect(const app_le_reconnect_candidate_t *candidate)
 {
-    if (le_connection_count > 0 || le_reconnect_connecting) {
+    if (s_app->le_connection_count > 0 ||
+        s_app->le_reconnect_state != APP_LE_RECONNECT_SCANNING) {
         return;
     }
 
-    le_reconnect_connecting = true;
-    memcpy(le_reconnect_target, candidate->addr, sizeof(le_reconnect_target));
+    s_app->le_reconnect_state = APP_LE_RECONNECT_CONNECTING;
+    s_app->le_reconnect_attempt++;
+    memcpy(s_app->le_reconnect_target, candidate->addr, sizeof(s_app->le_reconnect_target));
     esp_bt_audio_le_scan_stop();
     esp_bt_audio_le_set_advertising(false);
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    ESP_LOGI(TAG, "Reconnect bonded LE Audio peer %02x:%02x:%02x:%02x:%02x:%02x",
+    ESP_LOGI(TAG, "Reconnect bonded LE Audio peer (LSB-first) %02x:%02x:%02x:%02x:%02x:%02x",
              candidate->addr[0], candidate->addr[1], candidate->addr[2],
              candidate->addr[3], candidate->addr[4], candidate->addr[5]);
     esp_err_t ret = esp_bt_audio_le_connect(candidate->addr_type, candidate->addr,
                                             APP_LE_CONNECT_TIMEOUT_MS);
     if (ret == ESP_OK) {
-        app_le_reconnect_schedule(APP_LE_CONNECT_TIMEOUT_MS);
+        app_le_connect_timeout_schedule(APP_LE_CONNECT_TIMEOUT_MS);
         return;
     }
 
     ESP_LOGW(TAG, "Reconnect API failed: %s", esp_err_to_name(ret));
-    le_reconnect_connecting = false;
+    s_app->le_reconnect_state = APP_LE_RECONNECT_IDLE;
     esp_bt_audio_le_set_advertising(true);
     app_le_reconnect_schedule(APP_LE_RECONNECT_RETRY_MS);
 }
 
-static void app_le_reconnect_failed(const esp_bt_audio_event_connection_failed_t *failed)
+static void app_le_reconnect_timeout(uint32_t attempt)
 {
-    if (!le_reconnect_connecting ||
-        memcmp(failed->addr, le_reconnect_target, sizeof(le_reconnect_target)) != 0) {
+    if (s_app->le_reconnect_state != APP_LE_RECONNECT_CONNECTING ||
+        attempt != s_app->le_reconnect_attempt) {
         return;
     }
 
-    ESP_LOGW(TAG, "LE reconnect failed, reason 0x%02x", failed->reason);
-    le_reconnect_connecting = false;
+    ESP_LOGW(TAG, "LE reconnect attempt timed out");
+    esp_bt_audio_le_connect_cancel();
+    s_app->le_reconnect_state = APP_LE_RECONNECT_IDLE;
     esp_bt_audio_le_set_advertising(true);
     app_le_reconnect_schedule(APP_LE_RECONNECT_RETRY_MS);
 }
 
-static void app_le_connection_state_changed(const esp_bt_audio_event_connection_st_t *conn)
+static void app_le_reconnect_failed(const esp_bt_audio_event_le_peer_st_t *peer)
 {
-    if (conn->connected) {
-        if (le_connection_count < UINT8_MAX) {
-            le_connection_count++;
+    if (s_app->le_reconnect_state != APP_LE_RECONNECT_CONNECTING ||
+        memcmp(peer->addr, s_app->le_reconnect_target, sizeof(s_app->le_reconnect_target)) != 0) {
+        return;
+    }
+
+    ESP_LOGW(TAG, "LE reconnect failed, reason 0x%02" PRIx32, (uint32_t)peer->reason);
+    esp_timer_stop(s_app->le_connect_timeout_timer);
+    s_app->le_reconnect_state = APP_LE_RECONNECT_IDLE;
+    esp_bt_audio_le_set_advertising(true);
+    app_le_reconnect_schedule(APP_LE_RECONNECT_RETRY_MS);
+}
+
+static void app_le_connection_state_changed(const esp_bt_audio_event_le_peer_st_t *peer)
+{
+    if (peer->state == ESP_BT_AUDIO_LE_PEER_STATE_ACL_CONNECTED) {
+        if (s_app->le_connection_count < UINT8_MAX) {
+            s_app->le_connection_count++;
         }
-        le_reconnect_connecting = false;
-        esp_timer_stop(le_reconnect_timer);
+        s_app->le_reconnect_state = APP_LE_RECONNECT_IDLE;
+        esp_timer_stop(s_app->le_reconnect_timer);
+        esp_timer_stop(s_app->le_connect_timeout_timer);
         return;
     }
 
-    if (le_connection_count > 0) {
-        le_connection_count--;
+    if (peer->state != ESP_BT_AUDIO_LE_PEER_STATE_DISCONNECTED) {
+        return;
     }
-    if (le_connection_count == 0) {
+
+    if (s_app->le_connection_count > 0) {
+        s_app->le_connection_count--;
+    }
+    if (s_app->le_connection_count == 0) {
         app_le_reconnect_schedule(APP_LE_RECONNECT_RETRY_MS);
     }
 }
-#endif  /* APP_LE_AUTO_RECONNECT_ENABLED */
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
 
 static void app_ctrl_task(void *arg)
 {
     app_ctrl_msg_t msg = {0};
 
     while (true) {
-        if (xQueueReceive(app_ctrl_queue, &msg, portMAX_DELAY) != pdTRUE) {
+        if (xQueueReceive(s_app->ctrl_queue, &msg, portMAX_DELAY) != pdTRUE) {
             continue;
         }
 
@@ -457,25 +623,34 @@ static void app_ctrl_task(void *arg)
                 app_ctrl_handle_volume(&msg.msg_data.volume);
                 break;
             case APP_CTRL_MSG_CONNECTABLE_RESTORE:
-                bt_audio_restore_connectable();
+                bt_audio_restore_connectable(msg.msg_data.tech);
                 break;
             case APP_CTRL_MSG_CONNECTABLE_DISABLE_PEER:
                 bt_audio_disable_peer_connectable(msg.msg_data.tech);
                 break;
-#if APP_LE_AUTO_RECONNECT_ENABLED
+            case APP_CTRL_MSG_AUTO_CONNECT:
+                app_auto_connect(&msg.msg_data.auto_connect);
+                break;
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
             case APP_CTRL_MSG_LE_RECONNECT_SCAN:
                 app_le_reconnect_scan();
+                break;
+            case APP_CTRL_MSG_LE_RECONNECT_SCAN_COMPLETE:
+                app_le_reconnect_scan_complete();
                 break;
             case APP_CTRL_MSG_LE_RECONNECT_CONNECT:
                 app_le_reconnect_connect(&msg.msg_data.le_candidate);
                 break;
+            case APP_CTRL_MSG_LE_RECONNECT_TIMEOUT:
+                app_le_reconnect_timeout(msg.msg_data.le_attempt);
+                break;
             case APP_CTRL_MSG_LE_RECONNECT_FAILED:
-                app_le_reconnect_failed(&msg.msg_data.le_failure);
+                app_le_reconnect_failed(&msg.msg_data.le_peer);
                 break;
             case APP_CTRL_MSG_LE_CONNECTION_STATE:
-                app_le_connection_state_changed(&msg.msg_data.le_connection);
+                app_le_connection_state_changed(&msg.msg_data.le_peer);
                 break;
-#endif  /* APP_LE_AUTO_RECONNECT_ENABLED */
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
             default:
                 ESP_LOGW(TAG, "Unknown app control msg %d", msg.msg_id);
                 break;
@@ -485,12 +660,12 @@ static void app_ctrl_task(void *arg)
 
 static void setup_app_ctrl_task(void)
 {
-    if (app_ctrl_queue) {
+    if (s_app->ctrl_queue) {
         return;
     }
 
-    app_ctrl_queue = xQueueCreate(APP_CTRL_QUEUE_SIZE, sizeof(app_ctrl_msg_t));
-    if (app_ctrl_queue == NULL) {
+    s_app->ctrl_queue = xQueueCreate(APP_CTRL_QUEUE_SIZE, sizeof(app_ctrl_msg_t));
+    if (s_app->ctrl_queue == NULL) {
         ESP_LOGE(TAG, "Create app control command queue failed");
         return;
     }
@@ -500,18 +675,21 @@ static void setup_app_ctrl_task(void)
                                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Create app control task failed");
-        vQueueDelete(app_ctrl_queue);
-        app_ctrl_queue = NULL;
+        vQueueDelete(s_app->ctrl_queue);
+        s_app->ctrl_queue = NULL;
     }
-#if APP_LE_AUTO_RECONNECT_ENABLED
-    if (app_ctrl_queue) {
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+    if (s_app->ctrl_queue) {
         esp_timer_create_args_t timer_args = {
             .callback = app_le_reconnect_timer_cb,
             .name = "le_app_reconnect",
         };
-        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &le_reconnect_timer));
+        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_app->le_reconnect_timer));
+        timer_args.callback = app_le_connect_timeout_timer_cb;
+        timer_args.name = "le_app_connect_timeout";
+        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_app->le_connect_timeout_timer));
     }
-#endif  /* APP_LE_AUTO_RECONNECT_ENABLED */
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
 }
 
 static esp_err_t volume_ctrl_get_codec(dev_audio_codec_handles_t **codec_handle)
@@ -586,7 +764,7 @@ static esp_err_t setup_device_name(char *device_name, size_t device_name_size)
 
 #if CONFIG_GMF_EXAMPLE_BT_DEVICE_NAME_APPEND_MAC
     uint8_t mac[6] = {0};
-    char default_name[ESP_BT_AUDIO_HOST_MAX_DEV_NAME_LEN] = {0};
+    char default_name[ESP_BT_HUB_MAX_DEV_NAME_LEN] = {0};
 
     written = snprintf(default_name, sizeof(default_name), "%s", device_name);
     if (written < 0 || (size_t)written >= sizeof(default_name)) {
@@ -606,7 +784,6 @@ static esp_err_t setup_device_name(char *device_name, size_t device_name_size)
     return ESP_OK;
 }
 
-#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
 #if CONFIG_GMF_EXAMPLE_LE_COORDINATE_SET_SIZE > 1
 static int hex_nibble(char c)
 {
@@ -642,7 +819,7 @@ static void bytes_from_hex(const char *hex, uint8_t *out, size_t out_len)
 }
 #endif  /* CONFIG_GMF_EXAMPLE_LE_COORDINATE_SET_SIZE > 1 */
 
-#ifdef CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS
+#if CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS
 static void bytes_from_string(const char *str, uint8_t *out, size_t out_len)
 {
     if (str == NULL || out == NULL || out_len == 0) {
@@ -678,7 +855,6 @@ static const char *bsrc_sample_rate_str(esp_bt_audio_le_bsrc_lc3_preset_t preset
     }
 }
 #endif  /* CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS */
-#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
 
 static void setup_bt_audio_config_from_kconfig(esp_bt_audio_config_t *bt_config)
 {
@@ -686,45 +862,47 @@ static void setup_bt_audio_config_from_kconfig(esp_bt_audio_config_t *bt_config)
         return;
     }
 
-#if CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
-#ifdef CONFIG_GMF_EXAMPLE_A2DP_SOURCE
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
+#if CONFIG_GMF_EXAMPLE_A2DP_SOURCE
     bt_config->classic.roles = ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SRC;
-#else
+#elif CONFIG_GMF_EXAMPLE_A2DP_SINK
     bt_config->classic.roles = ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SNK;
+#else
+    bt_config->classic.roles = 0;
 #endif  /* CONFIG_GMF_EXAMPLE_A2DP_SOURCE */
-#ifdef CONFIG_GMF_EXAMPLE_HFP_HF
+#if CONFIG_GMF_EXAMPLE_HFP_HF
     bt_config->classic.roles |= ESP_BT_AUDIO_CLASSIC_ROLE_HFP_HF;
 #endif  /* CONFIG_GMF_EXAMPLE_HFP_HF */
-#ifdef CONFIG_GMF_EXAMPLE_HFP_AG
+#if CONFIG_GMF_EXAMPLE_HFP_AG
     bt_config->classic.roles |= ESP_BT_AUDIO_CLASSIC_ROLE_HFP_AG;
 #endif  /* CONFIG_GMF_EXAMPLE_HFP_AG */
-#ifdef CONFIG_GMF_EXAMPLE_AVRC_CT
+#if CONFIG_GMF_EXAMPLE_AVRC_CT
     bt_config->classic.roles |= ESP_BT_AUDIO_CLASSIC_ROLE_AVRC_CT;
 #endif  /* CONFIG_GMF_EXAMPLE_AVRC_CT */
-#ifdef CONFIG_GMF_EXAMPLE_AVRC_TG
+#if CONFIG_GMF_EXAMPLE_AVRC_TG
     bt_config->classic.roles |= ESP_BT_AUDIO_CLASSIC_ROLE_AVRC_TG;
 #endif  /* CONFIG_GMF_EXAMPLE_AVRC_TG */
-#ifdef CONFIG_GMF_EXAMPLE_PBAP_PCE
+#if CONFIG_GMF_EXAMPLE_PBAP_PCE
     bt_config->classic.roles |= ESP_BT_AUDIO_CLASSIC_ROLE_PBAP_PCE;
 #endif  /* CONFIG_GMF_EXAMPLE_PBAP_PCE */
-#endif  /* CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
 
 #if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
     bt_config->le.user_case = ESP_BT_AUDIO_LE_USER_CASE_TMAP;
     bt_config->le.roles = 0;
-#ifdef CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_CT
+#if CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_CT
     bt_config->le.roles |= ESP_BLE_AUDIO_TMAP_ROLE_CT;
 #endif  /* CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_CT */
-#ifdef CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_UMR
+#if CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_UMR
     bt_config->le.roles |= ESP_BLE_AUDIO_TMAP_ROLE_UMR;
 #endif  /* CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_UMR */
-#ifdef CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMR
+#if CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMR
     bt_config->le.roles |= ESP_BLE_AUDIO_TMAP_ROLE_BMR;
 #endif  /* CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMR */
-#ifdef CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS
+#if CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS
     bt_config->le.roles |= ESP_BLE_AUDIO_TMAP_ROLE_BMS;
 #endif  /* CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS */
-#ifdef CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_UMS
+#if CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_UMS
     bt_config->le.roles |= ESP_BLE_AUDIO_TMAP_ROLE_UMS;
     bt_config->le.max_unicast_members = CONFIG_GMF_EXAMPLE_LE_UNICAST_MAX_MEMBERS;
 #endif  /* CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_UMS */
@@ -733,16 +911,14 @@ static void setup_bt_audio_config_from_kconfig(esp_bt_audio_config_t *bt_config)
     bt_config->le.snk_cnt = 2;
 #else
     bt_config->le.snk_cnt = 1;
-#endif
-#ifdef CONFIG_GMF_EXAMPLE_LE_SOURCE_ENABLE
+#endif  /* CONFIG_GMF_EXAMPLE_LE_LOCATION_FRONT_LEFT_RIGHT */
+#if CONFIG_GMF_EXAMPLE_LE_SOURCE_ENABLE
     bt_config->le.src_cnt = 1;
 #else
     bt_config->le.src_cnt = 0;
 #endif  /* CONFIG_GMF_EXAMPLE_LE_SOURCE_ENABLE */
 
-    bool pacs_needed = (bt_config->le.roles & (ESP_BLE_AUDIO_TMAP_ROLE_CT |
-                                               ESP_BLE_AUDIO_TMAP_ROLE_UMR |
-                                               ESP_BLE_AUDIO_TMAP_ROLE_BMR)) != 0;
+    bool pacs_needed = (bt_config->le.roles & (ESP_BLE_AUDIO_TMAP_ROLE_CT | ESP_BLE_AUDIO_TMAP_ROLE_UMR | ESP_BLE_AUDIO_TMAP_ROLE_BMR)) != 0;
     bt_config->le.pacs.sink_enabled = pacs_needed;
     bt_config->le.pacs.sink_context_mask = pacs_needed ? ESP_BLE_AUDIO_CONTEXT_TYPE_ANY : 0;
     uint32_t le_locations = 0;
@@ -757,7 +933,7 @@ static void setup_bt_audio_config_from_kconfig(esp_bt_audio_config_t *bt_config)
 #endif  /* CONFIG_GMF_EXAMPLE_LE_LOCATION_FRONT_LEFT_RIGHT */
     bt_config->le.pacs.sink_locations = pacs_needed ? le_locations : 0;
     bt_config->le.pacs.source_locations = pacs_needed ? le_locations : 0;
-#ifdef CONFIG_GMF_EXAMPLE_LE_SOURCE_ENABLE
+#if CONFIG_GMF_EXAMPLE_LE_SOURCE_ENABLE
     bt_config->le.pacs.source_enabled = pacs_needed;
 #else
     bt_config->le.pacs.source_enabled = 0;
@@ -774,7 +950,7 @@ static void setup_bt_audio_config_from_kconfig(esp_bt_audio_config_t *bt_config)
                    sizeof(bt_config->le.csip_set_member.sirk));
 #endif  /* CONFIG_GMF_EXAMPLE_LE_COORDINATE_SET_SIZE > 1 */
 
-#ifdef CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS
+#if CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS
     snprintf((char *)bt_config->le.bsrc.broadcast_name, sizeof(bt_config->le.bsrc.broadcast_name),
              "%s", CONFIG_GMF_EXAMPLE_LE_BSRC_NAME);
     bytes_from_string(CONFIG_GMF_EXAMPLE_LE_BSRC_CODE, bt_config->le.bsrc.broadcast_code,
@@ -803,14 +979,14 @@ static void media_ctrl_cmd_proc(esp_bt_audio_media_ctrl_cmd_t cmd)
             esp_bt_audio_media_stop(ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SRC);
             break;
         case ESP_BT_AUDIO_MEDIA_CTRL_CMD_NEXT:
-#ifdef CONFIG_GMF_EXAMPLE_A2DP_SOURCE
+#if CONFIG_GMF_EXAMPLE_A2DP_SOURCE
             local2bt_play_next();
 #else
             esp_bt_audio_playback_next();
 #endif  /* CONFIG_GMF_EXAMPLE_A2DP_SOURCE */
             break;
         case ESP_BT_AUDIO_MEDIA_CTRL_CMD_PREV:
-#ifdef CONFIG_GMF_EXAMPLE_A2DP_SOURCE
+#if CONFIG_GMF_EXAMPLE_A2DP_SOURCE
             local2bt_play_prev();
 #else
             esp_bt_audio_playback_prev();
@@ -828,7 +1004,7 @@ static void playback_status_chg_proc(esp_bt_audio_event_playback_st_t *event_dat
         case ESP_BT_AUDIO_PLAYBACK_EVENT_PLAY_STATUS_CHANGE:
             ESP_LOGI(TAG, "Playback status changed: %d", event_data->evt_param.play_status);
 #if CONFIG_EXAMPLE_BT_UI_ENABLE
-            bt_ui_update_playback_status(ui, event_data->evt_param.play_status);
+            bt_ui_update_playback_status(s_app->ui, event_data->evt_param.play_status);
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
             break;
         case ESP_BT_AUDIO_PLAYBACK_EVENT_TRACK_CHANGE:
@@ -855,7 +1031,7 @@ static void playback_metadata_proc(esp_bt_audio_event_playback_metadata_t *event
         if (cover_art != NULL && cover_art->data != NULL && cover_art->size > 0) {
             ESP_LOGI(TAG, "Cover art: size %d, format 0x%04X", cover_art->size, cover_art->format_fourcc);
 #if CONFIG_EXAMPLE_BT_UI_ENABLE
-            bt_ui_post_cover(ui, cover_art->data, cover_art->size);
+            bt_ui_post_cover(s_app->ui, cover_art->data, cover_art->size);
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
         }
     } else {
@@ -868,18 +1044,18 @@ static void playback_metadata_proc(esp_bt_audio_event_playback_metadata_t *event
             char *target = NULL;
             size_t target_size = 0;
             if (event_data->type == ESP_BT_AUDIO_PLAYBACK_METADATA_TITLE) {
-                target = s_playback_title;
-                target_size = sizeof(s_playback_title);
+                target = s_app->playback_title;
+                target_size = sizeof(s_app->playback_title);
             } else if (event_data->type == ESP_BT_AUDIO_PLAYBACK_METADATA_ARTIST) {
-                target = s_playback_artist;
-                target_size = sizeof(s_playback_artist);
+                target = s_app->playback_artist;
+                target_size = sizeof(s_app->playback_artist);
             }
             if (target != NULL) {
                 size_t copy_len = event_data->length < target_size - 1 ? event_data->length : target_size - 1;
                 memcpy(target, event_data->value, copy_len);
                 target[copy_len] = '\0';
-                bt_ui_update_track(ui, s_playback_title[0] ? s_playback_title : NULL,
-                                   s_playback_artist[0] ? s_playback_artist : NULL);
+                bt_ui_update_track(s_app->ui, s_app->playback_title[0] ? s_app->playback_title : NULL,
+                                   s_app->playback_artist[0] ? s_app->playback_artist : NULL);
             }
         }
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
@@ -889,147 +1065,165 @@ static void playback_metadata_proc(esp_bt_audio_event_playback_metadata_t *event
 #if CONFIG_EXAMPLE_BT_UI_ENABLE
 static void playback_metadata_clear_ui(void)
 {
-    s_playback_title[0] = '\0';
-    s_playback_artist[0] = '\0';
-    bt_ui_update_track(ui, "", "");
-    bt_ui_post_cover(ui, NULL, 0);
+    s_app->playback_title[0] = '\0';
+    s_app->playback_artist[0] = '\0';
+    bt_ui_update_track(s_app->ui, "", "");
+    bt_ui_post_cover(s_app->ui, NULL, 0);
 }
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
 
 static void bt_audio_event_cb(esp_bt_audio_event_t event, void *event_data, void *user_data)
 {
     switch (event) {
-        case ESP_BT_AUDIO_EVENT_DISCOVERY_STATE_CHG: {
-            esp_bt_audio_event_discovery_st_t *discovery_state = (esp_bt_audio_event_discovery_st_t *)event_data;
-            ESP_LOGI(TAG, "Device Discovery State Changed:");
-            ESP_LOGI(TAG, "  State: %s", discovery_state->discovering ? "Discovering" : "Not discovering");
-#if APP_LE_AUTO_RECONNECT_ENABLED
-            if (discovery_state->tech == ESP_BT_AUDIO_TECH_LE &&
-                !discovery_state->discovering && !le_reconnect_connecting &&
-                le_connection_count == 0) {
-                app_ctrl_send_cmd(APP_CTRL_MSG_LE_RECONNECT_SCAN, NULL);
-            }
-#endif  /* APP_LE_AUTO_RECONNECT_ENABLED */
-            break;
-        }
-        case ESP_BT_AUDIO_EVENT_DEVICE_DISCOVERED: {
-            esp_bt_audio_event_device_discovered_t *device_discovered = (esp_bt_audio_event_device_discovered_t *)event_data;
-            if (device_discovered->tech == ESP_BT_AUDIO_TECH_LE && !device_discovered->disc_data.le.pacs_included) {
+        case ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG: {
+            esp_bt_audio_event_classic_profile_st_t *profile =
+                (esp_bt_audio_event_classic_profile_st_t *)event_data;
+            bool was_connected = s_app->classic_connected_profiles != 0;
+            if (profile->state == ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_CONNECTED) {
+                s_app->classic_connected_profiles |= profile->role;
+            } else if (profile->state == ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_DISCONNECTED) {
+                s_app->classic_connected_profiles &= ~profile->role;
+            } else {
                 break;
             }
-            ESP_LOGI(TAG, "Device discovered:");
-            ESP_LOGI(TAG, "  Name: %s", device_discovered->name);
-            ESP_LOGI(TAG, "  Address: %02x:%02x:%02x:%02x:%02x:%02x",
-                     device_discovered->addr[0], device_discovered->addr[1], device_discovered->addr[2],
-                     device_discovered->addr[3], device_discovered->addr[4], device_discovered->addr[5]);
-            ESP_LOGI(TAG, "  RSSI: %d dBm", device_discovered->rssi);
-            if (device_discovered->tech == ESP_BT_AUDIO_TECH_CLASSIC) {
-                ESP_LOGI(TAG, "  CoD: 0x%06x", device_discovered->disc_data.classic.cod);
-            } else if (device_discovered->tech == ESP_BT_AUDIO_TECH_LE) {
-                ESP_LOGI(TAG, "  Addr type: %u (use with le_connect)",
-                         device_discovered->disc_data.le.addr_type);
-                ESP_LOGI(TAG, "  PACS: %s, BASS: %s",
-                         device_discovered->disc_data.le.pacs_included ? "yes" : "no",
-                         device_discovered->disc_data.le.bass_included ? "yes" : "no");
-#if APP_LE_AUTO_RECONNECT_ENABLED
-                if (device_discovered->disc_data.le.pacs_included &&
-                    device_discovered->disc_data.le.connectable &&
-                    device_discovered->disc_data.le.bonded &&
-                    (device_discovered->disc_data.le.tmap_role & ESP_BLE_AUDIO_TMAP_ROLE_UMR)) {
-                    app_ctrl_msg_data_t msg_data = {0};
-                    memcpy(msg_data.le_candidate.addr, device_discovered->addr,
-                           sizeof(msg_data.le_candidate.addr));
-                    msg_data.le_candidate.addr_type = device_discovered->disc_data.le.addr_type;
-                    app_ctrl_send_cmd(APP_CTRL_MSG_LE_RECONNECT_CONNECT, &msg_data);
-                }
-#endif  /* APP_LE_AUTO_RECONNECT_ENABLED */
-            }
-            cli_bt_device_found(device_discovered->name, device_discovered->addr);
-            break;
-        }
-        case ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG: {
-            esp_bt_audio_event_connection_st_t *conn_st = (esp_bt_audio_event_connection_st_t *)event_data;
-            ESP_LOGI(TAG, "Connection state changed: %s", conn_st->connected ? "Connected" : "Disconnected");
-            ESP_LOGI(TAG, "Connected device address: %02x:%02x:%02x:%02x:%02x:%02x",
-                     conn_st->addr[0], conn_st->addr[1], conn_st->addr[2],
-                     conn_st->addr[3], conn_st->addr[4], conn_st->addr[5]);
-            if (conn_st->connected) {
-                phone_connected = true;
-                active_connected_tech = conn_st->tech;
+            bool connected = s_app->classic_connected_profiles != 0;
+            ESP_LOGI(TAG, "Classic profile 0x%04x %s", profile->role,
+                     profile->state == ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_CONNECTED             ?
+                                                                                    "connected" : "disconnected");
+            if (connected && !was_connected) {
+                s_app->phone_connected = true;
+                s_app->active_connected_tech = ESP_BT_AUDIO_TECH_CLASSIC;
 #if CONFIG_EXAMPLE_BT_UI_ENABLE
-                bt_ui_set_connected(ui, true, conn_st->tech);
+                bt_ui_set_connected(s_app->ui, true, ESP_BT_AUDIO_TECH_CLASSIC);
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
                 app_ctrl_msg_data_t msg_data = {
-                    .tech = conn_st->tech,
+                    .tech = ESP_BT_AUDIO_TECH_CLASSIC,
                 };
                 app_ctrl_send_cmd(APP_CTRL_MSG_CONNECTABLE_DISABLE_PEER, &msg_data);
-#if CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_PBAP_PCE)
-                if (conn_st->tech == ESP_BT_AUDIO_TECH_CLASSIC) {
-                    esp_bt_audio_classic_connect(ESP_BT_AUDIO_CLASSIC_ROLE_PBAP_PCE, conn_st->addr);
+#if CONFIG_GMF_EXAMPLE_PBAP_PCE
+                if (profile->role != ESP_BT_AUDIO_CLASSIC_ROLE_PBAP_PCE) {
+                    esp_bt_audio_classic_connect(ESP_BT_AUDIO_CLASSIC_ROLE_PBAP_PCE, profile->addr);
                 }
-#endif  /* CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_PBAP_PCE) */
-            } else {
-                if (!phone_connected || conn_st->tech == active_connected_tech) {
-                    phone_connected = false;
+#endif  /* CONFIG_GMF_EXAMPLE_PBAP_PCE */
+                cli_bt_device_conn_st_chg(profile->addr, true);
+            } else if (!connected && was_connected) {
+                if (s_app->le_connected_peers == 0) {
+                    s_app->phone_connected = false;
                     app_ctrl_msg_data_t msg_data = {
-                        .tech = conn_st->tech,
+                        .tech = ESP_BT_AUDIO_TECH_CLASSIC,
                     };
                     app_ctrl_send_cmd(APP_CTRL_MSG_CONNECTABLE_RESTORE, &msg_data);
 #if CONFIG_EXAMPLE_BT_UI_ENABLE
-                    bt_ui_set_connected(ui, false, conn_st->tech);
+                    bt_ui_set_connected(s_app->ui, false, ESP_BT_AUDIO_TECH_CLASSIC);
                     playback_metadata_clear_ui();
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
+                    cli_bt_device_conn_st_chg(profile->addr, false);
+                } else {
+                    s_app->active_connected_tech = ESP_BT_AUDIO_TECH_LE;
                 }
             }
-#if APP_LE_AUTO_RECONNECT_ENABLED
-            if (conn_st->tech == ESP_BT_AUDIO_TECH_LE) {
+            break;
+        }
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+        case ESP_BT_AUDIO_EVENT_LE_PEER_STATE_CHG: {
+            esp_bt_audio_event_le_peer_st_t *peer = (esp_bt_audio_event_le_peer_st_t *)event_data;
+            ESP_LOGI(TAG, "LE peer state %u, handle %u, reason %" PRId32,
+                     peer->state, peer->conn_handle, peer->reason);
+            if (peer->state == ESP_BT_AUDIO_LE_PEER_STATE_ACL_CONNECTED) {
+                app_le_peer_track(peer->conn_handle);
+            } else if (peer->state == ESP_BT_AUDIO_LE_PEER_STATE_SECURED) {
+                s_app->phone_connected = true;
+                s_app->active_connected_tech = ESP_BT_AUDIO_TECH_LE;
+#if CONFIG_EXAMPLE_BT_UI_ENABLE
+                bt_ui_set_connected(s_app->ui, true, ESP_BT_AUDIO_TECH_LE);
+#endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
                 app_ctrl_msg_data_t msg_data = {
-                    .le_connection = *conn_st,
+                    .tech = ESP_BT_AUDIO_TECH_LE,
+                };
+                app_ctrl_send_cmd(APP_CTRL_MSG_CONNECTABLE_DISABLE_PEER, &msg_data);
+                cli_bt_device_conn_st_chg(peer->addr, true);
+            } else if (peer->state == ESP_BT_AUDIO_LE_PEER_STATE_DISCONNECTED) {
+                if (app_le_peer_untrack(peer->conn_handle) &&
+                    s_app->classic_connected_profiles == 0 && s_app->le_connected_peers == 0) {
+                    s_app->phone_connected = false;
+                    app_ctrl_msg_data_t msg_data = {
+                        .tech = ESP_BT_AUDIO_TECH_LE,
+                    };
+                    app_ctrl_send_cmd(APP_CTRL_MSG_CONNECTABLE_RESTORE, &msg_data);
+#if CONFIG_EXAMPLE_BT_UI_ENABLE
+                    bt_ui_set_connected(s_app->ui, false, ESP_BT_AUDIO_TECH_LE);
+                    playback_metadata_clear_ui();
+#endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
+                    cli_bt_device_conn_st_chg(peer->addr, false);
+                }
+            }
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+            if (peer->state == ESP_BT_AUDIO_LE_PEER_STATE_ACL_CONNECTED ||
+                peer->state == ESP_BT_AUDIO_LE_PEER_STATE_DISCONNECTED) {
+                app_ctrl_msg_data_t msg_data = {
+                    .le_peer = *peer,
                 };
                 app_ctrl_send_cmd(APP_CTRL_MSG_LE_CONNECTION_STATE, &msg_data);
             }
-#endif  /* APP_LE_AUTO_RECONNECT_ENABLED */
-            cli_bt_device_conn_st_chg(conn_st->addr, conn_st->connected);
-            break;
-        }
-        case ESP_BT_AUDIO_EVENT_CONNECTION_FAILED: {
-            esp_bt_audio_event_connection_failed_t *failed =
-                (esp_bt_audio_event_connection_failed_t *)event_data;
-            ESP_LOGW(TAG, "Connection failed: tech %u, reason 0x%02x",
-                     failed->tech, failed->reason);
-#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
-            if (failed->tech == ESP_BT_AUDIO_TECH_LE) {
-                esp_bt_audio_le_set_advertising(true);
-            }
-#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
-#if APP_LE_AUTO_RECONNECT_ENABLED
-            if (failed->tech == ESP_BT_AUDIO_TECH_LE) {
+            if (peer->state == ESP_BT_AUDIO_LE_PEER_STATE_FAILED) {
                 app_ctrl_msg_data_t msg_data = {
-                    .le_failure = *failed,
+                    .le_peer = *peer,
                 };
                 app_ctrl_send_cmd(APP_CTRL_MSG_LE_RECONNECT_FAILED, &msg_data);
             }
-#endif  /* APP_LE_AUTO_RECONNECT_ENABLED */
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
+            break;
+        }
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+        case ESP_BT_AUDIO_EVENT_LE_SERVICE_DISCOVERY_STATE_CHG: {
+            esp_bt_audio_event_le_service_discovery_st_t *discovery =
+                (esp_bt_audio_event_le_service_discovery_st_t *)event_data;
+            ESP_LOGI(TAG, "LE service discovery state %u on handle %u, status %" PRId32,
+                     discovery->state, discovery->conn_handle, discovery->status);
+            break;
+        }
+        case ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITY_STATE_CHG: {
+            esp_bt_audio_event_le_remote_capability_st_t *capability =
+                (esp_bt_audio_event_le_remote_capability_st_t *)event_data;
+            ESP_LOGI(TAG, "LE remote capability 0x%04x state %u on handle %u, status %" PRId32,
+                     capability->capability, capability->state,
+                     capability->conn_handle, capability->status);
+            if (capability->capability == ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_TMAP &&
+                capability->state == ESP_BT_AUDIO_LE_CAPABILITY_STATE_AVAILABLE) {
+                ESP_LOGI(TAG, "Remote TMAP roles 0x%08" PRIx32, capability->data.tmap.roles);
+            }
+            break;
+        }
+        case ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITIES_COMPLETE: {
+            esp_bt_audio_le_remote_capability_snapshot_t *snapshot =
+                (esp_bt_audio_le_remote_capability_snapshot_t *)event_data;
+            ESP_LOGI(TAG,
+                     "LE remote capabilities complete on handle %u: available 0x%08" PRIx32
+                     ", unavailable 0x%08" PRIx32 ", failed 0x%08" PRIx32
+                     ", skipped 0x%08" PRIx32 ", TMAP roles 0x%08" PRIx32,
+                     snapshot->conn_handle, snapshot->available,
+                     snapshot->unavailable, snapshot->failed, snapshot->skipped,
+                     snapshot->tmap_role_mask);
             break;
         }
         case ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG: {
             esp_bt_audio_event_stream_st_t *stream_state = (esp_bt_audio_event_stream_st_t *)event_data;
             stream_proc_state_chg(stream_state->stream_handle, stream_state->state);
 #if CONFIG_EXAMPLE_BT_UI_ENABLE
-            bt_ui_update_stream_state(ui, stream_state->stream_handle, stream_state->state);
+            bt_ui_update_stream_state(s_app->ui, stream_state->stream_handle, stream_state->state);
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
             esp_bt_audio_stream_dir_t dir = ESP_BT_AUDIO_STREAM_DIR_UNKNOWN;
             esp_bt_audio_stream_get_dir(stream_state->stream_handle, &dir);
             if (stream_state->state == ESP_BT_AUDIO_STREAM_STATE_ALLOCATED &&
                 dir == ESP_BT_AUDIO_STREAM_DIR_SINK) {
                 esp_bt_audio_playback_reg_notifications(ESP_BT_AUDIO_PLAYBACK_EVENT_PLAY_STATUS_CHANGE |
-                                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_TRACK_CHANGE |
-                                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_TRACK_REACHED_END |
-                                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_TRACK_REACHED_START |
-                                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_PLAY_POS_CHANGED |
-                                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_NOW_PLAYING_CHANGE |
-                                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_AVAILABLE_PLAYERS_CHANGE |
-                                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_ADDRESSED_PLAYER_CHANGE);
+                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_TRACK_CHANGE |
+                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_TRACK_REACHED_END |
+                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_TRACK_REACHED_START |
+                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_PLAY_POS_CHANGED |
+                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_NOW_PLAYING_CHANGE |
+                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_AVAILABLE_PLAYERS_CHANGE |
+                                                        ESP_BT_AUDIO_PLAYBACK_EVENT_ADDRESSED_PLAYER_CHANGE);
             }
             break;
         }
@@ -1060,7 +1254,7 @@ static void bt_audio_event_cb(esp_bt_audio_event_t event, void *event_data, void
             };
             volume_ctrl_post_cmd(&cmd);
 #if CONFIG_EXAMPLE_BT_UI_ENABLE
-            bt_ui_update_volume(ui, vol_absolute->vol);
+            bt_ui_update_volume(s_app->ui, vol_absolute->vol);
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
             break;
         }
@@ -1074,7 +1268,7 @@ static void bt_audio_event_cb(esp_bt_audio_event_t event, void *event_data, void
             };
             volume_ctrl_post_cmd(&cmd);
 #if CONFIG_EXAMPLE_BT_UI_ENABLE
-            bt_ui_update_volume(ui, bt_ui_get_volume(ui) + (vol_relative->up_down ? 10 : -10));
+            bt_ui_update_volume(s_app->ui, bt_ui_get_volume(s_app->ui) + (vol_relative->up_down ? 10 : -10));
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
             break;
         }
@@ -1118,7 +1312,7 @@ static void bt_audio_event_cb(esp_bt_audio_event_t event, void *event_data, void
                     display_uri = colon + 1;
                 }
             }
-            bt_ui_update_call_state(ui, (int)call_state->state, display_uri);
+            bt_ui_update_call_state(s_app->ui, (int)call_state->state, display_uri);
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
             break;
         }
@@ -1172,6 +1366,11 @@ static void bt_audio_event_cb(esp_bt_audio_event_t event, void *event_data, void
                      rejected->conn_handle, (int)rejected->reason);
             break;
         }
+        case ESP_BT_AUDIO_EVENT_MIC_MUTE: {
+            esp_bt_audio_event_mic_mute_t *mic_mute = event_data;
+            ESP_LOGI(TAG, "Microphone mute %d", mic_mute->mute);
+            break;
+        }
         default:
             ESP_LOGI(TAG, "bt audio event %d", event);
             break;
@@ -1203,8 +1402,154 @@ static void bt_audio_reconfig_lcd(void)
 }
 #endif  /* CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT */
 
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
+static void gap_cb_classic(uint32_t event, void *param, void *user_ctx)
+{
+    switch ((esp_bt_gap_cb_event_t)event) {
+        case ESP_BT_GAP_DISC_RES_EVT: {
+            esp_bt_hub_classic_inquiry_result_t result;
+            esp_err_t err = esp_bt_hub_classic_inquiry_result_parse(param, &result);
+
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "Parse Classic inquiry result failed: %s", esp_err_to_name(err));
+                break;
+            }
+            ESP_LOGI(TAG, "Device discovered:");
+            ESP_LOGI(TAG, "  Name: %s", result.name);
+            ESP_LOGI(TAG, "  Address (MSB-first): %02x:%02x:%02x:%02x:%02x:%02x",
+                     result.addr[0], result.addr[1], result.addr[2],
+                     result.addr[3], result.addr[4], result.addr[5]);
+            ESP_LOGI(TAG, "  RSSI: %d dBm", result.rssi);
+            ESP_LOGI(TAG, "  CoD: 0x%06lx", (unsigned long)result.cod);
+            if (cli_bt_device_found(ESP_BT_AUDIO_TECH_CLASSIC, result.name) &&
+                app_auto_connect_post(ESP_BT_AUDIO_TECH_CLASSIC, result.name, result.addr, 0)) {
+                cli_bt_target_consume();
+            }
+            break;
+        }
+        case ESP_BT_GAP_DISC_STATE_CHANGED_EVT: {
+            const esp_bt_hub_gap_classic_param_t *gap = param;
+
+            if (gap == NULL) {
+                ESP_LOGW(TAG, "Classic inquiry state failed: parameter is NULL");
+                break;
+            }
+            ESP_LOGI(TAG, "Classic inquiry %s",
+                     gap->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED ? "started" : "stopped");
+            break;
+        }
+        default:
+            break;
+    }
+}
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
+
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+static void gap_cb_le_on_adv_report(const void *param)
+{
+    esp_bt_hub_le_adv_report_t host_report;
+    esp_bt_audio_le_adv_report_t report;
+    esp_err_t err = esp_bt_hub_le_adv_report_parse((const esp_bt_hub_gap_ble_param_t *)param, &host_report);
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Parse LE advertising report failed: %s", esp_err_to_name(err));
+        return;
+    }
+    err = esp_bt_audio_le_adv_report_parse(&host_report, &report);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Parse LE Audio advertising report failed: %s", esp_err_to_name(err));
+        return;
+    }
+    if (!report.pacs_included) {
+        return;
+    }
+    ESP_LOGI(TAG, "Device discovered:");
+    ESP_LOGI(TAG, "  Name: %s", report.name);
+    ESP_LOGI(TAG, "  Address (LSB-first): %02x:%02x:%02x:%02x:%02x:%02x",
+             report.addr[0], report.addr[1], report.addr[2],
+             report.addr[3], report.addr[4], report.addr[5]);
+    ESP_LOGI(TAG, "  RSSI: %d dBm", (int)report.rssi);
+    ESP_LOGI(TAG, "  Addr type: %u (use with le_connect)", report.addr_type);
+    ESP_LOGI(TAG, "  PACS: %s, BASS: %s",
+             report.pacs_included ? "yes" : "no",
+             report.bass_included ? "yes" : "no");
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+    if (s_app->le_reconnect_state == APP_LE_RECONNECT_SCANNING &&
+        s_app->le_connection_count == 0 &&
+        report.connectable && (report.tmap_role & ESP_BLE_AUDIO_TMAP_ROLE_UMR)) {
+        bool bonded = false;
+        if (esp_bt_hub_le_bond_exists(report.addr_type, report.addr, &bonded) == ESP_OK && bonded) {
+            app_ctrl_msg_data_t msg_data = {0};
+            memcpy(msg_data.le_candidate.addr, report.addr, sizeof(msg_data.le_candidate.addr));
+            msg_data.le_candidate.addr_type = report.addr_type;
+            app_ctrl_send_cmd(APP_CTRL_MSG_LE_RECONNECT_CONNECT, &msg_data);
+        }
+    }
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
+    if (cli_bt_device_found(ESP_BT_AUDIO_TECH_LE, report.name) &&
+        app_auto_connect_post(ESP_BT_AUDIO_TECH_LE, report.name, report.addr, report.addr_type)) {
+        cli_bt_target_consume();
+    }
+}
+
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+static void gap_cb_le_on_scan_finished(void)
+{
+    if (s_app->le_reconnect_state == APP_LE_RECONNECT_SCANNING &&
+        s_app->le_connection_count == 0) {
+        app_ctrl_send_cmd(APP_CTRL_MSG_LE_RECONNECT_SCAN_COMPLETE, NULL);
+    }
+}
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
+
+static void gap_cb_le(uint32_t event, void *param, void *user_ctx)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    switch (event) {
+        case BLE_GAP_EVENT_EXT_DISC:
+            gap_cb_le_on_adv_report(param);
+            break;
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+        case BLE_GAP_EVENT_DISC_COMPLETE:
+            gap_cb_le_on_scan_finished();
+            break;
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
+        default:
+            break;
+    }
+#elif CONFIG_BT_BLE_ENABLED
+    switch ((esp_gap_ble_cb_event_t)event) {
+        case ESP_GAP_BLE_EXT_ADV_REPORT_EVT:
+            gap_cb_le_on_adv_report(param);
+            break;
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
+        case ESP_GAP_BLE_EXT_SCAN_STOP_COMPLETE_EVT:
+        case ESP_GAP_BLE_SCAN_TIMEOUT_EVT:
+            gap_cb_le_on_scan_finished();
+            break;
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
+        default:
+            break;
+    }
+#endif  /* CONFIG_BT_NIMBLE_ENABLED */
+}
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+
 void app_main()
 {
+    s_app = heap_caps_calloc_prefer(1, sizeof(*s_app), 2,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    if (s_app == NULL) {
+        ESP_LOGE(TAG, "Allocate app context failed");
+        return;
+    }
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+    for (size_t i = 0; i < APP_LE_MAX_TRACKED_PEERS; i++) {
+        s_app->le_peer_handles[i] = APP_LE_PEER_HANDLE_EMPTY;
+    }
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+    s_app->active_connected_tech = ESP_BT_AUDIO_TECH_CLASSIC;
+
     /* Initialize NVS flash which is used by bluetooth */
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -1249,15 +1594,15 @@ void app_main()
     ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(codec_handle->codec_dev, 40.0f));
 
     /* Initialize GMF pool */
-    ESP_ERROR_CHECK(esp_gmf_pool_init(&pool));
+    ESP_ERROR_CHECK(esp_gmf_pool_init(&s_app->pool));
 
     /* Register elements and IO types to GMF pool */
-    ESP_ERROR_CHECK(pool_reg(pool));
+    ESP_ERROR_CHECK(pool_reg(s_app->pool));
 
     /* Setup pipelines for bluetooth audio */
-    stream_proc_init(pool);
+    stream_proc_init(s_app->pool);
 
-    char device_name[ESP_BT_AUDIO_HOST_MAX_DEV_NAME_LEN] = {0};
+    char device_name[ESP_BT_HUB_MAX_DEV_NAME_LEN] = {0};
     ESP_ERROR_CHECK(setup_device_name(device_name, sizeof(device_name)));
 
 #if CONFIG_EXAMPLE_BT_UI_ENABLE
@@ -1275,68 +1620,43 @@ void app_main()
         .prev_next_ctx = NULL,
     };
     ESP_ERROR_CHECK(bt_ui_init());
-    ui = bt_ui_create(device_name, &ui_cfg);
+    s_app->ui = bt_ui_create(device_name, &ui_cfg);
 #endif  /* CONFIG_EXAMPLE_BT_UI_ENABLE */
 
-#if CONFIG_BT_ENABLED
-#ifdef CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY
-    uint32_t btmode = ESP_BT_MODE_CLASSIC_BT;
-#elif CONFIG_BTDM_CTRL_MODE_BLE_ONLY
-    uint32_t btmode = ESP_BT_MODE_BLE;
-#elif CONFIG_BTDM_CTRL_MODE_BTDM
-#if CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
-    uint32_t btmode = ESP_BT_MODE_BTDM;
-#else
-    uint32_t btmode = ESP_BT_MODE_BLE;
-#endif  /* CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
-#else   /* CONFIG_BTDM_CTRL_MODE_BTDM */
-    uint32_t btmode = ESP_BT_MODE_BLE;
-#endif  /* CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY */
-    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
-    ESP_ERROR_CHECK(esp_bt_controller_enable(btmode));
-#endif  /* CONFIG_BT_ENABLED */
-
-    /* Initialize Bluetooth module */
-    void *host_config = NULL;
-#if CONFIG_BT_NIMBLE_ENABLED
-    esp_bt_audio_host_nimble_cfg_t host_cfg = ESP_BT_AUDIO_HOST_NIMBLE_CFG_DEFAULT();
-    snprintf(host_cfg.dev_name, sizeof(host_cfg.dev_name), "%s", device_name);
-    host_config = &host_cfg;
-#elif CONFIG_BT_BLUEDROID_ENABLED
-    esp_bt_audio_host_bluedroid_cfg_t host_cfg = ESP_BT_AUDIO_HOST_BLUEDROID_CFG_DEFAULT();
-    snprintf(host_cfg.dev_name, sizeof(host_cfg.dev_name), "%s", device_name);
-    host_config = &host_cfg;
-#endif  /* CONFIG_BT_NIMBLE_ENABLED */
+    esp_bt_hub_config_t host_cfg = ESP_BT_HUB_CONFIG_DEFAULT();
+    snprintf(host_cfg.device_name, sizeof(host_cfg.device_name), "%s", device_name);
+    host_cfg.pairing_auto_reply = true;
+    host_cfg.classic_pin_len = 4;
+    host_cfg.classic_pin[0] = '1';
+    host_cfg.classic_pin[1] = '2';
+    host_cfg.classic_pin[2] = '3';
+    host_cfg.classic_pin[3] = '4';
+    ESP_ERROR_CHECK(esp_bt_hub_init(&host_cfg));
+    ESP_ERROR_CHECK(esp_bt_hub_client_open(APP_HOST_CLIENT_NAME, &s_app->host_client));
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
+    ESP_ERROR_CHECK(esp_bt_hub_gap_subscribe(ESP_BT_HUB_GAP_DOMAIN_CLASSIC, gap_cb_classic, NULL,
+                                             &s_app->classic_gap_sub));
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+    ESP_ERROR_CHECK(esp_bt_hub_gap_subscribe(ESP_BT_HUB_GAP_DOMAIN_BLE, gap_cb_le, NULL,
+                                             &s_app->le_gap_sub));
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
+    ESP_ERROR_CHECK(esp_bt_hub_start());
 
     esp_bt_audio_config_t bt_config = {
-        .host_config = host_config,
         .event_cb = bt_audio_event_cb,
         .event_user_ctx = NULL,
-#ifdef CONFIG_GMF_EXAMPLE_A2DP_SOURCE
-        .classic.a2dp_src_send_task_core_id = A2DP_SRC_SEND_TASK_CORE_ID,
-        .classic.a2dp_src_send_task_prio = A2DP_SRC_SEND_TASK_PRIO,
-        .classic.a2dp_src_send_task_stack_size = A2DP_SRC_SEND_TASK_STACK_SIZE,
-#endif  /* CONFIG_GMF_EXAMPLE_A2DP_SOURCE */
-#ifdef CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
         .le.vcp_rend.volume = 50,
         .le.vcp_rend.mute = 0,
         .le.vcp_rend.step = 10,
-        .le.src_send_task_core_id = LE_SRC_SEND_TASK_CORE_ID,
-        .le.src_send_task_prio = LE_SRC_SEND_TASK_PRIO,
-        .le.src_send_task_stack_size = LE_SRC_SEND_TASK_STACK_SIZE,
 #endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
     };
     setup_bt_audio_config_from_kconfig(&bt_config);
-#if CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
     ESP_LOGI(TAG, "Classic Audio configuration:");
     ESP_LOGI(TAG, "  Roles: 0x%08" PRIX32, bt_config.classic.roles);
-#ifdef CONFIG_GMF_EXAMPLE_A2DP_SOURCE
-    ESP_LOGI(TAG, "  A2DP source send task core ID: %u", bt_config.classic.a2dp_src_send_task_core_id);
-    ESP_LOGI(TAG, "  A2DP source send task priority: %u", bt_config.classic.a2dp_src_send_task_prio);
-    ESP_LOGI(TAG, "  A2DP source send task stack size: %u", bt_config.classic.a2dp_src_send_task_stack_size);
-#endif  /* CONFIG_GMF_EXAMPLE_A2DP_SOURCE */
-#endif  /* CONFIG_BT_CLASSIC_ENABLED && CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
 #if CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE
     ESP_LOGI(TAG, "LE Audio configuration:");
     ESP_LOGI(TAG, "  User case: %s",
@@ -1344,32 +1664,25 @@ void app_main()
     ESP_LOGI(TAG, "  Roles: 0x%08" PRIX32, bt_config.le.roles);
     ESP_LOGI(TAG, "  Sink count: %u, Source count: %u",
              bt_config.le.snk_cnt, bt_config.le.src_cnt);
-    ESP_LOGI(TAG, "  Source send task core ID: %u", bt_config.le.src_send_task_core_id);
-    ESP_LOGI(TAG, "  Source send task priority: %u", bt_config.le.src_send_task_prio);
-    ESP_LOGI(TAG, "  Source send task stack size: %u", bt_config.le.src_send_task_stack_size);
     ESP_LOGI(TAG, "  Coordinate set size: %u", bt_config.le.csip_set_member.coordinate_set_size);
     ESP_LOGI(TAG, "  Coordinate set rank: %u", bt_config.le.csip_set_member.rank);
     ESP_LOGI(TAG, "  PACS sink locations: %s", le_audio_locations_to_str(bt_config.le.pacs.sink_locations));
-#if APP_LE_AUTO_RECONNECT_ENABLED
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
     ESP_LOGI(TAG, "  Bonded peer auto reconnect: enabled");
-#endif
-#ifdef CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
+#if CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS
     ESP_LOGI(TAG, "  Broadcast source name: %s", bt_config.le.bsrc.broadcast_name);
     ESP_LOGI(TAG, "  Broadcast source: 1 BIG / %u BIS, %s", bt_config.le.bsrc.stream_num,
              bsrc_sample_rate_str(bt_config.le.bsrc.lc3_preset));
 #endif  /* CONFIG_GMF_EXAMPLE_LE_TMAP_ROLE_BMS */
 #endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_LE */
     ESP_ERROR_CHECK(esp_bt_audio_init(&bt_config));
-#if CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_HFP_AG)
-    ESP_ERROR_CHECK(esp_bt_audio_classic_set_scan_mode(true, true));
-#elif CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_A2DP_SOURCE)
-    ESP_ERROR_CHECK(esp_bt_audio_classic_set_scan_mode(true, false));
-#elif CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_A2DP_SINK)
-    ESP_ERROR_CHECK(esp_bt_audio_classic_set_scan_mode(true, true));
-#endif  /* CONFIG_BT_CLASSIC_ENABLED && defined(CONFIG_GMF_EXAMPLE_HFP_AG) */
-#if APP_LE_AUTO_RECONNECT_ENABLED
+#if CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC
+    ESP_ERROR_CHECK(esp_bt_hub_classic_scan_mode_set(s_app->host_client, true, APP_CLASSIC_DISCOVERABLE));
+#endif  /* CONFIG_GMF_EXAMPLE_AUDIO_TECH_CLASSIC */
+#if CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT
     app_ctrl_send_cmd(APP_CTRL_MSG_LE_RECONNECT_SCAN, NULL);
-#endif
+#endif  /* CONFIG_GMF_EXAMPLE_LE_UNICAST_AUTO_RECONNECT */
     /* Initialize console for user interaction */
     cli_init();
 }

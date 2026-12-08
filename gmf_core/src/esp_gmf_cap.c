@@ -96,6 +96,10 @@ esp_gmf_err_t esp_gmf_cap_attr_check_value(esp_gmf_cap_attr_t *attr, uint32_t va
     switch (attr->prop_type) {
         case ESP_GMF_PROP_TYPE_DISCRETE:
             *is_support = false;
+            if ((attr->value.d.collection == NULL) || (attr->value.d.item_num == 0)) {
+                ESP_LOGE(TAG, "Value check failed: empty collection");
+                return ESP_GMF_ERR_NOT_SUPPORT;
+            }
             for (int i = 0; i < attr->value.d.item_num; ++i) {
                 void *p = attr->value.d.collection;
                 if (attr->value.d.item_size == 1) {
@@ -157,6 +161,11 @@ esp_gmf_err_t esp_gmf_cap_attr_iterator_value(esp_gmf_cap_attr_t *attr, uint32_t
     switch (attr->prop_type) {
         case ESP_GMF_PROP_TYPE_DISCRETE:
             ESP_LOGD(TAG, "Iterate value DIS, sz:%d, num:%d", attr->value.d.item_size, attr->value.d.item_num);
+            if ((attr->value.d.collection == NULL) || (attr->value.d.item_num == 0)) {
+                ESP_LOGE(TAG, "Iterate value failed: empty collection");
+                *is_last = true;
+                return ESP_GMF_ERR_NOT_SUPPORT;
+            }
             if (attr->value.d.item_size == 1) {
                 *val = ((uint8_t *)attr->value.d.collection)[attr->index++];
             } else if (attr->value.d.item_size == 2) {
@@ -165,6 +174,7 @@ esp_gmf_err_t esp_gmf_cap_attr_iterator_value(esp_gmf_cap_attr_t *attr, uint32_t
                 *val = ((uint32_t *)attr->value.d.collection)[attr->index++];
             } else {
                 ESP_LOGE(TAG, "Iterate value failed: invalid item size, %d", attr->value.d.item_size);
+                *is_last = true;
                 return ESP_GMF_ERR_NOT_SUPPORT;
             }
             if (attr->index == attr->value.d.item_num) {
@@ -203,7 +213,20 @@ esp_gmf_err_t esp_gmf_cap_attr_get_first_value(esp_gmf_cap_attr_t *attr, uint32_
     *val = 0;
     switch (attr->prop_type) {
         case ESP_GMF_PROP_TYPE_DISCRETE:
-            *val = ((uint32_t *)attr->value.d.collection)[0];
+            if ((attr->value.d.collection == NULL) || (attr->value.d.item_num == 0)) {
+                ESP_LOGE(TAG, "Get first value failed: empty collection");
+                return ESP_GMF_ERR_NOT_SUPPORT;
+            }
+            if (attr->value.d.item_size == 1) {
+                *val = ((uint8_t *)attr->value.d.collection)[0];
+            } else if (attr->value.d.item_size == 2) {
+                *val = ((uint16_t *)attr->value.d.collection)[0];
+            } else if (attr->value.d.item_size == 4) {
+                *val = ((uint32_t *)attr->value.d.collection)[0];
+            } else {
+                ESP_LOGE(TAG, "Get first value failed: invalid item size, %d", attr->value.d.item_size);
+                return ESP_GMF_ERR_NOT_SUPPORT;
+            }
             return ESP_GMF_ERR_OK;
         case ESP_GMF_PROP_TYPE_STEPWISE:
             *val = attr->value.s.min;

@@ -207,6 +207,10 @@ static esp_video_render_err_t lcd_backend_init(void *cfg, int cfg_size, esp_vide
     if (lcd_cfg->lcd_handle == NULL) {
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
+    if (lcd_cfg->fb_num > MAX_FB_NUM) {
+        ESP_LOGE(TAG, "Framebuffer number %d exceeds maximum %d", lcd_cfg->fb_num, MAX_FB_NUM);
+        return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
+    }
     lcd_backend_t *lcd = video_render_calloc(1, sizeof(lcd_backend_t));
     esp_video_render_err_t ret = ESP_VIDEO_RENDER_ERR_NO_MEM;
     do {

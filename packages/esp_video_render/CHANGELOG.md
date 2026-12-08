@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.2.0
+
+### Breaking Changes
+
+- Widened `esp_video_render_frame_t::pts` from `uint32_t` to `uint64_t`
+
+### Features
+
+- Added `esp_video_render_stream_get_disp_rect()` to query stream display rectangle
+- Added `esp_video_render_proc_acquire()` and `esp_video_render_proc_release()` to keep a processor alive across concurrent close
+
+### Changes
+
+- Updated all depended GMF components to v1.2
+
+### Bug Fixes
+
+- Clear the blend exit bit so the next stop waits for the blend thread, and report `CLOSED` when the last stream closes
+- Reject a display or task change while a stream is open, and release the stream mutex if rotate fails
+- Keep the LCD backend inside its two framebuffers when `fb_num` is larger than 2
+- An output worker that exits on error rejects later writes, and it marks itself stopped before signaling exit
+- Passthrough proc uses the configured output port, and a failed proc add leaves elements that are already linked
+- Keep the frame PTS through the processor
+- Repaint the area a cached widget leaves, and do not link the same overlay container twice
+- Dual-display init no longer tears down a display that is already up, and playback waits until the SD card is mounted
+- The video player keeps the decode proc alive until the decode task finishes its current write
+
 ## v1.1.0
 
 ### Changes

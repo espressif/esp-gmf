@@ -149,6 +149,6 @@ Make sure each frequency bin in `TONE_BIN[]` is smaller than `N_FFT / 2`, and av
 Please use the following links for technical support:
 
 - For technical support, visit the [esp32.com](https://esp32.com/viewforum.php?f=20) forum
-- For bug reports or feature requests, create a [GitLab issue](https://gitlab.espressif.cn/adf/gmf_fft/-/issues)
+- For bug reports or feature requests, create a [GitHub issue](https://github.com/espressif/esp-gmf/issues)
 
 We will reply as soon as possible.

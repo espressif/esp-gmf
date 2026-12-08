@@ -22,8 +22,8 @@
 
 #define TAG  "GMF_IO_TEST"
 
-#define TEST_HTTP_URL1  "https://dl.espressif.com/dl/audio/ff-16b-1c-44100hz.mp3"
-#define TEST_HTTP_URL2  "https://dl.espressif.com/dl/audio/gs-16b-2c-44100hz.mp3"
+#define TEST_HTTP_URL1  "http://192.168.8.31:8008/ff-16b-1c-44100hz.mp3"
+#define TEST_HTTP_URL2  "http://192.168.8.31:8008/gs-16b-2c-44100hz.mp3"
 #define TEST_HTTP_URL3  "http://192.168.8.31:8008/0_44100_2_265650_214.m4a"
 
 static esp_gmf_io_handle_t create_test_http_io(bool with_data_bus)

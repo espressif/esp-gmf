@@ -14,8 +14,6 @@
 
 #include "freertos/FreeRTOS.h"
 #include "esp_private/esp_clk.h"
-#include "driver/sdmmc_host.h"
-
 #include "esp_gmf_oal_mem.h"
 #include "gmf_ut_common.h"
 
@@ -345,8 +343,7 @@ TEST_CASE("Test Cache with a file - case 1", "[esp_gmf_cache]")
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("GMF_CACHE", ESP_LOG_VERBOSE);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     int payload_size[][2] = {{1536, 2048}, {2000, 1500}, {1111, 1300}, {2000, 500}, {1000, 3000}};
     char wr_name[128] = {0};
@@ -358,7 +355,7 @@ TEST_CASE("Test Cache with a file - case 1", "[esp_gmf_cache]")
         TEST_ASSERT_EQUAL(ret, ESP_OK);
     }
 
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
     vTaskDelay(10 / portTICK_PERIOD_MS);
 }
 
@@ -367,8 +364,7 @@ TEST_CASE("Test cache with file - case 2", "[esp_gmf_cache]")
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("GMF_CACHE", ESP_LOG_VERBOSE);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     int payload_size[][2] = {{1536, 2048}, {2000, 1500}, {1111, 1300}, {2000, 500}, {1000, 3000}};
     char wr_name[128] = {0};
@@ -380,6 +376,6 @@ TEST_CASE("Test cache with file - case 2", "[esp_gmf_cache]")
         TEST_ASSERT_EQUAL(ret, ESP_OK);
     }
 
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
     vTaskDelay(10 / portTICK_PERIOD_MS);
 }

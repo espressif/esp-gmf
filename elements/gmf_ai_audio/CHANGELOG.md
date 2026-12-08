@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.2.0
+
+### Changes
+
+- Updated all depended GMF components to v1.2
+
+### Bug Fixes
+
+- Fixed race between `esp_gmf_afe_close` and an active wakeup timer callback by keeping `wake_st_lock` for the element lifetime
+- Avoided deleting the element inside `esp_gmf_afe_open` on failure and checked ringbuffer/port return codes in `esp_gmf_afe`
+- Checked output port acquisition before dereferencing payload in `esp_gmf_wn`
+- Cleaned up allocated configurations when initialization fails in `esp_gmf_aec`, `esp_gmf_doa`, `esp_gmf_ns`, and `esp_gmf_vad`
+- Guarded empty task wait bits in `esp_gmf_afe_manager_destroy` and synchronized CLI teardown in the `wwe` example
+
+### Docs
+
+- Documented standalone `esp_gmf_vad`, `esp_gmf_ns`, and `esp_gmf_doa` elements and updated `aec_rec` and `wwe` example guides
+
 ## v1.1.2
 
 ### Features

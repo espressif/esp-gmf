@@ -253,13 +253,12 @@ static int gen_pattern_color_bar(pattern_info_t *info)
                 uint32_t last_bar_h = info->res.height - bar_h * (n - 1);
                 // Fill Y firstly
                 for (int i = 0; i < n; i++) {
-                    uint32_t bytes = (i == n - 1 ? last_bar_h : bar_h) * info->res.width * 3 / 2;
-                    while (bytes > 0) {
+                    uint32_t pairs = (i == n - 1 ? last_bar_h : bar_h) * info->res.width / 2;
+                    while (pairs-- > 0) {
                         *pixel++ = color[i].u;
                         *pixel++ = color[i].y;
                         *pixel++ = color[i].v;
                         *pixel++ = color[i].y;
-                        bytes -= 3;
                     }
                 }
             }
@@ -300,13 +299,56 @@ static int gen_pattern_color_bar(pattern_info_t *info)
                 uint32_t last_bar_h = info->res.height - bar_h * (n - 1);
                 // Fill Y firstly
                 for (int i = 0; i < n; i++) {
-                    uint32_t bytes = (i == n - 1 ? last_bar_h : bar_h) * info->res.width * 3 / 2;
-                    while (bytes > 0) {
+                    uint32_t pairs = (i == n - 1 ? last_bar_h : bar_h) * info->res.width / 2;
+                    while (pairs-- > 0) {
                         *pixel++ = color[i].y;
                         *pixel++ = color[i].u;
                         *pixel++ = color[i].y;
                         *pixel++ = color[i].v;
-                        bytes -= 3;
+                    }
+                }
+            }
+            free(color);
+        } break;
+        case ESP_FOURCC_YVYU: {
+            yuv_pixel_t *color = (yuv_pixel_t *)malloc(n * sizeof(yuv_pixel_t));
+            if (color == NULL) {
+                return -1;
+            }
+            for (int i = 0; i < n; i++) {
+                color[i].y = (uint8_t)(rand() & 0xFF);
+                color[i].u = (uint8_t)(rand() & 0xFF);
+                color[i].v = (uint8_t)(rand() & 0xFF);
+            }
+            if (vertical) {
+                uint32_t bar_w = (info->res.width / n) >> 1 << 1;
+                for (int y = 0; y < info->res.height; y++) {
+                    int bar_filled = 0;
+                    int i = 0;
+                    for (int x = 0; x < (info->res.width >> 1); x++) {
+                        *pixel++ = color[i].y;
+                        *pixel++ = color[i].v;
+                        *pixel++ = color[i].y;
+                        *pixel++ = color[i].u;
+                        bar_filled += 2;
+                        if (bar_filled >= bar_w) {
+                            bar_filled = 0;
+                            if (i < n - 1) {
+                                i++;
+                            }
+                        }
+                    }
+                }
+            } else {
+                uint32_t bar_h = (info->res.height / n) >> 1 << 1;
+                uint32_t last_bar_h = info->res.height - bar_h * (n - 1);
+                for (int i = 0; i < n; i++) {
+                    uint32_t pairs = (i == n - 1 ? last_bar_h : bar_h) * info->res.width / 2;
+                    while (pairs-- > 0) {
+                        *pixel++ = color[i].y;
+                        *pixel++ = color[i].v;
+                        *pixel++ = color[i].y;
+                        *pixel++ = color[i].u;
                     }
                 }
             }
@@ -400,6 +442,10 @@ static void yuv_to_rgb(uint8_t y, uint8_t u, uint8_t v, rgb888_pixel_t *pixel)
 static void get_pixel(pattern_info_t *info, rgb888_pixel_t *pixel, int x, int y)
 {
     uint8_t *data = info->pixel;
+    if (data == NULL) {
+        memset(pixel, 0, sizeof(*pixel));
+        return;
+    }
     switch (info->format_id) {
         case ESP_FOURCC_BGR24: {
             rgb888_pixel_t *src = (rgb888_pixel_t *)data;
@@ -452,6 +498,12 @@ static void get_pixel(pattern_info_t *info, rgb888_pixel_t *pixel, int x, int y)
             yuv_to_rgb(yuyv[0], yuyv[1], yuyv[3], pixel);
             break;
         }
+        case ESP_FOURCC_YVYU: {
+            x = (x >> 1 << 1);
+            uint8_t *yvyu = data + y * info->res.width * 2 + x * 2;
+            yuv_to_rgb(yvyu[0], yvyu[3], yvyu[1], pixel);
+            break;
+        }
         case ESP_FOURCC_YUV420P: {
             uint8_t *py = data + y * info->res.width + x;
             y >>= 1;
@@ -462,9 +514,9 @@ static void get_pixel(pattern_info_t *info, rgb888_pixel_t *pixel, int x, int y)
             break;
         }
         case ESP_FOURCC_OUYY_EVYY: {
-            uint8_t *uyy = data + (y >> 1) * info->res.width * 3 + (x >> 1)* 3;
+            uint8_t *uyy = data + (y >> 1) * info->res.width * 3 + (x >> 1) * 3;
             uint8_t *vyy = uyy + info->res.width * 3 / 2;
-            uint8_t y_pixel = (y & 1) ? vyy[1 + (x & 1)] : uyy[1 + (x & 1)] ;
+            uint8_t y_pixel = (y & 1) ? vyy[1 + (x & 1)] : uyy[1 + (x & 1)];
             yuv_to_rgb(y_pixel, uyy[0], vyy[0], pixel);
             break;
         }

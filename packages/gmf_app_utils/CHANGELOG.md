@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.2.0
+
+### Features
+
+- Added `esp_gmf_app_cli_deinit()` to release CLI resources
+- `esp_gmf_app_wifi_connect()` now returns `esp_err_t`
+
+### Changes
+
+- Updated all depended GMF components to v1.2
+
+### Bug Fixes
+
+- Closed active codec handles before reconfiguration and teardown in `esp_gmf_app_setup_peripheral`
+- CLI initialization no longer aborts on failure; it returns an error and releases the resources it allocated
+- CLI `io` command now checks that the given GPIO number is valid and supports output before configuring it
+- `esp_gmf_app_wifi_disconnect()` is now safe to call after a failed connect, and no longer removes an event loop created by the application
+- System monitor start/stop now handles repeated calls, so the task always exits cleanly
+
 ## v1.1.1
 
 ### Bug Fixes

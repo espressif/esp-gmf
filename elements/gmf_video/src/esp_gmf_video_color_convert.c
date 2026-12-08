@@ -60,17 +60,34 @@ static esp_gmf_job_err_t video_cc_el_process(esp_gmf_element_handle_t self, void
     esp_imgfx_data_t out_image;
     esp_imgfx_color_convert_cfg_t *cfg = (esp_imgfx_color_convert_cfg_t *)OBJ_GET_CFG(self);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_JOB_ERR_FAIL);
-    bool bypass = cfg->in_pixel_fmt == cfg->out_pixel_fmt;
+    // Hold the lock so setter updates of cfg and need_recfg are not lost
+    esp_gmf_oal_mutex_lock(((esp_gmf_video_element_t *)self)->lock);
+    bool report = false;
+    uint16_t report_w = 0;
+    uint16_t report_h = 0;
+    uint32_t report_fmt = 0;
     if (video_el->need_recfg) {
         // reset color convert config
         esp_imgfx_err_t imgfx_ret = esp_imgfx_color_convert_set_cfg(video_el->hd, cfg);
         if (imgfx_ret != ESP_IMGFX_ERR_OK) {
+            esp_gmf_oal_mutex_unlock(((esp_gmf_video_element_t *)self)->lock);
             return ESP_GMF_JOB_ERR_FAIL;
         }
         // Get video size
         esp_imgfx_get_image_size(cfg->in_pixel_fmt, &cfg->in_res, (uint32_t *)&ESP_GMF_ELEMENT_GET(video_el)->in_attr.data_size);
         esp_imgfx_get_image_size(cfg->out_pixel_fmt, &cfg->in_res, (uint32_t *)&ESP_GMF_ELEMENT_GET(video_el)->out_attr.data_size);
         video_el->need_recfg = false;
+        report = true;
+        report_w = cfg->in_res.width;
+        report_h = cfg->in_res.height;
+        report_fmt = cfg->out_pixel_fmt;
+    }
+    bool bypass = cfg->in_pixel_fmt == cfg->out_pixel_fmt;
+    uint32_t in_size = (uint32_t)ESP_GMF_ELEMENT_GET(video_el)->in_attr.data_size;
+    uint32_t out_size = (uint32_t)ESP_GMF_ELEMENT_GET(video_el)->out_attr.data_size;
+    esp_gmf_oal_mutex_unlock(((esp_gmf_video_element_t *)self)->lock);
+    if (report) {
+        gmf_video_update_info(self, report_w, report_h, report_fmt);
     }
     esp_gmf_port_handle_t in_port = ESP_GMF_ELEMENT_GET(self)->in;
     esp_gmf_port_handle_t out_port = ESP_GMF_ELEMENT_GET(self)->out;
@@ -78,8 +95,7 @@ static esp_gmf_job_err_t video_cc_el_process(esp_gmf_element_handle_t self, void
     esp_gmf_payload_t *out_load = NULL;
     esp_gmf_job_err_t ret = ESP_GMF_JOB_ERR_OK;
     esp_gmf_err_io_t load_ret = ESP_GMF_IO_OK;
-    ret = video_el_acquire_payload(in_port, out_port, &in_load, &out_load, ESP_GMF_ELEMENT_GET(video_el)->in_attr.data_size,
-                                   ESP_GMF_ELEMENT_GET(video_el)->out_attr.data_size, bypass);
+    ret = video_el_acquire_payload(in_port, out_port, &in_load, &out_load, in_size, out_size, bypass);
     if (ret != ESP_GMF_JOB_ERR_OK) {
         goto __release;
     }
@@ -176,7 +192,10 @@ static inline esp_gmf_err_t esp_gmf_video_color_convert_get_cfg(esp_gmf_element_
     ESP_GMF_NULL_CHECK(TAG, self, return ESP_GMF_JOB_ERR_FAIL);
     esp_gmf_color_convert_hd_t *video_el = (esp_gmf_color_convert_hd_t *)self;
     // If IMGFX color converter opened, get it from it or-else get from object
-    if (video_el->hd) {
+    // A pending reconfiguration lives only in obj->cfg until process() applies it.
+    // The handle still holds the config of the last processed frame, so reading it here
+    // would write that older input geometry back over the pending one.
+    if (video_el->hd && !video_el->need_recfg) {
         esp_imgfx_err_t imgfx_ret = esp_imgfx_color_convert_get_cfg(video_el->hd, config);
         if (imgfx_ret != ESP_IMGFX_ERR_OK) {
             ESP_LOGE(TAG, "Get video effects color convert cfg failed, hd:%p, ret: %d", self, imgfx_ret);
@@ -246,7 +265,11 @@ static esp_gmf_err_t video_cc_el_received_event_handler(esp_gmf_event_pkt_t *evt
     esp_imgfx_color_convert_cfg_t *config = (esp_imgfx_color_convert_cfg_t *)OBJ_GET_CFG(self);
     ESP_GMF_NULL_CHECK(TAG, config, return ESP_GMF_ERR_FAIL);
     esp_gmf_color_convert_hd_t *video_el = (esp_gmf_color_convert_hd_t *)self;
+    // The report receiver is a writer of cfg/need_recfg like the setter: update them under
+    // the same element lock so a concurrent process()/setter cannot interleave with it.
+    esp_gmf_oal_mutex_lock(((esp_gmf_video_element_t *)self)->lock);
     GMF_VIDEO_UPDATE_CONFIG(config, info, video_el->need_recfg);
+    esp_gmf_oal_mutex_unlock(((esp_gmf_video_element_t *)self)->lock);
     ESP_LOGD(TAG, "RECV element info, from: %s-%p, next: %p, self: %s-%p, type: %x, state: %s, width: %d, height: %d, pixel format: %lx",
              OBJ_GET_TAG(el), el, esp_gmf_node_for_next((esp_gmf_node_t *)el), OBJ_GET_TAG(self), self, evt->type,
              esp_gmf_event_get_state_str(state), info->width, info->height, info->format_id);
@@ -272,13 +295,13 @@ esp_gmf_err_t esp_gmf_video_color_convert_init(esp_imgfx_color_convert_cfg_t *co
     esp_gmf_obj_t *obj = (esp_gmf_obj_t *)video_el;
     // Set element tag
     ret = esp_gmf_obj_set_tag(video_el, "vid_color_cvt");
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto __init_exit, "Failed set OBJ tag");
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto __init_exit_early, "Failed set OBJ tag");
     // Configure object callbacks
     obj->new_obj = video_cc_el_new;
     obj->del_obj = video_cc_el_delete;
     // Set element config
     esp_imgfx_color_convert_cfg_t *cfg = esp_gmf_oal_calloc(1, sizeof(esp_imgfx_color_convert_cfg_t));
-    ESP_GMF_MEM_VERIFY(TAG, cfg, {ret = ESP_GMF_ERR_MEMORY_LACK; goto __init_exit;}, "color convert configuration", sizeof(esp_imgfx_color_convert_cfg_t));
+    ESP_GMF_MEM_VERIFY(TAG, cfg, {ret = ESP_GMF_ERR_MEMORY_LACK; goto __init_exit_early;}, "color convert configuration", sizeof(esp_imgfx_color_convert_cfg_t));
     esp_gmf_obj_set_config(obj, cfg, sizeof(esp_imgfx_color_convert_cfg_t));
     if (config) {
         memcpy(cfg, config, sizeof(esp_imgfx_color_convert_cfg_t));
@@ -308,6 +331,17 @@ esp_gmf_err_t esp_gmf_video_color_convert_init(esp_imgfx_color_convert_cfg_t *co
     parent->base.ops.load_methods = video_cc_el_load_methods;
     *handle = (esp_gmf_obj_handle_t)video_el;
     ESP_LOGD(TAG, "Initialization, %s-%p", OBJ_GET_TAG(obj), obj);
+    return ret;
+__init_exit_early:
+    if (obj->tag) {
+        esp_gmf_oal_free((void *)obj->tag);
+        obj->tag = NULL;
+    }
+    if (obj->cfg) {
+        esp_gmf_oal_free(obj->cfg);
+        obj->cfg = NULL;
+    }
+    esp_gmf_oal_free(video_el);
     return ret;
 __init_exit:
     video_cc_el_delete(video_el);

@@ -12,8 +12,9 @@
 #include "gzip_miniz.h"
 #include "miniz_inflate.h"
 
-#define TAG              "GZIP_MINIZ"
-#define GZIP_HEADER_SIZE (10)
+#define TAG                "GZIP_MINIZ"
+#define GZIP_HEADER_SIZE   (10)
+#define GZIP_TRAILER_SIZE  (8)
 
 typedef struct {
     gzip_miniz_cfg_t cfg;
@@ -78,7 +79,6 @@ static int gzip_miniz_skip_head(gzip_miniz_t *zip, uint8_t *data, int size)
                 zip->head_filled++;
                 data++;
             }
-            zip->head_filled += size;
             return org_size;
         }
     }
@@ -187,6 +187,11 @@ int gzip_miniz_read(gzip_miniz_handle_t h, uint8_t *out, int out_size)
         size = zip->chunk_filled - zip->chunk_consumed;
         if (size) {
             int skip = gzip_miniz_skip_head(zip, data, size);
+            if (skip < 0) {
+                zip->unzip_error = true;
+                ESP_LOGE(TAG, "Wrong gzip header");
+                return -1;
+            }
             if (skip == 0) {
                 break;
             }
@@ -274,6 +279,10 @@ int gzip_miniz_deinit(gzip_miniz_handle_t h)
 int gzip_miniz_zip(const uint8_t *input, size_t input_size, uint8_t *out, int out_size)
 {
     int pos = 0;
+    if (out == NULL || out_size < GZIP_HEADER_SIZE + GZIP_TRAILER_SIZE) {
+        ESP_LOGE(TAG, "Output buffer too small for gzip header and trailer");
+        return -1;
+    }
     const uint8_t header[10] = {0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03};
     memcpy(out, header, 10);
     pos += 10;
@@ -288,15 +297,17 @@ int gzip_miniz_zip(const uint8_t *input, size_t input_size, uint8_t *out, int ou
     stream.avail_in = input_size;
     int ret;
     do {
+        // Keep room for the trailer
+        int avail = out_size - pos - GZIP_TRAILER_SIZE;
         stream.next_out = out + pos;
-        stream.avail_out = out_size - pos;
+        stream.avail_out = avail;
         ret = mz_deflate(&stream, MZ_FINISH);
         if (ret != MZ_OK && ret != MZ_STREAM_END) {
             ESP_LOGE(TAG, "Failed to deflate ret %d", ret);
             mz_deflateEnd(&stream);
             return -2;
         }
-        pos += (out_size - pos) - stream.avail_out;
+        pos += avail - stream.avail_out;
     } while (ret != MZ_STREAM_END);
     // Clean up compression stream
     mz_deflateEnd(&stream);

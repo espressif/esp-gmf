@@ -36,20 +36,6 @@ typedef struct {
 esp_gmf_err_t esp_gmf_video_dec_init(esp_gmf_video_dec_cfg_t *cfg, esp_gmf_element_handle_t *handle);
 
 /**
- * @brief  Get Video decoder output frame size
- *
- * @note  This API should only called after element running or `esp_gmf_video_dec_set_dst_format` is called
- *
- * @param[in]   handle      Video decoder element handle
- * @param[out]  frame_size  Output frame size to store
- *
- * @return
- *       - ESP_GMF_ERR_OK           Success
- *       - ESP_GMF_ERR_INVALID_ARG  Invalid configuration provided
- */
-esp_gmf_err_t esp_gmf_video_dec_get_out_size(esp_gmf_element_handle_t handle, uint32_t *frame_size);
-
-/**
  * @brief  Setting for video decoder destination format (e.g., YUV420P, RGB565LE)
  *
  * @note  This API should only called before element running

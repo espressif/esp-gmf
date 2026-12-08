@@ -222,11 +222,19 @@ esp_capture_err_t esp_capture_text_overlay_draw_text(esp_capture_overlay_if_t *h
             }
             x = info->x;
             dst = (uint16_t *)(text_overlay->frame.data) + (y * text_overlay->rgn.width + x);
+            if (*str == '\n') {
+                str++;
+            }
+            continue;
+        }
+        unsigned char ch = (unsigned char)*str;
+        // Font bitmap only has glyphs for ' ' to '~', skip other characters
+        if (ch < ' ' || ch > '~') {
             str++;
             continue;
         }
         pixel = dst;
-        uint16_t c_offset = (*str - ' ') * c_size;
+        uint32_t c_offset = (uint32_t)(ch - ' ') * c_size;
         const uint8_t *p_c = &font->bitmap[c_offset];
         uint16_t *cur = pixel;
         int x0 = 0;

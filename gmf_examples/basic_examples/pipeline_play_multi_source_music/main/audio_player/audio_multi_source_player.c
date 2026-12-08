@@ -280,7 +280,7 @@ audio_ms_player_err_t audio_multi_source_player_deinit(void)
 
 static audio_ms_player_err_t switch_audio_source(audio_source_t new_source)
 {
-    if (!g_audio_ctx.initialized) {
+    if (!g_audio_ctx.initialized || g_audio_ctx.main_pipeline == NULL) {
         return AUDIO_MS_PLAYER_ERR_NOT_INITIALIZED;
     }
 
@@ -295,13 +295,12 @@ static audio_ms_player_err_t switch_audio_source(audio_source_t new_source)
 
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
 
-    if (g_audio_ctx.current_state == AUDIO_STATE_PLAYING && g_audio_ctx.main_pipeline) {
+    // A paused pipeline still owns its worker task, so it must be stopped before reset and run as well
+    if ((g_audio_ctx.current_state == AUDIO_STATE_PLAYING || g_audio_ctx.current_state == AUDIO_STATE_PAUSED)) {
         esp_gmf_pipeline_stop(g_audio_ctx.main_pipeline);
     }
 
-    if (g_audio_ctx.main_pipeline) {
-        esp_gmf_pipeline_reset(g_audio_ctx.main_pipeline);
-    }
+    esp_gmf_pipeline_reset(g_audio_ctx.main_pipeline);
 
     esp_gmf_io_handle_t in_io = NULL;
     esp_gmf_pipeline_get_in(g_audio_ctx.main_pipeline, &in_io);
@@ -541,26 +540,41 @@ static audio_ms_player_err_t restore_original_playback(void)
             esp_gmf_pipeline_stop(g_audio_ctx.flash_pipeline);
         }
         esp_gmf_pipeline_reset(g_audio_ctx.flash_pipeline);
+        g_audio_ctx.flash_playing = false;
+    }
+    if (g_audio_ctx.saved_state != AUDIO_STATE_PLAYING) {
+        return AUDIO_MS_PLAYER_OK;
+    }
+    if (g_audio_ctx.main_pipeline == NULL) {
+        return AUDIO_MS_PLAYER_ERR_RESOURCE_FAIL;
     }
 
-    if (g_audio_ctx.saved_state == AUDIO_STATE_PLAYING) {
-        if (g_audio_ctx.main_pipeline && g_audio_ctx.current_source == g_audio_ctx.saved_source) {
-            ESP_LOGI(TAG, "Resuming original playback");
-            esp_gmf_element_handle_t fade_el = NULL;
-            esp_gmf_pipeline_get_el_by_name(g_audio_ctx.main_pipeline, "aud_fade", &fade_el);
-            if (fade_el) {
-                esp_gmf_fade_reset_weight(fade_el);
-            }
-            esp_gmf_pipeline_resume(g_audio_ctx.main_pipeline);
+    if (g_audio_ctx.current_source == g_audio_ctx.saved_source) {
+        ESP_LOGI(TAG, "Resuming original playback");
+        esp_gmf_element_handle_t fade_el = NULL;
+        esp_gmf_pipeline_get_el_by_name(g_audio_ctx.main_pipeline, "aud_fade", &fade_el);
+        if (fade_el) {
+            esp_gmf_fade_reset_weight(fade_el);
+        }
+        // Resume fails when the main pipeline is no longer paused (e.g. stopped during the tone),
+        // so only report PLAYING when it really resumed
+        esp_gmf_err_t ret = esp_gmf_pipeline_resume(g_audio_ctx.main_pipeline);
+        if (ret == ESP_GMF_ERR_OK) {
             g_audio_ctx.current_state = AUDIO_STATE_PLAYING;
         } else {
-            ESP_LOGI(TAG, "Switching back to original source and starting playback");
+            ESP_LOGW(TAG, "Failed to resume original playback: %d", ret);
+        }
+    } else {
+        ESP_LOGI(TAG, "Switching back to original source and starting playback");
+        audio_ms_player_err_t ret = switch_audio_source(g_audio_ctx.saved_source);
+
+        if (ret == AUDIO_MS_PLAYER_OK) {
             g_audio_ctx.current_source = g_audio_ctx.saved_source;
-            switch_audio_source(g_audio_ctx.saved_source);
+        } else {
+            ESP_LOGE(TAG, "Failed to switch back to original source: %d", ret);
+            return ret;
         }
     }
-
-    g_audio_ctx.flash_playing = false;
     return AUDIO_MS_PLAYER_OK;
 }
 

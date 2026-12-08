@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <inttypes.h>
 #include "esp_log.h"
 #include "esp_cpu.h"
 #include "esp_asrc.h"
@@ -127,6 +128,7 @@ void app_main(void)
         uint32_t out_bytes = actual_out_samples * out_sample_bytes;
         asrc_write_data(&write_ctx, out_buf, out_bytes);
     }
+    ESP_LOGI(TAG, "ASRC process finished, total output bytes: %" PRIu32, write_ctx.total_size);
 cleanup:
     if (in_buf) {
         free(in_buf);
@@ -137,5 +139,4 @@ cleanup:
     if (asrc_handle) {
         esp_asrc_close(asrc_handle);
     }
-    ESP_LOGI(TAG, "ASRC process finished");
 }

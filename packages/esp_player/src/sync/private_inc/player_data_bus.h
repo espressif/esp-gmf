@@ -47,11 +47,20 @@ esp_gmf_err_t player_data_bus_set_lazy_block(player_data_bus_t *bus, uint32_t it
 /**
  * @brief  Create or grow the inner block bus so one slot is at least `item_size` bytes
  *
- * @note  Grow only while the bus is empty: in-flight frames still reference the old
- *        slots, so a non-empty bus returns ESP_GMF_ERR_INVALID_STATE. Growing frees the
- *        old block first, so on failure the bus is left with no block.
+ * @note  Grow only while the bus is empty and has no active readers: in-flight frames
+ *        still reference the old slots, so a non-empty bus or one with active readers
+ *        returns ESP_GMF_ERR_INVALID_STATE. The new block bus is allocated before the
+ *        old block bus is freed, so on allocation failure the previous bus remains intact.
  */
 esp_gmf_err_t player_data_bus_ensure_block(player_data_bus_t *bus, uint32_t item_size);
+
+/**
+ * @brief  Ensure the inner byte ringbuffer is at least `min_size` bytes when idle
+ *
+ * @note  Replaces `bus->inner` only when `cur_size < min_size`, `active_readers == 0`,
+ *        and `filled == 0`. Returns ESP_GMF_ERR_INVALID_STATE if data or readers are active.
+ */
+esp_gmf_err_t player_data_bus_ensure_ringbuf(player_data_bus_t *bus, uint32_t min_size);
 
 /** @brief Return the underlying GMF data bus handle (NULL if not allocated yet). */
 esp_gmf_db_handle_t player_data_bus_inner(player_data_bus_t *bus);

@@ -129,11 +129,10 @@ __retry:
         asrc_cfg.dest_info.bits_per_sample = (bpc_last || use_hw) ? 16 : dest_info->bits_per_sample;
         asrc_el[idx].asrc_ops = asrc_sw_get_bit_cvt_ops();
         ret = asrc_create_module(&asrc_cfg, &asrc_el[idx++]);
-        ASRC_RET_CHECK(ret, return ret);
+        ASRC_RET_CHECK(ret, goto __fail);
     }
     if (use_hw) {
-        asrc_cfg.dest_info.channel = hw_caps->ch_cvt_caps(&asrc_cfg.src_info, dest_info->channel, asrc_cfg.weight, asrc_cfg.weight_len) ?
-                                     dest_info->channel : asrc_cfg.src_info.channel;
+        asrc_cfg.dest_info.channel = hw_caps->ch_cvt_caps(&asrc_cfg.src_info, dest_info->channel, asrc_cfg.weight, asrc_cfg.weight_len) ? dest_info->channel : asrc_cfg.src_info.channel;
         asrc_cfg.dest_info.sample_rate = dest_info->sample_rate;
         asrc_el[idx].asrc_ops = asrc_hw_get_ops();
         ret = asrc_create_module(&asrc_cfg, &asrc_el[idx]);
@@ -151,42 +150,46 @@ __retry:
         asrc_cfg.dest_info.channel = dest_info->channel;
         asrc_el[idx].asrc_ops = asrc_sw_get_ch_cvt_ops();
         ret = asrc_create_module(&asrc_cfg, &asrc_el[idx++]);
-        ASRC_RET_CHECK(ret, return ret);
+        ASRC_RET_CHECK(ret, goto __fail);
     }
     if (asrc_cfg.src_info.bits_per_sample > dest_info->bits_per_sample && !bpc_last && !bpc_first) {
         asrc_cfg.dest_info.bits_per_sample = dest_info->bits_per_sample;
         asrc_el[idx].asrc_ops = asrc_sw_get_bit_cvt_ops();
         ret = asrc_create_module(&asrc_cfg, &asrc_el[idx++]);
-        ASRC_RET_CHECK(ret, return ret);
+        ASRC_RET_CHECK(ret, goto __fail);
     }
     // If module is increase data, then process sequence is src -> bpc -> chc
     if (dest_info->sample_rate != asrc_cfg.src_info.sample_rate) {
         asrc_cfg.dest_info.sample_rate = dest_info->sample_rate;
         asrc_el[idx].asrc_ops = asrc_sw_get_rate_cvt_ops();
         ret = asrc_create_module(&asrc_cfg, &asrc_el[idx++]);
-        ASRC_RET_CHECK(ret, return ret);
+        ASRC_RET_CHECK(ret, goto __fail);
     }
     if (dest_info->bits_per_sample > asrc_cfg.src_info.bits_per_sample && !bpc_last && !bpc_first) {
         asrc_cfg.dest_info.bits_per_sample = dest_info->bits_per_sample;
         asrc_el[idx].asrc_ops = asrc_sw_get_bit_cvt_ops();
         ret = asrc_create_module(&asrc_cfg, &asrc_el[idx++]);
-        ASRC_RET_CHECK(ret, return ret);
+        ASRC_RET_CHECK(ret, goto __fail);
     }
     if (dest_info->channel > asrc_cfg.src_info.channel) {
         asrc_cfg.dest_info.channel = dest_info->channel;
         asrc_el[idx].asrc_ops = asrc_sw_get_ch_cvt_ops();
         ret = asrc_create_module(&asrc_cfg, &asrc_el[idx++]);
-        ASRC_RET_CHECK(ret, return ret);
+        ASRC_RET_CHECK(ret, goto __fail);
     }
     // If bpc last, then bpc last
     if (bpc_last) {
         asrc_cfg.dest_info.bits_per_sample = dest_info->bits_per_sample;
         asrc_el[idx].asrc_ops = asrc_sw_get_bit_cvt_ops();
         ret = asrc_create_module(&asrc_cfg, &asrc_el[idx++]);
-        ASRC_RET_CHECK(ret, return ret);
+        ASRC_RET_CHECK(ret, goto __fail);
     }
     *module_cnt = idx;
     return ESP_ASRC_ERR_OK;
+__fail:
+    // idx already counts the module that failed to open; report only the opened ones so the caller closes them
+    *module_cnt = idx - 1;
+    return ret;
 }
 
 static inline asrc_buf_t *asrc_get_avail_load_buf(asrc_buf_t *load_store, uint32_t acquire_len)
@@ -197,6 +200,7 @@ static inline asrc_buf_t *asrc_get_avail_load_buf(asrc_buf_t *load_store, uint32
                 if (load_store[i].buf != NULL) {
                     asrc_free(load_store[i].buf);
                     load_store[i].buf = NULL;
+                    load_store[i].buf_len = 0;
                 }
                 uint32_t allocated_size = 0;
                 esp_asrc_buffer_alignment_t al = {0};

@@ -200,54 +200,84 @@ static void get_default_frame_size(audio_src_t *audio_src)
     audio_src->audio_frame_size = audio_src->audio_frame_samples * audio_src->aud_info.channels * audio_src->aud_info.bits / 8;
 }
 
+static esp_gmf_job_err_t audio_src_el_close(esp_gmf_audio_element_handle_t self, void *para);
+
 static esp_gmf_job_err_t audio_src_el_open(esp_gmf_audio_element_handle_t self, void *para)
 {
     audio_src_t *audio_src = (audio_src_t *)self;
-    if (audio_src->audio_src_if == NULL) {
-        capture_aud_src_el_cfg_t *cfg = (capture_aud_src_el_cfg_t *)OBJ_GET_CFG(self);
-        if (cfg == NULL || cfg->asrc_if == NULL) {
-            ESP_LOGE(TAG, "Invalid audio src config");
-            return ESP_GMF_JOB_ERR_FAIL;
+    esp_gmf_job_err_t job_ret = ESP_GMF_JOB_ERR_OK;
+    do {
+        if (audio_src->audio_src_if == NULL) {
+            capture_aud_src_el_cfg_t *cfg = (capture_aud_src_el_cfg_t *)OBJ_GET_CFG(self);
+            if (cfg == NULL || cfg->asrc_if == NULL) {
+                ESP_LOGE(TAG, "Invalid audio src config");
+                job_ret = ESP_GMF_JOB_ERR_FAIL;
+                break;
+            }
+            audio_src->audio_src_if = cfg->asrc_if;
         }
-        audio_src->audio_src_if = cfg->asrc_if;
-    }
-    if (audio_src->audio_src_q == NULL) {
-        if (audio_src->audio_frame_size == 0) {
-            get_default_frame_size(audio_src);
-        }
-        uint32_t queue_size = (audio_src->audio_frame_size + 32) * 3;
-        audio_src->audio_src_q = esp_gmf_data_queue_create(queue_size);
         if (audio_src->audio_src_q == NULL) {
-            ESP_LOGE(TAG, "Fail to allocate audio src queue");
-            return ESP_GMF_JOB_ERR_FAIL;
+            if (audio_src->audio_frame_size == 0) {
+                get_default_frame_size(audio_src);
+            }
+            uint32_t queue_size = (audio_src->audio_frame_size + 32) * 3;
+            audio_src->audio_src_q = esp_gmf_data_queue_create(queue_size);
+            if (audio_src->audio_src_q == NULL) {
+                ESP_LOGE(TAG, "Fail to allocate audio src queue");
+                job_ret = ESP_GMF_JOB_ERR_FAIL;
+                break;
+            }
         }
-    }
-    if (audio_src->audio_info_q == NULL) {
-        audio_src->audio_info_q = msg_q_create(10, sizeof(uint8_t *));
         if (audio_src->audio_info_q == NULL) {
-            ESP_LOGE(TAG, "Fail to allocate audio info queue");
-            return ESP_GMF_JOB_ERR_FAIL;
+            audio_src->audio_info_q = msg_q_create(10, sizeof(uint8_t *));
+            if (audio_src->audio_info_q == NULL) {
+                ESP_LOGE(TAG, "Fail to allocate audio info queue");
+                job_ret = ESP_GMF_JOB_ERR_FAIL;
+                break;
+            }
         }
-    }
-    CAPTURE_PERF_MON(0, "Audio Src Start", {audio_src->audio_src_if->start(audio_src->audio_src_if);
-    });
-    audio_src->frame_reached = false;
-    audio_src->aborted = false;
-    if (audio_src->sync_read) {
-        audio_src->fetching_audio = false;
-    } else {
-        audio_src->fetching_audio = true;
-        capture_thread_handle_t handle;
-        capture_event_group_create(&audio_src->event_group);
-        int ret = capture_thread_create_from_scheduler(&handle, "AUD_SRC", audio_src_thread, audio_src);
-        if (ret != 0) {
+        if (audio_src->is_open == false) {
+            ESP_LOGE(TAG, "Audio src must negotiate before start");
+            job_ret = ESP_GMF_JOB_ERR_FAIL;
+            break;
+        }
+        int ret = 0;
+        CAPTURE_PERF_MON(0, "Audio Src Start", {ret = audio_src->audio_src_if->start(audio_src->audio_src_if);
+        });
+        if (ret != ESP_CAPTURE_ERR_OK) {
+            ESP_LOGE(TAG, "Failed to start audio src, ret:%d", ret);
+            job_ret = ESP_GMF_JOB_ERR_FAIL;
+            break;
+        }
+        audio_src->frame_reached = false;
+        audio_src->aborted = false;
+        if (audio_src->sync_read) {
             audio_src->fetching_audio = false;
-            ESP_LOGE(TAG, "Failed to create audio src thread");
-            return ESP_GMF_JOB_ERR_FAIL;
+        } else {
+            audio_src->fetching_audio = true;
+            capture_thread_handle_t handle;
+            capture_event_group_create(&audio_src->event_group);
+            if (audio_src->event_group == NULL) {
+                audio_src->fetching_audio = false;
+                ESP_LOGE(TAG, "Failed to create audio src event group");
+                job_ret = ESP_GMF_JOB_ERR_FAIL;
+                break;
+            }
+            ret = capture_thread_create_from_scheduler(&handle, "AUD_SRC", audio_src_thread, audio_src);
+            if (ret != 0) {
+                // The thread never started, so close must not wait for it.
+                audio_src->fetching_audio = false;
+                ESP_LOGE(TAG, "Failed to create audio src thread");
+                job_ret = ESP_GMF_JOB_ERR_FAIL;
+                break;
+            }
         }
+        esp_gmf_element_notify_snd_info(self, &audio_src->aud_info);
+    } while (0);
+    if (job_ret != ESP_GMF_JOB_ERR_OK) {
+        audio_src_el_close(self, para);
     }
-    esp_gmf_element_notify_snd_info(self, &audio_src->aud_info);
-    return ESP_GMF_JOB_ERR_OK;
+    return job_ret;
 }
 
 static esp_gmf_job_err_t audio_src_el_process(esp_gmf_audio_element_handle_t self, void *para)
@@ -312,7 +342,7 @@ static esp_gmf_job_err_t audio_src_el_close(esp_gmf_audio_element_handle_t self,
     if (audio_src->fetching_audio) {
         audio_src->fetching_audio = false;
         esp_gmf_data_queue_consume_all(audio_src->audio_src_q);
-        capture_event_group_wait_bits(audio_src->event_group, EVENT_GROUP_AUDIO_SRC_EXITED, 1000);
+        CAPTURE_CHECK_WAIT_EVENT_GROUP(audio_src->event_group, EVENT_GROUP_AUDIO_SRC_EXITED, 1000, "audio source exited");
         capture_event_group_clr_bits(audio_src->event_group, EVENT_GROUP_AUDIO_SRC_EXITED);
     } else if (audio_src->sync_read && audio_src->audio_src_q) {
         esp_gmf_data_queue_consume_all(audio_src->audio_src_q);
@@ -332,7 +362,7 @@ static esp_gmf_job_err_t audio_src_el_close(esp_gmf_audio_element_handle_t self,
         capture_event_group_destroy(audio_src->event_group);
         audio_src->event_group = NULL;
     }
-    if (audio_src->audio_src_if) {
+    if (audio_src->audio_src_if && audio_src->is_open) {
         audio_src->audio_src_if->stop(audio_src->audio_src_if);
         audio_src->audio_src_if->close(audio_src->audio_src_if);
         audio_src->is_open = false;
@@ -394,7 +424,7 @@ esp_gmf_err_t capture_audio_src_el_init(capture_aud_src_el_cfg_t *cfg, esp_gmf_e
         capture_aud_src_el_cfg_t *src_cfg = esp_gmf_oal_calloc(1, sizeof(capture_aud_src_el_cfg_t));
         ESP_GMF_MEM_CHECK(TAG, src_cfg, {goto ASRC_FAIL;});
         *src_cfg = *cfg;
-        esp_gmf_obj_set_config(obj, cfg, sizeof(capture_aud_src_el_cfg_t));
+        esp_gmf_obj_set_config(obj, src_cfg, sizeof(capture_aud_src_el_cfg_t));
     }
     ret = esp_gmf_obj_set_tag(obj, "aud_src");
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto ASRC_FAIL, "Failed set OBJ tag");
@@ -496,8 +526,13 @@ esp_gmf_err_t capture_audio_src_el_negotiate(esp_gmf_element_handle_t self, esp_
         return ESP_GMF_ERR_INVALID_STATE;
     }
     if (audio_src->is_open == false) {
-        CAPTURE_PERF_MON(0, "Audio Src Open", {audio_src->audio_src_if->open(audio_src->audio_src_if);
+        int ret = 0;
+        CAPTURE_PERF_MON(0, "Audio Src Open", {ret = audio_src->audio_src_if->open(audio_src->audio_src_if);
         });
+        if (ret != ESP_CAPTURE_ERR_OK) {
+            ESP_LOGE(TAG, "Failed to open audio src, ret:%d", ret);
+            return ESP_GMF_ERR_FAIL;
+        }
         audio_src->is_open = true;
     }
     int ret = audio_src->audio_src_if->negotiate_caps(audio_src->audio_src_if, nego_info, out_info);

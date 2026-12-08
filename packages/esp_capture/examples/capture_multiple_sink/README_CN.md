@@ -229,7 +229,7 @@ Sink 通过 `main/settings.h` 中的 `CAPTURE_SINKS_SETTINGS` 配置。
 
 ### Sink setup 失败 / static assert
 
-- 减少 `CAPTURE_SINKS_SETTINGS` 中的 sink 数量，或增大 `CONFIG_ESP_CAPTURE_MAX_SINK_NUM`
+- 增大 `CONFIG_ESP_CAPTURE_MAX_SINK_NUM`
 - 确认请求的格式被板级编码器 / PPA 路径支持
 
 ### 帧校验失败（`bad` 计数增加）

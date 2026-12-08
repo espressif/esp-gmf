@@ -82,6 +82,16 @@ static bool player_extractor_has_output_stream(const esp_player_extractor_t *ext
     return false;
 }
 
+static bool player_extractor_is_stopping(esp_gmf_element_handle_t self)
+{
+    esp_extractor_config_t *cfg = (esp_extractor_config_t *)OBJ_GET_CFG(self);
+    if (cfg == NULL || cfg->in_ctx == NULL) {
+        return false;
+    }
+    const esp_player_stream_t *stream = (const esp_player_stream_t *)cfg->in_ctx;
+    return stream->is_stop;
+}
+
 static bool player_extractor_should_hold_for_audio(esp_player_extractor_t *extractor,
                                                    esp_gmf_element_handle_t self)
 {
@@ -96,7 +106,7 @@ static bool player_extractor_should_hold_for_audio(esp_player_extractor_t *extra
         return false;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)cfg->in_ctx;
-    if (stream->is_seeking || stream->_is_stop) {
+    if (stream->is_seeking || stream->is_stop) {
         return false;
     }
     if (stream->buffer_ctrl != NULL
@@ -257,6 +267,7 @@ static esp_gmf_job_err_t player_extractor_ops_close(esp_gmf_element_handle_t sel
 {
     esp_player_extractor_t *extractor = (esp_player_extractor_t *)self;
     extractor->is_parsed = false;
+    extractor->seek_pos_ms = 0;
     return ESP_GMF_JOB_ERR_OK;
 }
 
@@ -269,9 +280,17 @@ static esp_gmf_job_err_t player_extractor_process(esp_gmf_element_handle_t self,
     esp_gmf_port_handle_t out_port = NULL;
     esp_gmf_payload_t *out_load = NULL;
 
+    if (player_extractor_is_stopping(self)) {
+        return ESP_GMF_JOB_ERR_ABORT;
+    }
+
     if (extractor->is_parsed == false) {
         extractor_ret = esp_extractor_parse_stream(extractor->extractor_handle);
         if (extractor_ret != ESP_EXTRACTOR_ERR_OK) {
+            if (extractor_ret == ESP_EXTRACTOR_ERR_ABORTED || player_extractor_is_stopping(self)) {
+                ESP_LOGD(TAG, "Parse stream aborted, ret: %d", extractor_ret);
+                return ESP_GMF_JOB_ERR_ABORT;
+            }
             ESP_LOGE(TAG, "Parse stream error, ret: %d", extractor_ret);
             return ESP_GMF_JOB_ERR_FAIL;
         }
@@ -305,8 +324,10 @@ static esp_gmf_job_err_t player_extractor_process(esp_gmf_element_handle_t self,
         }
         extractor->is_parsed = true;
         player_extractor_finalize_id3(self);
-        if (extractor->seek_pos_ms != 0) {
-            if (player_extractor_seek(self, extractor->seek_pos_ms) != ESP_GMF_ERR_OK) {
+        uint64_t seek_pos_ms = extractor->seek_pos_ms;
+        if (seek_pos_ms != 0) {
+            extractor->seek_pos_ms = 0;
+            if (player_extractor_seek(self, seek_pos_ms) != ESP_GMF_ERR_OK) {
                 return ESP_GMF_JOB_ERR_FAIL;
             }
         }
@@ -364,6 +385,10 @@ static esp_gmf_job_err_t player_extractor_process(esp_gmf_element_handle_t self,
         return ESP_GMF_JOB_ERR_CONTINUE;
     }
 
+    if (player_extractor_is_stopping(self)) {
+        return ESP_GMF_JOB_ERR_ABORT;
+    }
+
     // read frame
     esp_extractor_frame_info_t frame_info = {0};
     extractor_ret = esp_extractor_read_frame(extractor->extractor_handle, &frame_info);
@@ -381,6 +406,10 @@ static esp_gmf_job_err_t player_extractor_process(esp_gmf_element_handle_t self,
         return ESP_GMF_JOB_ERR_CONTINUE;
     }
     if (extractor_ret != ESP_EXTRACTOR_ERR_OK && extractor_ret != ESP_EXTRACTOR_ERR_EOS) {
+        if (player_extractor_is_stopping(self)) {
+            ESP_LOGD(TAG, "Read frame aborted on stop, ret: %d", extractor_ret);
+            return ESP_GMF_JOB_ERR_ABORT;
+        }
         ESP_LOGE(TAG, "Read frame error, ret: %d", extractor_ret);
         return ESP_GMF_JOB_ERR_FAIL;
     }
@@ -501,11 +530,6 @@ static esp_gmf_err_t player_extractor_destroy(esp_gmf_element_handle_t self)
         return ESP_GMF_ERR_INVALID_ARG;
     }
     ESP_LOGD(TAG, "Destroyed, %p", self);
-    void *cfg = OBJ_GET_CFG(self);
-    if (cfg) {
-        esp_gmf_oal_free(cfg);
-    }
-
     bool close_failed = false;
     esp_player_extractor_t *extractor = (esp_player_extractor_t *)self;
     if (extractor->extractor_handle) {
@@ -515,6 +539,11 @@ static esp_gmf_err_t player_extractor_destroy(esp_gmf_element_handle_t self)
             close_failed = true;
         }
         extractor->extractor_handle = NULL;
+    }
+    /* Free cfg after esp_extractor_close() in case close references config fields. */
+    void *cfg = OBJ_GET_CFG(self);
+    if (cfg) {
+        esp_gmf_oal_free(cfg);
     }
     esp_gmf_element_deinit(self);
     esp_gmf_oal_free(self);
@@ -578,16 +607,16 @@ esp_gmf_err_t player_extractor_seek(esp_gmf_element_handle_t handle, uint64_t ti
 {
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG;);
     esp_player_extractor_t *extractor = (esp_player_extractor_t *)handle;
-    if (extractor->extractor_handle == NULL) {
-        /* Seeking a run that has not started belongs to player_extractor_set_start_pos(). */
-        ESP_LOGI(TAG, "Extractor handle not initialized, line: %d", __LINE__);
-        return ESP_GMF_ERR_INVALID_ARG;
-    }
     /* A demuxer that has not parsed its stream yet rejects seeking; let the process job
      * apply the target once the parse completes. */
     if (extractor->is_parsed == false) {
         extractor->seek_pos_ms = time_pos;
         return ESP_GMF_ERR_OK;
+    }
+    if (extractor->extractor_handle == NULL) {
+        /* Seeking a run that has not started belongs to player_extractor_set_start_pos(). */
+        ESP_LOGI(TAG, "Extractor handle not initialized, line: %d", __LINE__);
+        return ESP_GMF_ERR_INVALID_ARG;
     }
     /* The underlying esp_extractor_seek only accepts uint32_t ms (~49 days); this
      * truncation is safe for any realistic media asset. */
@@ -646,7 +675,7 @@ esp_gmf_err_t player_extractor_get_stream_num(esp_gmf_element_handle_t handle, e
         }
         return ESP_GMF_ERR_OK;
     }
-    ESP_LOGI(TAG, "Extractor handle not initialized, line: %d", __LINE__);
+    ESP_LOGD(TAG, "Extractor handle not initialized, line: %d", __LINE__);
     return ESP_GMF_ERR_INVALID_ARG;
 }
 
@@ -690,13 +719,13 @@ esp_gmf_err_t player_extractor_get_stream_info(esp_gmf_element_handle_t handle, 
     if (extractor->extractor_handle) {
         if (type == ESP_EXTRACTOR_STREAM_TYPE_AUDIO) {
             if (stream_idx >= extractor->audio_stream_num) {
-                ESP_LOGE(TAG, "Stream index out of range, line: %d", __LINE__);
-                return ESP_GMF_ERR_FAIL;
+                ESP_LOGD(TAG, "Stream index out of range, line: %d", __LINE__);
+                return ESP_GMF_ERR_NOT_FOUND;
             }
         } else if (type == ESP_EXTRACTOR_STREAM_TYPE_VIDEO) {
             if (stream_idx >= extractor->video_stream_num) {
-                ESP_LOGE(TAG, "Stream index out of range, line: %d", __LINE__);
-                return ESP_GMF_ERR_FAIL;
+                ESP_LOGD(TAG, "Stream index out of range, line: %d", __LINE__);
+                return ESP_GMF_ERR_NOT_FOUND;
             }
         } else {
             ESP_LOGE(TAG, "Invalid stream type: %d", type);
@@ -709,7 +738,7 @@ esp_gmf_err_t player_extractor_get_stream_info(esp_gmf_element_handle_t handle, 
         }
         return ESP_GMF_ERR_OK;
     }
-    ESP_LOGI(TAG, "Extractor handle not initialized, line: %d", __LINE__);
+    ESP_LOGD(TAG, "Extractor handle not initialized, line: %d", __LINE__);
     return ESP_GMF_ERR_INVALID_ARG;
 }
 
@@ -766,7 +795,7 @@ esp_gmf_err_t player_extractor_track_active(esp_gmf_element_handle_t handle, esp
     ESP_GMF_NULL_CHECK(TAG, stream_idx, return ESP_GMF_ERR_INVALID_ARG;);
     esp_player_extractor_t *extractor = (esp_player_extractor_t *)handle;
     if (extractor->extractor_handle == NULL) {
-        ESP_LOGI(TAG, "Extractor handle not initialized, line: %d", __LINE__);
+        ESP_LOGD(TAG, "Extractor handle not initialized, line: %d", __LINE__);
         return ESP_GMF_ERR_FAIL;
     }
     if (type == ESP_EXTRACTOR_STREAM_TYPE_AUDIO) {

@@ -48,12 +48,11 @@ int get_assets_path(const char *filename, char *buffer, size_t buffer_size)
     if (render_dir == NULL) {
         return -1;
     }
-    int file_len = strlen(filename);
-    int len = (render_dir - buffer) + sizeof("esp_video_render") + sizeof("assets") + file_len;
-    if (len + 1 > buffer_size) {
+    size_t prefix_len = (size_t)(render_dir - buffer) + strlen("esp_video_render");
+    size_t remain = buffer_size - prefix_len;
+    int len = snprintf(buffer + prefix_len, remain, "/assets/%s", filename);
+    if (len < 0 || (size_t)len >= remain) {
         return -1;
     }
-    render_dir += sizeof("esp_video_render");
-    snprintf(render_dir, buffer_size - (render_dir - buffer), "/assets/%s", filename);
     return 0;
 }

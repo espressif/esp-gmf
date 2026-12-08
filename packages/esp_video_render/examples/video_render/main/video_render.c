@@ -381,6 +381,11 @@ static int run_dual_video_threads(const char *thread_names[2], int stack_size,
                                   uint32_t play_time_ms, player_t players[2])
 {
     int ret = 0;
+    // Players without a decode thread count as exited
+    for (int i = 0; i < 2; i++) {
+        players[i].running = false;
+        players[i].exited = true;
+    }
     for (int i = 0; i < 2; i++) {
         players[i].running = true;
         players[i].exited = false;
@@ -388,9 +393,9 @@ static int run_dual_video_threads(const char *thread_names[2], int stack_size,
         ret = esp_gmf_oal_thread_create(NULL, thread_names[i],
                                         decode_thread_func, &players[i],
                                         stack_size, 5, true, i % 2);
-        players[i].running &= (ret == ESP_GMF_ERR_OK);
-        players[i].exited = !players[i].running;
         if (ret != ESP_GMF_ERR_OK) {
+            players[i].running = false;
+            players[i].exited = true;
             ESP_LOGE(TAG, "Failed to create decode thread %s ret %d", thread_names[i], ret);
             break;
         }
@@ -402,18 +407,14 @@ static int run_dual_video_threads(const char *thread_names[2], int stack_size,
     for (int i = 0; i < 2; i++) {
         players[i].running = false;
     }
-    // Wait for threads to exit
-    int stop_timeout = 10;
-    while (stop_timeout > 0) {
-        if (players[0].exited && players[1].exited) {
-            break;
-        }
+    // Wait for threads to exit, caller frees player resources only after both threads exited
+    int wait_count = 0;
+    while (!(players[0].exited && players[1].exited)) {
         simple_delay_ms(100);
-        stop_timeout--;
-    }
-    if (stop_timeout == 0) {
-        ESP_LOGE(TAG, "Failed to stop threads");
-        ret = -1;
+        wait_count++;
+        if (wait_count % 10 == 0) {
+            ESP_LOGW(TAG, "Still waiting for decode threads to exit (%d ms)", wait_count * 100);
+        }
     }
     return ret;
 }

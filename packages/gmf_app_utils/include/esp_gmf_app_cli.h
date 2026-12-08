@@ -72,6 +72,13 @@ typedef void (*console_cmds_register)(void);
  */
 esp_err_t esp_gmf_app_cli_init(const char *prompt, console_cmds_register cmds);
 
+/**
+ * @brief  Deinitialize the Command Line Interface (CLI)
+ *         This function deinitializes the CLI system and releases the resources
+ *         It stops the REPL and deletes the console instance
+ */
+void esp_gmf_app_cli_deinit(void);
+
 #ifdef __cplusplus
 }
 #endif  /* __cplusplus */

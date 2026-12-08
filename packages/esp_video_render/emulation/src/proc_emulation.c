@@ -221,3 +221,11 @@ int esp_gmf_video_param_set_dst_resolution(esp_gmf_element_handle_t element, con
     el->dst_dirty = true;
     return 0;
 }
+
+int esp_gmf_video_param_set_rotate_angle(esp_gmf_element_handle_t element, uint16_t degree)
+{
+    (void)element;
+    (void)degree;
+    // Pass-through processor exposes no rotate element, so rotation is not supported
+    return -1;
+}

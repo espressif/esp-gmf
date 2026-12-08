@@ -40,6 +40,7 @@ typedef struct song_render {
     TaskHandle_t               render_task;
     piano_note_t               realtime_note;
     piano_octave_t             realtime_oct;
+    piano_note_t               released_note;
     uint32_t                   press_time;
     uint32_t                   release_time;
     uint8_t                    realtime_track;
@@ -62,7 +63,7 @@ static const piano_tone_cfg_t default_piano_cfg = {
 static void song_render_task(void *arg)
 {
     song_render_t *render = (song_render_t *)arg;
-    const uint32_t chunk_duration_ms = 20; // Process in 20ms chunks
+    const uint32_t chunk_duration_ms = 20;  // Process in 20ms chunks
     uint32_t pcm_size = (render->cfg.sample_rate * chunk_duration_ms / 1000) * render->cfg.channels * 2;
     ESP_LOGI(TAG, "Song render task started with %" PRIu32 " ms chunks", chunk_duration_ms);
     uint32_t total_duration = song_render_get_duration((song_render_handle_t)render);
@@ -80,6 +81,7 @@ static void song_render_task(void *arg)
             render->press_time = 0;
             render->release_time = 0;
             render->realtime_note = NOTE_COUNT;
+            render->released_note = NOTE_COUNT;
         }
         // Process each track independently and send continuous data to each stream
         for (int track_idx = 0; track_idx < MAX_TRACKS; track_idx++) {
@@ -104,14 +106,14 @@ static void song_render_task(void *arg)
                 if (current_time >= note_start && current_time < note_end && render->mute == false) {
                     int note_elapsed = current_time - note_start;
                     // Generate the note starting from the current time position
-                    int samples = piano_tone_gen_note_from_offset(
+                    int gen_bytes = piano_tone_gen_note_from_offset(
                         render->tone_gen, track->notes[note_idx], track->octaves[note_idx], chunk_duration_ms,
                         (int16_t *)pcm_buffer, pcm_size, note_elapsed, track->durations[note_idx]);
-                    if (samples > 0) {
-                        ESP_LOGD(TAG, "Track %d:%d gen note %s%d at %" PRIu32 "ms (%d-%d), samples=%d", track->track_id,
+                    if (gen_bytes > 0) {
+                        ESP_LOGD(TAG, "Track %d:%d gen note %s%d at %" PRIu32 "ms (%d-%d), bytes=%d", track->track_id,
                                  track->current_note, piano_get_note_name(track->notes[note_idx]),
                                  track->octaves[note_idx], current_time, note_elapsed, track->durations[note_idx],
-                                 samples);
+                                 gen_bytes);
                     }
                 }
                 break;
@@ -124,34 +126,38 @@ static void song_render_task(void *arg)
         if (render->realtime_track) {
             esp_audio_render_stream_handle_t real_stream = NULL;
             esp_audio_render_stream_get(render->audio_render, ESP_AUDIO_RENDER_STREAM_ID(render->realtime_track), &real_stream);
-            bool need_send = false;
+            int need_send = 0;
+            memset(pcm_buffer, 0, pcm_size);
             if (render->realtime_note != NOTE_COUNT) {
                 if (current_time >= render->press_time) {
-                    piano_tone_gen_note_from_offset(
+                    need_send = piano_tone_gen_note_from_offset(
                         render->tone_gen, render->realtime_note, render->realtime_oct, chunk_duration_ms,
                         (int16_t *)pcm_buffer, pcm_size, current_time - render->press_time, 0xFFFF);
-                    need_send = true;
                 }
             } else {
-                if (render->realtime_active &&
+                if (render->realtime_active && render->released_note != NOTE_COUNT &&
                     current_time >= render->press_time && current_time < render->release_time + 50) {
-                    uint16_t duration = render->release_time + 50 - current_time;
-                    piano_tone_gen_note_from_offset(
-                        render->tone_gen, render->realtime_note, render->realtime_oct, chunk_duration_ms,
+                    // Full note duration counts from press time, release tail lasts 50ms after release.
+                    // Keep it in 32 bits so a hold longer than 65.5s does not wrap the envelope length.
+                    uint32_t duration = render->release_time + 50 - render->press_time;
+                    need_send = piano_tone_gen_note_from_offset(
+                        render->tone_gen, render->released_note, render->realtime_oct, chunk_duration_ms,
                         (int16_t *)pcm_buffer, pcm_size, current_time - render->press_time, duration);
-                    need_send = true;
                 }
                 if (current_time > render->release_time + 200) {
                     if (render->realtime_active) {
                         esp_audio_render_stream_close(real_stream);
                         render->realtime_active = false;
-                        render->release_time  = 0;
+                        render->release_time = 0;
                         render->realtime_note = NOTE_COUNT;
                         ESP_LOGI(TAG, "Realtime track closed");
                     }
                 }
             }
-            if (need_send) {
+            if (need_send > 0) {
+                if (need_send < pcm_size) {
+                    memset(pcm_buffer + need_send, 0, pcm_size - need_send);
+                }
                 if (render->realtime_active == false) {
                     esp_audio_render_sample_info_t info = {
                         .sample_rate = render->cfg.sample_rate,
@@ -172,6 +178,9 @@ static void song_render_task(void *arg)
         free(pcm_buffer);
     }
     ESP_LOGI(TAG, "Song render task finished, total time: %" PRIu32 " ms", current_time);
+    // Clear task handle before playing flag so that a new play call can not have its handle overwritten
+    render->render_task = NULL;
+    render->playing = false;
     vTaskDelete(NULL);
 }
 
@@ -207,6 +216,7 @@ int song_render_create(const song_cfg_t *cfg, song_render_handle_t *handle)
         render->realtime_track = MAX_TRACKS;
     }
     render->realtime_note = NOTE_COUNT;
+    render->released_note = NOTE_COUNT;
     *handle = render;
     ESP_LOGI(TAG, "Song renderer created: %d tracks, %d BPM", cfg->track_count, cfg->tempo);
     return 0;
@@ -237,7 +247,7 @@ int song_render_add_track(song_render_handle_t handle, uint8_t track_id, const p
 
 int song_render_add_realtime(song_render_handle_t handle, piano_note_t note, piano_octave_t oct, bool released)
 {
-     if (!handle) {
+    if (!handle) {
         return -1;
     }
     song_render_t *render = (song_render_t *)handle;
@@ -248,8 +258,10 @@ int song_render_add_realtime(song_render_handle_t handle, piano_note_t note, pia
             return 0;
         }
         if (note == render->realtime_note && oct == render->realtime_oct) {
-            render->realtime_note = NOTE_COUNT;
+            // Keep released note for release tail generation before clearing pressed note
+            render->released_note = render->realtime_note;
             render->release_time = render->current_position;
+            render->realtime_note = NOTE_COUNT;
         }
     } else {
         if (released) {

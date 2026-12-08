@@ -21,21 +21,18 @@
 static const char *TAG = "GMF_APP_UTILS_TEST";
 
 /* CLI Module Tests */
-TEST_CASE("esp_gmf_app_cli_init_basic", "[gmf_app_utils][cli][leaks=8000]")
+TEST_CASE("esp_gmf_app_cli_init_basic", "[gmf_app_utils][cli][leaks=1000]")
 {
     ESP_LOGI(TAG, "Testing CLI initialization");
-
-    // Test basic CLI initialization without custom commands
     esp_err_t ret = esp_gmf_app_cli_init("test> ", NULL);
     TEST_ASSERT_EQUAL(ESP_OK, ret);
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-    // Test double initialization - should return ESP_OK with warning
+    vTaskDelay(pdMS_TO_TICKS(500));
     ret = esp_gmf_app_cli_init("test2> ", NULL);
     TEST_ASSERT_EQUAL(ESP_OK, ret);
+    esp_gmf_app_cli_deinit();
 }
 
-/* System Monitor Tests */
-TEST_CASE("esp_gmf_app_sys_monitor_lifecycle", "[gmf_app_utils][sys][leaks=14000]")
+TEST_CASE("esp_gmf_app_sys_monitor_lifecycle", "[gmf_app_utils][sys][leaks=100]")
 {
     ESP_LOGI(TAG, "Testing system monitor lifecycle");
 
@@ -59,7 +56,6 @@ TEST_CASE("esp_gmf_app_sdcard_lifecycle", "[gmf_app_utils][peripheral][leaks=130
     ESP_LOGI(TAG, "Testing SD card lifecycle");
 
     void *sdcard_handle = NULL;
-
     // Test SD card setup
     esp_gmf_app_setup_sdcard(&sdcard_handle);
     ESP_LOGI(TAG, "SD card handle after setup: %p", sdcard_handle);
@@ -105,11 +101,14 @@ TEST_CASE("full_integration_test", "[gmf_app_utils][integration][leaks=13000]")
 
 TEST_CASE("esp_gmf_app_wifi_lifecycle", "[gmf_app_utils][wifi][leaks=13000]")
 {
-    esp_gmf_app_wifi_connect();
-    ESP_LOGI(TAG, "WiFi connected successfully");
-
-    // Wait a bit to ensure connection is stable
-    vTaskDelay(2000 / portTICK_PERIOD_MS);
+    esp_err_t ret = esp_gmf_app_wifi_connect();
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "WiFi connected successfully");
+        // Wait a bit to ensure connection is stable
+        vTaskDelay(2000 / portTICK_PERIOD_MS);
+    } else {
+        ESP_LOGW(TAG, "WiFi connect failed: %s", esp_err_to_name(ret));
+    }
 
     esp_gmf_app_wifi_disconnect();
     ESP_LOGI(TAG, "WiFi disconnected successfully");

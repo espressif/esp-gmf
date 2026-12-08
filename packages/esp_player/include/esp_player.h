@@ -37,6 +37,12 @@ extern "C" {
 #define ESP_PLAYER_MASK_AV     (ESP_PLAYER_MASK_AUDIO | ESP_PLAYER_MASK_VIDEO)
 
 /**
+ * @brief  Playback repeat count constants for esp_player_set_loop()
+ */
+#define ESP_PLAYER_LOOP_NONE      (0)
+#define ESP_PLAYER_LOOP_INFINITE  (-1)
+
+/**
  * @brief  Player default configuration macro
  */
 #define ESP_PLAYER_CONFIG_DEFAULT()  {  \
@@ -112,7 +118,7 @@ esp_player_err_t esp_player_deinit(esp_player_handle_t handle);
  *
  * @note  Selects the playback mode for the session, tracks not covered by the mask are not played.
  *        Call after esp_player_init() and before esp_player_run(); also allowed
- *        in STOPPED or FINISHED to switch mode.
+ *        in STOPPED, FINISHED, or ERROR to switch mode.
  *        fill:/// and block:/// support ESP_PLAYER_MASK_AV (set frame->track_type per
  *        submit; configure tracks with esp_player_set_track_info() before run).
  *        Prefer one producer thread per stream for AV.
@@ -224,7 +230,7 @@ esp_player_err_t esp_player_set_av_mask(esp_player_handle_t handle, uint8_t mask
  *        - fill:///                                     — bare / AV fill with set_track_info per track
  *        - block:///                                    — bare / AV block with set_track_info per track
  *
- * @note  Allowed only in IDLE, STOPPED, or FINISHED. Setting a new URL closes the previous
+ * @note  Allowed only in IDLE, STOPPED, FINISHED, or ERROR. Setting a new URL closes the previous
  *        input IO and resets pipeline state; av_mask and sync mode are preserved.
  *
  * @param[in]  handle  Player handle
@@ -245,7 +251,7 @@ esp_player_err_t esp_player_set_url(esp_player_handle_t handle, const char *url)
  *        ESP_PLAYER_SYNC_MODE_VIDEO   — video-led sync
  *        ESP_PLAYER_SYNC_MODE_SYSTEM  — wall-clock sync
  *        ESP_PLAYER_SYNC_MODE_NONE    — no A/V sync; audio and video freerun independently
- *        Allowed in IDLE, STOPPED, or FINISHED. esp_player_run() does not change the mode.
+ *        Allowed in IDLE, STOPPED, FINISHED, or ERROR. esp_player_run() does not change the mode.
  *
  * @param[in]  handle     Player handle
  * @param[in]  sync_mode  Sync mode; must be less than ESP_PLAYER_SYNC_MODE_MAX
@@ -280,9 +286,12 @@ esp_player_err_t esp_player_set_data_src(esp_player_handle_t handle, const esp_p
 /**
  * @brief  Set event callback function
  *
- * @note  Events are delivered on internal player threads.
- *        Do not call player APIs that take the player lock from inside the callback.
- *        Allowed only in IDLE, STOPPED, or FINISHED. Pass NULL to unregister.
+ * @note  Events are delivered synchronously on the internal player command task.
+ *        Do not call blocking player control APIs (esp_player_run, esp_player_run_to_end,
+ *        esp_player_pause, esp_player_resume, esp_player_stop, esp_player_seek),
+ *        configuration APIs, or esp_player_deinit() from inside the callback, as doing
+ *        so will deadlock the command task.
+ *        Allowed only in IDLE, STOPPED, FINISHED, or ERROR. Pass NULL to unregister.
  *
  * @param[in]  handle  Player handle
  * @param[in]  cb      Event callback; NULL to unregister
@@ -303,7 +312,7 @@ esp_player_err_t esp_player_set_event_cb(esp_player_handle_t handle, esp_player_
  *        Create the queue with item size >= sizeof(esp_player_event_msg_t)
  *        (e.g. xQueueCreate(n, sizeof(esp_player_event_msg_t))).
  *        Callback and queue may both be registered.
- *        Allowed only in IDLE, STOPPED, or FINISHED.
+ *        Allowed only in IDLE, STOPPED, FINISHED, or ERROR.
  *
  * @param[in]  handle  Player handle
  * @param[in]  queue   FreeRTOS queue for esp_player_event_msg_t; NULL to unregister.
@@ -319,37 +328,40 @@ esp_player_err_t esp_player_set_event_queue(esp_player_handle_t handle, void *qu
 /**
  * @brief  Start playback (non-blocking)
  *
- * @note  Opens the configured media source and starts playback. Returns
- *        immediately after the start request is accepted.
+ * @note  Enqueues the start request and returns once the extractor or initial decoder
+ *        pipeline enters RUNNING (or if preparation terminates early).
  *        Use esp_player_set_event_cb() or esp_player_set_event_queue() to
  *        receive ESP_PLAYER_EVENT_PLAYED when playback actually starts,
  *        and ESP_PLAYER_EVENT_FINISHED or ESP_PLAYER_EVENT_ERROR when done.
- *        May be called again after esp_player_stop() or natural finish.
+ *        May be called again after esp_player_stop(), natural finish, or error.
  *
  * @param[in]  handle  Player handle
  *
  * @return
- *       - ESP_PLAYER_ERR_OK             Start request accepted
+ *       - ESP_PLAYER_ERR_OK             Start request accepted and processed
  *       - ESP_PLAYER_ERR_INVALID_ARG    Invalid handle
- *       - ESP_PLAYER_ERR_INVALID_STATE  Not IDLE, STOPPED, or FINISHED
- *       - ESP_PLAYER_ERR_FAIL           Not ready to play or start failed
+ *       - ESP_PLAYER_ERR_INVALID_STATE  Not IDLE, STOPPED, FINISHED, or ERROR
+ *       - ESP_PLAYER_ERR_TIMEOUT        Command queue full
  */
 esp_player_err_t esp_player_run(esp_player_handle_t handle);
 
 /**
- * @brief  Start playback and block until end or failure
+ * @brief  Start playback and block until the session ends
  *
- * @note  Same prepare/start path as esp_player_run(), but blocks until FINISHED, ERROR,
- *        or esp_player_stop() from another task.
+ * @note  Same prepare/start path as esp_player_run(), but blocks until the session
+ *        terminates (FINISHED, ERROR, or esp_player_stop() from another task).
+ *        Natural completion and explicit esp_player_stop() return ESP_PLAYER_ERR_OK;
+ *        a terminal playback error returns ESP_PLAYER_ERR_FAIL.
  *        Do not call from the event callback.
  *
  * @param[in]  handle  Player handle
  *
  * @return
- *       - ESP_PLAYER_ERR_OK             Playback completed naturally
+ *       - ESP_PLAYER_ERR_OK             Playback finished or stopped cleanly
+ *       - ESP_PLAYER_ERR_FAIL           Playback ended due to error
  *       - ESP_PLAYER_ERR_INVALID_ARG    Invalid handle
- *       - ESP_PLAYER_ERR_INVALID_STATE  Not IDLE, STOPPED, or FINISHED
- *       - ESP_PLAYER_ERR_FAIL           Prepare failed or playback error
+ *       - ESP_PLAYER_ERR_INVALID_STATE  Not IDLE, STOPPED, FINISHED, or ERROR
+ *       - ESP_PLAYER_ERR_TIMEOUT        Command queue full
  */
 esp_player_err_t esp_player_run_to_end(esp_player_handle_t handle);
 
@@ -362,9 +374,10 @@ esp_player_err_t esp_player_run_to_end(esp_player_handle_t handle);
  * @param[in]  handle  Player handle
  *
  * @return
- *       - ESP_PLAYER_ERR_OK             Pause successful
+ *       - ESP_PLAYER_ERR_OK             Pause request processed
  *       - ESP_PLAYER_ERR_INVALID_ARG    Invalid handle
  *       - ESP_PLAYER_ERR_INVALID_STATE  Not PLAYING
+ *       - ESP_PLAYER_ERR_TIMEOUT        Command queue full
  */
 esp_player_err_t esp_player_pause(esp_player_handle_t handle);
 
@@ -377,16 +390,17 @@ esp_player_err_t esp_player_pause(esp_player_handle_t handle);
  * @param[in]  handle  Player handle
  *
  * @return
- *       - ESP_PLAYER_ERR_OK             Resume successful
+ *       - ESP_PLAYER_ERR_OK             Resume request processed
  *       - ESP_PLAYER_ERR_INVALID_ARG    Invalid handle
  *       - ESP_PLAYER_ERR_INVALID_STATE  Not PAUSED
+ *       - ESP_PLAYER_ERR_TIMEOUT        Command queue full
  */
 esp_player_err_t esp_player_resume(esp_player_handle_t handle);
 
 /**
  * @brief  Stop playback
  *
- * @note  Stops current playback. Effective while PREPARING, PLAYING, or PAUSED.
+ * @note  Stops current playback. Effective while PREPARING, PLAYING, PAUSED, FINISHED, or ERROR.
  *        Safe to call when playback is already stopped; returns OK without effect.
  *        Emits ESP_PLAYER_EVENT_STOPPED when stop completes.
  *        Call esp_player_run() again to replay the same source.
@@ -396,6 +410,7 @@ esp_player_err_t esp_player_resume(esp_player_handle_t handle);
  * @return
  *       - ESP_PLAYER_ERR_OK           Stop successful or already stopped
  *       - ESP_PLAYER_ERR_INVALID_ARG  Invalid handle
+ *       - ESP_PLAYER_ERR_TIMEOUT      Command queue full
  */
 esp_player_err_t esp_player_stop(esp_player_handle_t handle);
 
@@ -403,21 +418,23 @@ esp_player_err_t esp_player_stop(esp_player_handle_t handle);
  * @brief  Seek to specified time
  *
  * @note  time_ms is target presentation time in milliseconds.
- *        PLAYING/PAUSED: performs real seek on active pipelines; emits ESP_PLAYER_EVENT_SEEK_DONE.
- *        IDLE (after a source is set) / STOPPED / FINISHED / ERROR: bookmarks start position
- *        via start_pos / sync PTS and emits ESP_PLAYER_EVENT_SEEK_DONE (applied on next run).
+ *        PREPARING/PLAYING/PAUSED: accepts the seek command and repositions active pipelines;
+ *        emits ESP_PLAYER_EVENT_SEEK_DONE on completion or ESP_PLAYER_EVENT_ERROR on failure.
+ *        IDLE (after a source is set) / STOPPED / FINISHED / ERROR: bookmarks start
+ *        position via start_pos / sync PTS and emits ESP_PLAYER_EVENT_SEEK_DONE.
  *        Not supported for fill/block virtual URLs.
- *        Not allowed before a source is set, in PREPARING, or while another seek is in progress.
+ *        Not allowed before a source is set, or while another seek is in progress.
  *
  * @param[in]  handle   Player handle
  * @param[in]  time_ms  Target position (ms)
  *
  * @return
- *       - ESP_PLAYER_ERR_OK             Seek completed
+ *       - ESP_PLAYER_ERR_OK             Seek request accepted (wait for ESP_PLAYER_EVENT_SEEK_DONE)
  *       - ESP_PLAYER_ERR_INVALID_ARG    Invalid handle
  *       - ESP_PLAYER_ERR_NO_MEM         Failed to allocate seek command payload
- *       - ESP_PLAYER_ERR_INVALID_STATE  No source set, PREPARING, or seek already in progress
- *       - ESP_PLAYER_ERR_FAIL           Seek aborted by error
+ *       - ESP_PLAYER_ERR_INVALID_STATE  No source set or seek already in progress
+ *       - ESP_PLAYER_ERR_FAIL           Not supported in fill/block mode
+ *       - ESP_PLAYER_ERR_TIMEOUT        Command queue full
  */
 esp_player_err_t esp_player_seek(esp_player_handle_t handle, uint64_t time_ms);
 
@@ -437,6 +454,31 @@ esp_player_err_t esp_player_seek(esp_player_handle_t handle, uint64_t time_ms);
  *       - ESP_PLAYER_ERR_FAIL         Audio render rejected the speed change
  */
 esp_player_err_t esp_player_set_speed(esp_player_handle_t handle, float speed);
+
+/**
+ * @brief  Set playback repeat count for URL sources
+ *
+ * @note  Controls how many additional times the current source is replayed after the
+ *        initial playback reaches end-of-stream:
+ *        - `0` (`ESP_PLAYER_LOOP_NONE`)      — play once, no repeat (default)
+ *        - `N > 0`                           — repeat N additional times (total N + 1 plays)
+ *        - `-1` (`ESP_PLAYER_LOOP_INFINITE`) — repeat indefinitely until esp_player_stop()
+ *        During loop transitions the player stays in ESP_PLAYER_STATE_PLAYING without
+ *        emitting intermediate ESP_PLAYER_EVENT_FINISHED or duplicate ESP_PLAYER_EVENT_PLAYED
+ *        events; ESP_PLAYER_EVENT_FINISHED is emitted once all repeats complete.
+ *        Can be called in any state; setting `0` while PLAYING cancels further repeats so
+ *        playback finishes after the current pass. Finite repeats decrement the count on each
+ *        pass until it reaches `0`; calling `esp_player_stop()` resets the loop count to
+ *        `ESP_PLAYER_LOOP_NONE` (`0`). Ignored for `fill://` and `block://` URLs.
+ *
+ * @param[in]  handle      Player handle
+ * @param[in]  loop_count  Repeat count: 0, positive integer, or ESP_PLAYER_LOOP_INFINITE (-1)
+ *
+ * @return
+ *       - ESP_PLAYER_ERR_OK           Loop count updated
+ *       - ESP_PLAYER_ERR_INVALID_ARG  Invalid handle or loop_count < ESP_PLAYER_LOOP_INFINITE
+ */
+esp_player_err_t esp_player_set_loop(esp_player_handle_t handle, int32_t loop_count);
 
 /**
  * @brief  Get current player state
@@ -474,9 +516,10 @@ esp_player_err_t esp_player_get_duration(esp_player_handle_t handle, uint64_t *d
 /**
  * @brief  Get current playback time
  *
- * @note  Returns render PTS in milliseconds. For AV playback, returns the smaller
- *        of audio and video render PTS. For audio-only or video-only playback,
- *        returns the active track PTS.
+ * @note  Returns render PTS in milliseconds. When both audio and video tracks
+ *        participate, returns the smaller of audio and video render PTS; when
+ *        only one track is active in the stream, returns that track's PTS.
+ *        When that value is still 0, returns the seek or start position.
  *
  * @param[in]   handle        Player handle
  * @param[out]  current_time  Output current position (ms)

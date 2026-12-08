@@ -68,6 +68,12 @@ config GMF_AUDIO_CODEC_INIT_DECODER
         config GMF_AUDIO_CODEC_DECODER_TYPE_G722
             bool "G722 Decoder"
             depends on AUDIO_DECODER_G722_SUPPORT
+        config GMF_AUDIO_CODEC_DECODER_TYPE_G726
+            bool "G726 Decoder"
+            depends on AUDIO_DECODER_G726_SUPPORT
+        config GMF_AUDIO_CODEC_DECODER_TYPE_MS_ADPCM
+            bool "MS-ADPCM Decoder"
+            depends on AUDIO_DECODER_MS_ADPCM_SUPPORT
     endchoice
 
     config GMF_AUDIO_CODEC_DEC_USE_FRAME_DEC
@@ -457,4 +463,78 @@ config GMF_AUDIO_CODEC_INIT_DECODER
             help
                 Enable if input data uses packed 6/7-bit codewords.
                 Disable when input is unpacked 8-bit codewords.
+    endmenu
+
+    menu "G726 Decoder Configuration"
+        depends on GMF_AUDIO_CODEC_DECODER_TYPE_G726
+
+        config GMF_AUDIO_CODEC_DEC_G726_SAMPLE_RATE
+            int
+            default 8000
+
+        choice
+            prompt "G726 Decoder Bitrate"
+            default GMF_AUDIO_CODEC_DEC_G726_BITRATE_32K
+            help
+                Configure the expected input bitrate. Only 16, 24, 32, and 40 Kbps are valid.
+
+            config GMF_AUDIO_CODEC_DEC_G726_BITRATE_16K
+                bool "16 Kbps"
+
+            config GMF_AUDIO_CODEC_DEC_G726_BITRATE_24K
+                bool "24 Kbps"
+
+            config GMF_AUDIO_CODEC_DEC_G726_BITRATE_32K
+                bool "32 Kbps"
+
+            config GMF_AUDIO_CODEC_DEC_G726_BITRATE_40K
+                bool "40 Kbps"
+        endchoice
+
+        config GMF_AUDIO_CODEC_DEC_G726_BITRATE
+            int
+            default 16000 if GMF_AUDIO_CODEC_DEC_G726_BITRATE_16K
+            default 24000 if GMF_AUDIO_CODEC_DEC_G726_BITRATE_24K
+            default 32000 if GMF_AUDIO_CODEC_DEC_G726_BITRATE_32K
+            default 40000 if GMF_AUDIO_CODEC_DEC_G726_BITRATE_40K
+
+        config GMF_AUDIO_CODEC_DEC_G726_PACKED
+            bool "G726 Decoder Packed Input"
+            default y
+            help
+                Enable if input data uses packed 2/3/4/5-bit codes.
+    endmenu
+
+    menu "MS-ADPCM Decoder Configuration"
+        depends on GMF_AUDIO_CODEC_DECODER_TYPE_MS_ADPCM
+
+        config GMF_AUDIO_CODEC_DEC_MS_ADPCM_SAMPLE_RATE
+            int "MS-ADPCM Decoder Sample Rate"
+            default 16000
+            range 8000 96000
+            help
+                Configure the output PCM sample rate for the MS-ADPCM decoder.
+
+        choice
+            prompt "MS-ADPCM Decoder Channel"
+            default GMF_AUDIO_CODEC_DEC_MS_ADPCM_CHANNEL_MONO
+
+            config GMF_AUDIO_CODEC_DEC_MS_ADPCM_CHANNEL_MONO
+                bool "Mono"
+
+            config GMF_AUDIO_CODEC_DEC_MS_ADPCM_CHANNEL_STEREO
+                bool "Stereo"
+        endchoice
+
+        config GMF_AUDIO_CODEC_DEC_MS_ADPCM_CHANNEL
+            int
+            default 1 if GMF_AUDIO_CODEC_DEC_MS_ADPCM_CHANNEL_MONO
+            default 2 if GMF_AUDIO_CODEC_DEC_MS_ADPCM_CHANNEL_STEREO
+
+        config GMF_AUDIO_CODEC_DEC_MS_ADPCM_BLOCK_SIZE
+            int "MS-ADPCM Decoder Block Size"
+            default 256
+            range 14 4096
+            help
+                Encoded block size in bytes. It must hold the block header and must be at most 4096.
     endmenu

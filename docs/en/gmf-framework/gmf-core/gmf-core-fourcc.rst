@@ -186,6 +186,12 @@ Audio Encoding
    * - ``ESP_FOURCC_G722``
      - ``G722``
      - G.722
+   * - ``ESP_FOURCC_G726``
+     - ``G726``
+     - G.726
+   * - ``ESP_FOURCC_MS_ADPCM``
+     - ``MSAD``
+     - Microsoft ADPCM
 
 RGB Pixel Formats
 -----------------

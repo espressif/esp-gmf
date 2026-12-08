@@ -55,7 +55,12 @@ static framesize_t get_video_quality(int width, int height)
     if (width == 1920 && height == 1080) {
         return FRAMESIZE_FHD;
     }
-    return FRAMESIZE_QVGA;
+    return FRAMESIZE_INVALID;
+}
+
+static bool dvp_src_resolution_supported(esp_capture_video_info_t *vid_info)
+{
+    return get_video_quality(vid_info->width, vid_info->height) != FRAMESIZE_INVALID;
 }
 
 static esp_capture_err_t dvp_src_get_support_codecs(esp_capture_video_src_if_t *src, const esp_capture_format_id_t **codecs, uint8_t *num)
@@ -136,6 +141,10 @@ static esp_capture_err_t dvp_src_init_camera(dvp_src_t *dvp_src, esp_capture_vid
         return ESP_CAPTURE_ERR_NOT_SUPPORTED;
     }
     camera_config.frame_size = get_video_quality(vid_info->width, vid_info->height);
+    if (camera_config.frame_size == FRAMESIZE_INVALID) {
+        ESP_LOGE(TAG, "Resolution not supported %dx%d", (int)vid_info->width, (int)vid_info->height);
+        return ESP_CAPTURE_ERR_NOT_SUPPORTED;
+    }
     esp_err_t err = esp_camera_init(&camera_config);
     if (err == ESP_OK) {
         if (vid_info != &dvp_src->vid_info) {
@@ -163,6 +172,7 @@ static esp_capture_err_t dvp_src_set_fixed_caps(esp_capture_video_src_if_t *src,
         // Clear fixed caps flag if failed
         if (ret != ESP_CAPTURE_ERR_OK) {
             dvp_src->use_fixed_caps = false;
+            return ret;
         }
     }
     return ESP_CAPTURE_ERR_OK;
@@ -177,6 +187,10 @@ static esp_capture_err_t dvp_src_negotiate_caps(esp_capture_video_src_if_t *src,
             *out_caps = dvp_src->vid_info;
             return ESP_CAPTURE_ERR_OK;
         }
+        return ESP_CAPTURE_ERR_NOT_SUPPORTED;
+    }
+    if (dvp_src_resolution_supported(in_cap) == false) {
+        ESP_LOGE(TAG, "Resolution not supported %dx%d", (int)in_cap->width, (int)in_cap->height);
         return ESP_CAPTURE_ERR_NOT_SUPPORTED;
     }
     // Process negotiate with any format

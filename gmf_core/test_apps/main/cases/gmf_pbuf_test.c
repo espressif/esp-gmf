@@ -8,7 +8,6 @@
 #include "string.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_private/esp_clk.h"
-#include "driver/sdmmc_host.h"
 #include "esp_log.h"
 
 #include "esp_gmf_oal_mem.h"
@@ -243,8 +242,7 @@ TEST_CASE("One task for read write test", "[ESP_GMF_PBUF]")
     esp_log_level_set("ESP_GMF_PBUF", ESP_LOG_INFO);
     ESP_LOGI(TAG, "TEST Create GMF Pbuf");
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     read_is_done = false;
     esp_gmf_pbuf_handle_t pbuf = NULL;
@@ -264,7 +262,7 @@ TEST_CASE("One task for read write test", "[ESP_GMF_PBUF]")
     TEST_ASSERT_EQUAL(ESP_OK, ret);
 
     esp_gmf_pbuf_destroy(pbuf);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
     vTaskDelay(100);
     ESP_LOGI(TAG, "%s,%d", __func__, __LINE__);
 }
@@ -275,8 +273,7 @@ TEST_CASE("One task for multiple read write test", "[ESP_GMF_PBUF]")
     esp_log_level_set("ESP_GMF_PBUF", ESP_LOG_INFO);
     ESP_LOGI(TAG, "TEST Create GMF Pbuf");
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     read_is_done = false;
     esp_gmf_pbuf_handle_t pbuf = NULL;
@@ -296,7 +293,7 @@ TEST_CASE("One task for multiple read write test", "[ESP_GMF_PBUF]")
     TEST_ASSERT_EQUAL(ESP_OK, ret);
 
     esp_gmf_pbuf_destroy(pbuf);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
     vTaskDelay(100);
     ESP_LOGI(TAG, "%s,%d", __func__, __LINE__);
 }
@@ -307,8 +304,7 @@ TEST_CASE("Read task and write task thread safe test", "[ESP_GMF_PBUF]")
     esp_log_level_set("ESP_GMF_PBUF", ESP_LOG_INFO);
     ESP_LOGI(TAG, "TEST Create GMF Pbuf");
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     read_is_done = false;
     write_is_done = false;
@@ -330,7 +326,7 @@ TEST_CASE("Read task and write task thread safe test", "[ESP_GMF_PBUF]")
     TEST_ASSERT_EQUAL(ESP_OK, ret);
 
     esp_gmf_pbuf_destroy(pbuf);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
     ESP_LOGI(TAG, "%s,%d", __func__, __LINE__);
 }
 
@@ -340,8 +336,7 @@ TEST_CASE("Abort when read task and write task thread safe test", "[ESP_GMF_PBUF
     esp_log_level_set("ESP_GMF_PBUF", ESP_LOG_INFO);
     ESP_LOGI(TAG, "TEST Create GMF Pbuf");
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     esp_gmf_pbuf_handle_t pbuf = NULL;
     esp_gmf_pbuf_create(10, &pbuf);
@@ -375,7 +370,7 @@ TEST_CASE("Abort when read task and write task thread safe test", "[ESP_GMF_PBUF
         esp_gmf_pbuf_reset(pbuf);
     }
     esp_gmf_pbuf_destroy(pbuf);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
     ESP_LOGI(TAG, "%s,%d", __func__, __LINE__);
 }
 
@@ -428,6 +423,36 @@ TEST_CASE("Abort and clear abort function", "[ESP_GMF_PBUF]")
     blk.valid_size = sizeof(test_data);
     ret = esp_gmf_pbuf_release_write(pbuf, &blk, portMAX_DELAY);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, ret);
+
+    esp_gmf_pbuf_destroy(pbuf);
+}
+
+TEST_CASE("PBUF zero-byte non-EOS release_write rolls back", "[ESP_GMF_PBUF]")
+{
+    esp_gmf_pbuf_handle_t pbuf = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pbuf_create(1, &pbuf));
+    TEST_ASSERT_NOT_NULL(pbuf);
+
+    esp_gmf_data_bus_block_t blk = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_acquire_write(pbuf, &blk, 256, 0));
+    blk.valid_size = 0;
+    blk.is_last = false;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_release_write(pbuf, &blk, 0));
+
+    /* Reader must not see a 0-byte non-EOS block, and capacity=1 must not be exhausted */
+    esp_gmf_data_bus_block_t rblk = {0};
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_FAIL, esp_gmf_pbuf_acquire_read(pbuf, &rblk, 256, 0));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_acquire_write(pbuf, &blk, 256, 0));
+    memset(blk.buf, 0xA5, 128);
+    blk.valid_size = 128;
+    blk.is_last = true;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_release_write(pbuf, &blk, 0));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_acquire_read(pbuf, &rblk, 256, 0));
+    TEST_ASSERT_EQUAL(128, rblk.valid_size);
+    TEST_ASSERT_TRUE(rblk.is_last);
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_pbuf_release_read(pbuf, &rblk, 0));
 
     esp_gmf_pbuf_destroy(pbuf);
 }

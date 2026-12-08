@@ -318,34 +318,33 @@ static inline esp_gmf_err_t esp_gmf_args_desc_copy(const esp_gmf_args_desc_t *he
         return ESP_GMF_ERR_INVALID_ARG;
     }
     esp_gmf_args_desc_t *new_head = NULL;
-    esp_gmf_args_desc_create(head->name, head->type, head->val, head->size, &new_head);
-    if (new_head == NULL) {
-        return ESP_GMF_ERR_MEMORY_LACK;
-    }
-    new_head->offset = head->offset;
-    new_head->constraint = head->constraint;
-    // Recursively copy the value (for array or nested structures)
-    if (head->val) {
-        esp_gmf_args_desc_copy(head->val, &new_head->val);
-        if (!new_head->val) {
-            esp_gmf_oal_free(new_head);
+    esp_gmf_args_desc_t *new_tail = NULL;
+    const esp_gmf_args_desc_t *src = head;
+
+    /* Siblings stay on this frame. Recurse only into `val`, one frame per nesting level. */
+    while (src != NULL) {
+        esp_gmf_args_desc_t *node = NULL;
+        esp_gmf_args_desc_create(src->name, src->type, NULL, src->size, &node);
+        if (node == NULL) {
+            esp_gmf_args_desc_destroy(new_head);
             return ESP_GMF_ERR_MEMORY_LACK;
         }
-    } else {
-        new_head->val = NULL;
-    }
-    // Recursively copy the next node
-    if (head->next) {
-        esp_gmf_args_desc_copy(head->next, &new_head->next);
-        if (!new_head->next) {
-            if (new_head->val) {
-                esp_gmf_oal_free(new_head->val);
+        node->offset = src->offset;
+        node->constraint = src->constraint;
+        if (src->val) {
+            if (esp_gmf_args_desc_copy(src->val, &node->val) != ESP_GMF_ERR_OK) {
+                esp_gmf_args_desc_destroy(node);
+                esp_gmf_args_desc_destroy(new_head);
+                return ESP_GMF_ERR_MEMORY_LACK;
             }
-            esp_gmf_oal_free(new_head);
-            return ESP_GMF_ERR_MEMORY_LACK;
         }
-    } else {
-        new_head->next = NULL;
+        if (new_head == NULL) {
+            new_head = node;
+        } else {
+            new_tail->next = node;
+        }
+        new_tail = node;
+        src = src->next;
     }
     *new_args = new_head;
     return ESP_GMF_ERR_OK;
@@ -384,17 +383,22 @@ static inline size_t esp_gmf_args_desc_count(esp_gmf_args_desc_t *head)
  */
 static inline esp_gmf_err_t esp_gmf_args_desc_found(esp_gmf_args_desc_t *head, const char *wanted_name, esp_gmf_args_desc_t **wanted_arg)
 {
+    if (head == NULL || wanted_name == NULL || wanted_arg == NULL) {
+        return ESP_GMF_ERR_INVALID_ARG;
+    }
     esp_gmf_args_desc_t *current = head;
     esp_gmf_args_desc_t *next;
     while (current != NULL) {
         next = current->next;
         ESP_LOGV("GMF_ARG", "Desc_Find, %s, want:%s, offset:%d", current->name, wanted_name, current->offset);
-        if ((current->name == wanted_name) || (strcasecmp(current->name, wanted_name) == 0)) {
+        if (current->name && ((current->name == wanted_name) || (strcasecmp(current->name, wanted_name) == 0))) {
             *wanted_arg = current;
             ESP_LOGD("GMF_ARG", "Found %s, want:%s, offset:%d\r\n", current->name, wanted_name, current->offset);
             return ESP_GMF_ERR_OK;
         } else if (current->val) {
-            esp_gmf_args_desc_found(current->val, wanted_name, wanted_arg);
+            if (esp_gmf_args_desc_found(current->val, wanted_name, wanted_arg) == ESP_GMF_ERR_OK) {
+                return ESP_GMF_ERR_OK;
+            }
         }
         current = next;
     }

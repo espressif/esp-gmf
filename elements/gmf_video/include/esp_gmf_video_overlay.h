@@ -79,6 +79,8 @@ esp_gmf_err_t esp_gmf_video_overlay_set_overlay_port(esp_gmf_element_handle_t ha
  * @brief  Set the alpha value of the overlay window
  *
  * @note  Allow to set both before and after element running
+ *        It only takes effect when the overlay window is the only one
+ *        For multiple overlay windows support, the alpha value is extracted from payload info of each overlay port
  *
  * @param[in]  handle  Video overlay element handle
  * @param[in]  alpha   Overlay window alpha setting:

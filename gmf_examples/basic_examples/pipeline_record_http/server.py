@@ -15,6 +15,7 @@ else:
     from BaseHTTPServer import BaseHTTPRequestHandler
 
 PORT = 8000
+MAX_CHUNK_SIZE_LINE = 1024
 
 class Handler(BaseHTTPRequestHandler):
     def _set_headers(self, length):
@@ -24,10 +25,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _get_chunk_size(self):
-        data = self.rfile.read(2)
-        while data[-2:] != b'\r\n':
-            data += self.rfile.read(1)
-        return int(data[:-2], 16)
+        # readline() returns b'' on EOF and stops at the limit, so a truncated or malformed upload cannot spin forever
+        data = self.rfile.readline(MAX_CHUNK_SIZE_LINE)
+        if not data.endswith(b'\r\n'):
+            raise ValueError('truncated or malformed chunk size line: {!r}'.format(data))
+        return int(data[:-2].split(b';')[0], 16)
 
     def _get_chunk_data(self, chunk_size):
         data = self.rfile.read(chunk_size)
@@ -147,29 +149,34 @@ class Handler(BaseHTTPRequestHandler):
             bits = self.headers.get('x-audio-bits', '').lower()
             channel = self.headers.get('x-audio-channel', '').lower()
             content_type = self.headers.get('Content-Type', '').lower()
-            while True:
-                chunk_size = self._get_chunk_size()
-                total_bytes += chunk_size
-                print('Total bytes received: {}'.format(total_bytes))
-                sys.stdout.write('\033[F')
-                if (chunk_size == 0):
-                    break
-                else:
-                    chunk_data = self._get_chunk_data(chunk_size)
-                    data += chunk_data
+            try:
+                while True:
+                    chunk_size = self._get_chunk_size()
+                    total_bytes += chunk_size
+                    print('Total bytes received: {}'.format(total_bytes))
+                    sys.stdout.write('\033[F')
+                    if (chunk_size == 0):
+                        break
+                    else:
+                        chunk_data = self._get_chunk_data(chunk_size)
+                        data += chunk_data
+            except ValueError as e:
+                print('\nAbort incomplete chunked upload after {} bytes: {}'.format(total_bytes, e))
+                self.close_connection = True
+                return
 
             if 'audio/pcm' in content_type:
                 filename = self._write_wav(data, int(sample_rates), int(bits), int(channel))
             elif 'audio/aac' in content_type:
                 filename = self._write_aac(data, int(sample_rates), int(bits), int(channel))
-            elif 'audio/g711a' in content_type or 'audio/pcma' in content_type:
+            elif 'audio/g711-alaw' in content_type or 'audio/g711a' in content_type or 'audio/pcma' in content_type:
                 filename = self._write_g711a(data, int(sample_rates), int(bits), int(channel))
-            elif 'audio/g711u' in content_type or 'audio/pcmu' in content_type:
+            elif 'audio/g711-ulaw' in content_type or 'audio/g711u' in content_type or 'audio/pcmu' in content_type:
                 filename = self._write_g711u(data, int(sample_rates), int(bits), int(channel))
-            elif 'audio/amr-nb' in content_type or 'audio/amr' in content_type:
-                filename = self._write_amrnb(data, int(sample_rates), int(bits), int(channel))
             elif 'audio/amr-wb' in content_type:
                 filename = self._write_amrwb(data, int(sample_rates), int(bits), int(channel))
+            elif 'audio/amr-nb' in content_type or 'audio/amr' in content_type:
+                filename = self._write_amrnb(data, int(sample_rates), int(bits), int(channel))
             elif 'audio/opus' in content_type:
                 filename = self._write_opus(data, int(sample_rates), int(bits), int(channel))
             elif 'audio/adpcm' in content_type:
@@ -186,12 +193,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body.encode('utf-8'))
                 return
 
+            body = 'File {} was written, size {}'.format(filename, total_bytes).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-type', 'text/html;charset=utf-8')
-            self.send_header('Content-Length', str(total_bytes))
+            self.send_header('Content-Length', str(len(body)))
             self.end_headers()
-            body = 'File {} was written, size {}'.format(filename, total_bytes)
-            self.wfile.write(body.encode('utf-8'))
+            self.wfile.write(body)
 
     def do_GET(self):
         print('Do GET')

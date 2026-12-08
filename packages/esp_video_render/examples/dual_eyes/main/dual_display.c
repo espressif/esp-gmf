@@ -145,12 +145,13 @@ esp_err_t dual_display_init(dual_display_t *out_disp)
     panel_cfg.rgb_ele_order = BSP_LCD_BIGENDIAN ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB;
 #endif
 
+    if (display[0].lcd_handle) {
+        // Already initialized, return the cached handles and keep the displays, SPI bus and SD card running
+        out_disp[0] = display[0];
+        out_disp[1] = display[1];
+        return ESP_OK;
+    }
     do {
-        if (display[0].lcd_handle) {
-            ESP_LOGW(TAG, "Display already initialized");
-            ret = ESP_FAIL;
-            break;
-        }
         if (dual_display_sdcard_init() != ESP_OK) {
             ESP_LOGE(TAG, "Failed to mount sdcard");
             ret = ESP_FAIL;

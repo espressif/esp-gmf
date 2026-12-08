@@ -299,8 +299,11 @@ fft_radix2_fftr_s16:
     lh    x24, 0(x10)                                                          # DC and bin-1 real packing
     lh    x25, 2(x10)
     add   x27, x24, x25
-    sub   x25, x24, x25
-    sh    x25, 0(x9)
+    sub   x28, x24, x25
+    li    x24, 32767
+    li    x25, -32768
+    esp.sat x28, x24, x25                                                     # x28 = sat16(Nyquist), kept for data[1] after the loop
+    sh    x28, 0(x9)
     li    x25, 0
     sh    x25, 2(x9)
     addi  x9, x9, -16
@@ -326,7 +329,11 @@ fft_radix2_fftr_s16:
         esp.fft.ams.s16.st.incp q6, q7, x25, x14, q3, q4, q5, 0
         esp.fft.vst.r32.decp q7, x9, 1
         1:
-    sw    x27, 0(x10)
+    li    x24, 32767
+    li    x25, -32768
+    esp.sat x27, x24, x25                                                     # data[0] = sat16(DC), data[1] = sat16(Nyquist)
+    sh    x27, 0(x10)
+    sh    x28, 2(x10)
     mv    x10, x30
     lw x8, 0(sp)
     lw x9, 4(sp)
@@ -386,6 +393,10 @@ fft_radix2_ffti_s16:
         esp.fft.ams.s16.st.incp  q6, q7, x25, x14, q3, q4, q5, 1
         esp.fft.vst.r32.decp  q7, x9, 0
         1:
+    li    x24, 32767
+    li    x25, -32768
+    esp.sat x27, x24, x25                                                     # data[0] = sat16(DC+Nyq), as the C reference
+    esp.sat x26, x24, x25                                                     # data[1] = sat16(DC-Nyq)
     sh    x27, 0(x10)
     sh    x26, 2(x10)
     lw x8, 0(sp)

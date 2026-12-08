@@ -222,9 +222,11 @@ esp_gmf_err_t esp_gmf_aec_init(esp_gmf_aec_cfg_t *config, esp_gmf_obj_handle_t *
     obj->new_obj = gmf_aec_new;
     obj->del_obj = gmf_aec_destroy;
 
+    esp_gmf_err_t ret;
     esp_gmf_aec_cfg_t *obj_cfg = esp_gmf_oal_calloc(1, sizeof(esp_gmf_aec_cfg_t));
+    ESP_GMF_MEM_VERIFY(TAG, obj_cfg, {ret = ESP_GMF_ERR_MEMORY_LACK; goto __failed;}, "aec cfg", sizeof(esp_gmf_aec_cfg_t));
     memcpy(obj_cfg, config, sizeof(esp_gmf_aec_cfg_t));
-    esp_gmf_err_t ret = esp_gmf_obj_set_config(obj, obj_cfg, sizeof(esp_gmf_aec_cfg_t));
+    ret = esp_gmf_obj_set_config(obj, obj_cfg, sizeof(esp_gmf_aec_cfg_t));
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto __failed, "Failed set OBJ configuration");
     ret = esp_gmf_obj_set_tag(obj, "ai_aec");
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto __failed, "Failed set OBJ tag");
@@ -234,7 +236,8 @@ esp_gmf_err_t esp_gmf_aec_init(esp_gmf_aec_cfg_t *config, esp_gmf_obj_handle_t *
     ESP_GMF_ELEMENT_OUT_PORT_ATTR_SET(el_cfg.out_attr, ESP_GMF_EL_PORT_CAP_SINGLE, 16, 0,
                                       ESP_GMF_PORT_TYPE_BLOCK | ESP_GMF_PORT_TYPE_BYTE, 1024);
     el_cfg.dependency = true;
-    esp_gmf_audio_el_init(gmf_aec, &el_cfg);
+    ret = esp_gmf_audio_el_init(gmf_aec, &el_cfg);
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto __failed, "Failed to initialize audio element");
 
     ESP_GMF_ELEMENT_GET(gmf_aec)->ops.open = gmf_aec_open;
     ESP_GMF_ELEMENT_GET(gmf_aec)->ops.process = gmf_aec_process;

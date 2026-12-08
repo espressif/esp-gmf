@@ -63,16 +63,16 @@ static int out_data_callback(uint8_t *data, int data_size, void *ctx)
 
 static int on_event_callback(esp_asp_event_pkt_t *event, void *ctx)
 {
-    dec_t *dec = (dec_t*)ctx;
+    dec_t *dec = (dec_t *)ctx;
     if (event->type == ESP_ASP_EVENT_TYPE_MUSIC_INFO) {
-        esp_asp_music_info_t *music_info = (esp_asp_music_info_t*)event->payload;
+        esp_asp_music_info_t *music_info = (esp_asp_music_info_t *)event->payload;
         ESP_LOGW(TAG, "%p rate:%d, channels:%d, bits:%d", dec, music_info->sample_rate, music_info->channels, music_info->bits);
         dec->on_info(music_info->sample_rate, music_info->channels, music_info->bits, dec->ctx);
     } else if (event->type == ESP_ASP_EVENT_TYPE_STATE) {
         esp_asp_state_t st = 0;
         memcpy(&st, event->payload, event->payload_size);
         ESP_LOGW(TAG, "Get State, %d,%s", st, esp_audio_simple_player_state_to_str(st));
-        if (st == ESP_ASP_STATE_STOPPED || st == ESP_ASP_STATE_FINISHED) {
+        if (st == ESP_ASP_STATE_STOPPED || st == ESP_ASP_STATE_FINISHED || st == ESP_ASP_STATE_ERROR) {
             dec->finished = true;
         }
     }
@@ -81,13 +81,15 @@ static int on_event_callback(esp_asp_event_pkt_t *event, void *ctx)
 
 static void decode_task(void *arg)
 {
-    dec_t *dec = (dec_t*) arg;
+    dec_t *dec = (dec_t *)arg;
     esp_asp_cfg_t cfg = {
         .prev = on_pre_run,
         .out.cb = out_data_callback,
         .out.user_ctx = dec,
         .task_core = dec->core,
         .task_prio = 5,
+        .task_stack = 6 * 1024,
+        .task_stack_in_ext = true,
     };
     printf("Task run on core %d\n", dec->core);
     esp_asp_handle_t handle = NULL;

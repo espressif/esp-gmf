@@ -125,8 +125,11 @@ TEST_CASE("Test basic arithmetic type arguments description", "[ESP_GMF_METHOD]"
 
     memset(buf, 0, cnt);
     esp_gmf_element_exe_method((esp_gmf_element_handle_t)dec, "get_name", buf, cnt);
-    printf("%s\n", buf);
-    TEST_ASSERT_NOT_EQUAL(0, strcasecmp(name, (char *)buf));
+    printf("%.*s\n", (int)cnt, buf);
+    // The name fills the whole argument, the decoder keeps it as a C string truncated by one character
+    TEST_ASSERT_EQUAL(cnt, strlen(name));
+    TEST_ASSERT_EQUAL(cnt - 1, strnlen((char *)buf, cnt));
+    TEST_ASSERT_EQUAL_MEMORY(name, buf, cnt - 1);
 
     // Check uint64_t
     cnt = 0;
@@ -141,7 +144,9 @@ TEST_CASE("Test basic arithmetic type arguments description", "[ESP_GMF_METHOD]"
     memset(buf, 0, cnt);
     uint64_t x_out = 0;
     esp_gmf_element_exe_method((esp_gmf_element_handle_t)dec, "get_size", buf, cnt);
-    TEST_ASSERT_NOT_EQUAL(x, x_out);
+    esp_gmf_method_found(method_head, "get_size", &method1);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_args_extract_value(method1->args_desc, "size", buf, cnt, (uint32_t *)&x_out));
+    TEST_ASSERT_EQUAL_UINT64(x, x_out);
 
     // Check uint64_t and uint8_t
     cnt = 0;
@@ -161,10 +166,13 @@ TEST_CASE("Test basic arithmetic type arguments description", "[ESP_GMF_METHOD]"
     esp_gmf_args_set_value(method1->args_desc, "filter", buf, (uint8_t *)&filter, sizeof(filter));
     esp_gmf_element_exe_method((esp_gmf_element_handle_t)dec, "set_filter", buf, cnt);
 
+    // Index 0 in the cleared buffer selects the filter set last
     memset(buf, 0, cnt);
     esp_gmf_element_exe_method((esp_gmf_element_handle_t)dec, "get_filter", buf, cnt);
     x_out = 0;
-    TEST_ASSERT_NOT_EQUAL(filter, x_out);
+    esp_gmf_method_found(method_head, "get_filter", &method1);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_args_extract_value(method1->args_desc, "filter", buf, cnt, (uint32_t *)&x_out));
+    TEST_ASSERT_EQUAL_UINT64(filter, x_out);
 
     esp_gmf_element_process_close((esp_gmf_element_handle_t)dec, NULL);
     esp_gmf_obj_delete(dec);
@@ -271,7 +279,8 @@ TEST_CASE("Test structure description", "[ESP_GMF_METHOD]")
     uint32_t e2 = 0;
     uint32_t f2 = 0;
     uint32_t val2 = 0;
-    char out_name[16] = {0};
+    char out_name[strlen(name) + 1];
+    memset(out_name, 0, strlen(name) + 1);
 
     esp_gmf_args_extract_value(method1->args_desc, "a", buf, cnt, &a2);
     esp_gmf_args_extract_value(method1->args_desc, "b", buf, cnt, &b2);
@@ -290,7 +299,8 @@ TEST_CASE("Test structure description", "[ESP_GMF_METHOD]")
     TEST_ASSERT_EQUAL(e, e2);
     TEST_ASSERT_EQUAL(f, f2);
     TEST_ASSERT_EQUAL(val, val2);
-    TEST_ASSERT_NOT_EQUAL(0, strcasecmp(name, (char *)out_name));
+    TEST_ASSERT_EQUAL(strlen(out_name), strlen(name));
+    TEST_ASSERT_EQUAL_MEMORY(name, out_name, strlen(name));
 
     esp_gmf_element_process_close((esp_gmf_element_handle_t)dec, NULL);
     esp_gmf_obj_delete(dec);
@@ -344,4 +354,94 @@ TEST_CASE("Test argument constraint metadata", "[ESP_GMF_METHOD]")
 
     esp_gmf_args_desc_destroy(args);
     esp_gmf_args_desc_destroy(copied);
+}
+
+static void assert_args_desc_copy(const esp_gmf_args_desc_t *src, const esp_gmf_args_desc_t *dst)
+{
+    while (src != NULL && dst != NULL) {
+        TEST_ASSERT_NOT_EQUAL(src, dst);
+        TEST_ASSERT_EQUAL_STRING(src->name, dst->name);
+        TEST_ASSERT_EQUAL(src->type, dst->type);
+        TEST_ASSERT_EQUAL(src->size, dst->size);
+        TEST_ASSERT_EQUAL(src->offset, dst->offset);
+        TEST_ASSERT_EQUAL_PTR(src->constraint, dst->constraint);
+        if (src->val == NULL) {
+            TEST_ASSERT_NULL(dst->val);
+        } else {
+            TEST_ASSERT_NOT_NULL(dst->val);
+            assert_args_desc_copy(src->val, dst->val);
+        }
+        src = src->next;
+        dst = dst->next;
+    }
+    TEST_ASSERT_NULL(src);
+    TEST_ASSERT_NULL(dst);
+}
+
+TEST_CASE("Test argument description copy", "[ESP_GMF_METHOD]")
+{
+    static const esp_gmf_arg_constraint_t range = {
+        .minimum.u64 = 1,
+        .maximum.u64 = 8,
+        .step.u64 = 1,
+    };
+    static const char *names[] = {
+        "n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7",
+    };
+    esp_gmf_args_desc_t *copied = NULL;
+
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_INVALID_ARG, esp_gmf_args_desc_copy(NULL, &copied));
+
+    /* Long sibling list: the copy walks `next` in one frame */
+    esp_gmf_args_desc_t *flat = NULL;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                          esp_gmf_args_desc_append(&flat, names[i], ESP_GMF_ARGS_TYPE_UINT32,
+                                                   sizeof(uint32_t), i * sizeof(uint32_t)));
+    }
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_args_desc_copy(flat, &copied));
+    assert_args_desc_copy(flat, copied);
+    TEST_ASSERT_EQUAL(sizeof(names) / sizeof(names[0]), esp_gmf_args_desc_count(copied));
+    esp_gmf_args_desc_destroy(copied);
+    copied = NULL;
+    TEST_ASSERT_EQUAL_STRING("n0", flat->name);
+    TEST_ASSERT_EQUAL_STRING("n7", flat->next->next->next->next->next->next->next->name);
+    esp_gmf_args_desc_destroy(flat);
+
+    /* Nested `val` plus a sibling, including a second nesting level */
+    esp_gmf_args_desc_t *inner = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_args_desc_append(&inner, "a", ESP_GMF_ARGS_TYPE_UINT8, sizeof(uint8_t), 0));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_args_desc_append(&inner, "b", ESP_GMF_ARGS_TYPE_UINT32, sizeof(uint32_t), sizeof(uint8_t)));
+
+    esp_gmf_args_desc_t *mid = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_args_desc_append_array(&mid, "first", inner, sizeof(uint8_t) + sizeof(uint32_t), 0));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_args_desc_append(&mid, "value", ESP_GMF_ARGS_TYPE_UINT16, sizeof(uint16_t),
+                                               sizeof(uint8_t) + sizeof(uint32_t)));
+
+    esp_gmf_args_desc_t *root = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_args_desc_append_array(&root, "desc", mid,
+                                                     sizeof(uint8_t) + sizeof(uint32_t) + sizeof(uint16_t), 0));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK,
+                      esp_gmf_args_desc_append_with_constraint(&root, "label", ESP_GMF_ARGS_TYPE_INT8, 16,
+                                                               sizeof(uint8_t) + sizeof(uint32_t) + sizeof(uint16_t),
+                                                               &range));
+
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_args_desc_copy(root, &copied));
+    assert_args_desc_copy(root, copied);
+    TEST_ASSERT_EQUAL_PTR(&range, copied->next->constraint);
+    TEST_ASSERT_EQUAL_STRING("a", copied->val->val->name);
+    TEST_ASSERT_EQUAL_STRING("b", copied->val->val->next->name);
+    TEST_ASSERT_NOT_EQUAL(root->val->val, copied->val->val);
+
+    esp_gmf_args_desc_destroy(copied);
+    TEST_ASSERT_EQUAL_STRING("desc", root->name);
+    TEST_ASSERT_EQUAL_STRING("first", root->val->name);
+    TEST_ASSERT_EQUAL_STRING("a", root->val->val->name);
+    TEST_ASSERT_EQUAL_PTR(&range, root->next->constraint);
+    esp_gmf_args_desc_destroy(root);
 }

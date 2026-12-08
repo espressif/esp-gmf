@@ -178,6 +178,7 @@ TEST_CASE("GMF CAPS Iterate test", "[ESP_GMF_CAPS]")
     }
     TEST_ASSERT_EQUAL(cnt, sizeof(support_sample_rate1) / sizeof(uint32_t));
 
+    is_last = false;
     cnt = 0;
     while (is_last == false) {
         uint32_t value = 0;
@@ -212,6 +213,7 @@ TEST_CASE("GMF CAPS Iterate test", "[ESP_GMF_CAPS]")
     }
     TEST_ASSERT_EQUAL(cnt, sizeof(support_stepwise_test) / sizeof(uint32_t));
 
+    is_last = false;
     cnt = 0;
     while (is_last == false) {
         uint32_t value = 0;
@@ -259,6 +261,7 @@ TEST_CASE("GMF CAPS Iterate test", "[ESP_GMF_CAPS]")
     }
     TEST_ASSERT_EQUAL(cnt, sizeof(support_discrete_test) / sizeof(uint32_t));
 
+    is_last = false;
     cnt = 0;
     while (is_last == false) {
         uint32_t value = 0;
@@ -304,6 +307,7 @@ TEST_CASE("GMF CAPS Iterate test", "[ESP_GMF_CAPS]")
     }
     TEST_ASSERT_EQUAL(cnt, sizeof(support_constant_test) / sizeof(uint32_t));
 
+    is_last = false;
     cnt = 0;
     while (is_last == false) {
         uint32_t value = 0;
@@ -458,6 +462,7 @@ TEST_CASE("GMF Element CAPS test", "[ESP_GMF_CAPS]")
     }
     TEST_ASSERT_EQUAL(cnt, sizeof(support_stepwise_test) / sizeof(uint32_t));
 
+    is_last = false;
     cnt = 0;
     while (is_last == false) {
         uint32_t value = 0;

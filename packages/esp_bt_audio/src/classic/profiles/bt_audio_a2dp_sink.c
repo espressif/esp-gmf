@@ -13,6 +13,8 @@
 #include "freertos/projdefs.h"
 #include "freertos/queue.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "esp_log.h"
 #include "esp_check.h"
@@ -25,12 +27,12 @@
 #endif  /* CONFIG_BT_A2DP_CODEC_AAC_ENABLED */
 
 #include "esp_a2dp_api.h"
-#include "esp_gap_bt_api.h"
 
 #include "esp_bt_audio_defs.h"
+#include "bt_audio_a2dp.h"
 #include "bt_audio_classic_stream.h"
-#include "bt_audio_ops.h"
-#include "bt_audio_evt_dispatcher.h"
+#include "bt_audio_event_notify.h"
+#include "bt_audio_idf_compat.h"
 
 #define A2DP_SINK_DELAY_VALUE      (50)
 #define A2DP_SINK_PROF_TIMEOUT_MS  (5000)
@@ -44,12 +46,18 @@ static const char *TAG = "BT_AUD_A2D_SINK";
 static const char *s_a2d_conn_state_str[]  = {"Disconnected", "Connecting", "Connected", "Disconnecting"};
 static const char *s_a2d_audio_state_str[] = {"Suspended", "Started"};
 
+/**
+ * @brief  A2DP sink profile context
+ */
 typedef struct {
-    esp_a2d_conn_hdl_t                conn_hdl;   /*!< A2DP connection handle */
-    bt_audio_classic_stream_t        *stream;     /*!< Classic stream instance; created on STARTED */
-    esp_bt_audio_stream_codec_info_t  a2d_codec;  /*!< Active/negotiated A2DP codec info */
+    esp_a2d_conn_hdl_t                conn_hdl;        /*!< A2DP connection handle */
+    esp_bd_addr_t                     peer_bda;        /*!< Connected peer address */
+    SemaphoreHandle_t                 stream_lock;     /*!< Stream slot mutex */
+    bt_audio_classic_stream_t        *stream;          /*!< Profile-owned stream instance */
+    esp_bt_audio_stream_codec_info_t  a2d_codec;       /*!< Active negotiated codec information */
+    bool                              deinit_pending;  /*!< True while stack deinitialization is pending */
 #if CONFIG_BT_A2DP_CODEC_AAC_ENABLED
-    esp_a2d_cie_m24_t                 m24;        /*!< Negotiated AAC codec capabilities/config */
+    esp_a2d_cie_m24_t  m24;  /*!< Negotiated AAC codec capabilities */
 #endif  /* CONFIG_BT_A2DP_CODEC_AAC_ENABLED */
 } a2dp_sink_ctx_t;
 
@@ -57,35 +65,65 @@ static a2dp_sink_ctx_t *a2dp_sink = NULL;
 static StaticEventGroup_t s_prof_eg_storage;
 static EventGroupHandle_t s_prof_eg = NULL;
 
+static void a2dp_sink_stream_buff_free(void *audio_buf)
+{
+    esp_a2d_audio_buff_free(audio_buf);
+}
+
+static const bt_audio_classic_stream_data_ops_t a2dp_sink_stream_data_ops = {
+    .audio_buff_free = a2dp_sink_stream_buff_free,
+};
+
+static bt_audio_classic_stream_t *a2dp_sink_retain_stream(a2dp_sink_ctx_t *ctx)
+{
+    bt_audio_classic_stream_t *stream = NULL;
+    if (!ctx || !ctx->stream_lock) {
+        return NULL;
+    }
+    xSemaphoreTake(ctx->stream_lock, portMAX_DELAY);
+    if (ctx->stream && esp_bt_audio_stream_retain(ctx->stream) == ESP_OK) {
+        stream = ctx->stream;
+    }
+    xSemaphoreGive(ctx->stream_lock);
+    return stream;
+}
+
+static bt_audio_classic_stream_t *a2dp_sink_detach_stream(a2dp_sink_ctx_t *ctx)
+{
+    bt_audio_classic_stream_t *stream = NULL;
+    if (!ctx || !ctx->stream_lock) {
+        return NULL;
+    }
+    xSemaphoreTake(ctx->stream_lock, portMAX_DELAY);
+    stream = ctx->stream;
+    ctx->stream = NULL;
+    xSemaphoreGive(ctx->stream_lock);
+    return stream;
+}
+
+static bt_audio_classic_stream_t *a2dp_sink_publish_stream(a2dp_sink_ctx_t *ctx,
+                                                           bt_audio_classic_stream_t *candidate)
+{
+    bt_audio_classic_stream_t *stream = NULL;
+    bool published = false;
+    xSemaphoreTake(ctx->stream_lock, portMAX_DELAY);
+    if (!ctx->stream) {
+        ctx->stream = candidate;
+        published = true;
+    }
+    if (ctx->stream && esp_bt_audio_stream_retain(ctx->stream) == ESP_OK) {
+        stream = ctx->stream;
+    }
+    xSemaphoreGive(ctx->stream_lock);
+    if (!published) {
+        bt_audio_classic_stream_destroy(candidate);
+    }
+    return stream;
+}
+
 static void a2dp_sink_release_stream(void)
 {
-    if (!a2dp_sink || !a2dp_sink->stream) {
-        return;
-    }
-
-    esp_bt_audio_stream_packet_t msg = {
-        .is_done = true,
-    };
-    if (uxQueueSpacesAvailable(a2dp_sink->stream->base.data_q) == 0 &&
-        xQueueReceive(a2dp_sink->stream->base.data_q, &msg, 0) == pdTRUE &&
-        msg.data_owner) {
-        esp_a2d_audio_buff_free(msg.data_owner);
-    }
-    memset(&msg, 0, sizeof(msg));
-    msg.is_done = true;
-    if (xQueueSend(a2dp_sink->stream->base.data_q, &msg, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "A2DP sink failed to send done packet to queue");
-    }
-
-    esp_bt_audio_event_stream_st_t event_data = {
-        .stream_handle = a2dp_sink->stream,
-    };
-    event_data.state = ESP_BT_AUDIO_STREAM_STATE_STOPPED;
-    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
-    event_data.state = ESP_BT_AUDIO_STREAM_STATE_RELEASED;
-    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
-    bt_audio_classic_stream_destroy(a2dp_sink->stream);
-    a2dp_sink->stream = NULL;
+    bt_audio_classic_stream_notify_release(a2dp_sink_detach_stream(a2dp_sink));
 }
 
 static int get_sample_rate_from_sbc_info(esp_a2d_cie_sbc_t *sbc_info)
@@ -392,15 +430,19 @@ static void bt_a2d_sink_data_cb(esp_a2d_conn_hdl_t conn_hdl, esp_a2d_audio_buff_
         return;
     }
 
-    if (!a2dp_sink || !a2dp_sink->stream) {
+    bt_audio_classic_stream_t *stream = a2dp_sink_retain_stream(a2dp_sink);
+    if (!stream || atomic_load_explicit(&stream->closing, memory_order_acquire)) {
         ESP_LOGE(TAG, "No sink stream found");
+        if (stream) {
+            esp_bt_audio_stream_release(stream);
+        }
         esp_a2d_audio_buff_free(audio_buf);
         return;
     }
     ESP_LOGD(TAG, "a2dp recv %d", audio_buf->data_len);
     esp_bt_audio_stream_packet_t msg = {0};
-    if (uxQueueSpacesAvailable(a2dp_sink->stream->base.data_q) == 0) {
-        if (xQueueReceive(a2dp_sink->stream->base.data_q, &msg, 0) == pdTRUE) {
+    if (uxQueueSpacesAvailable(stream->base.data_q) == 0) {
+        if (xQueueReceive(stream->base.data_q, &msg, 0) == pdTRUE) {
             if (msg.data_owner) {
                 esp_a2d_audio_buff_free((esp_a2d_audio_buff_t *)msg.data_owner);
             }
@@ -411,10 +453,11 @@ static void bt_a2d_sink_data_cb(esp_a2d_conn_hdl_t conn_hdl, esp_a2d_audio_buff_
     msg.data_owner = audio_buf;
     msg.bad_frame = false;
     msg.is_done = false;
-    if (xQueueSend(a2dp_sink->stream->base.data_q, &msg, 0) != pdTRUE) {
+    if (xQueueSend(stream->base.data_q, &msg, 0) != pdTRUE) {
         ESP_LOGE(TAG, "Failed to send audio buffer to queue");
         esp_a2d_audio_buff_free(audio_buf);
     }
+    esp_bt_audio_stream_release(stream);
 }
 
 static void bt_a2d_event_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p_param)
@@ -446,73 +489,93 @@ static void bt_a2d_event_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p_para
             uint8_t *bda = a2d->conn_stat.remote_bda;
             ESP_LOGI(TAG, "A2DP connection state: %s, addr[%02x:%02x:%02x:%02x:%02x:%02x]",
                      s_a2d_conn_state_str[a2d->conn_stat.state], bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
-            esp_bt_audio_event_connection_st_t event_data = {0};
-            event_data.tech = ESP_BT_AUDIO_TECH_CLASSIC;
+            esp_bt_audio_event_classic_profile_st_t event_data = {
+                .role = ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SNK,
+            };
+            memcpy(event_data.addr, bda, ESP_BD_ADDR_LEN);
             switch (a2d->conn_stat.state) {
+                case ESP_A2D_CONNECTION_STATE_CONNECTING:
+                    event_data.state = ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_CONNECTING;
+                    break;
                 case ESP_A2D_CONNECTION_STATE_CONNECTED:
                     a2dp_sink->conn_hdl = a2d->conn_stat.conn_hdl;
+                    memcpy(a2dp_sink->peer_bda, bda, ESP_BD_ADDR_LEN);
                     ESP_LOGI(TAG, "A2DP connection handle saved: %d", a2dp_sink->conn_hdl);
-                    event_data.connected = true;
-                    memcpy(&event_data.addr, bda, ESP_BD_ADDR_LEN);
-                    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG, &event_data);
+                    event_data.state = ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_CONNECTED;
+                    break;
+                case ESP_A2D_CONNECTION_STATE_DISCONNECTING:
+                    event_data.state = ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_DISCONNECTING;
                     break;
                 case ESP_A2D_CONNECTION_STATE_DISCONNECTED:
+                    event_data.reason = a2d->conn_stat.disc_rsn;
                     a2dp_sink_release_stream();
                     a2dp_sink->conn_hdl = 0;
+                    memset(a2dp_sink->peer_bda, 0, ESP_BD_ADDR_LEN);
                     memset(&a2dp_sink->a2d_codec, 0, sizeof(esp_bt_audio_stream_codec_info_t));
 #if CONFIG_BT_A2DP_CODEC_AAC_ENABLED
                     memset(&a2dp_sink->m24, 0, sizeof(esp_a2d_cie_m24_t));
 #endif  /* CONFIG_BT_A2DP_CODEC_AAC_ENABLED */
                     ESP_LOGI(TAG, "A2DP connection handle cleared");
-                    event_data.connected = false;
-                    memcpy(&event_data.addr, bda, ESP_BD_ADDR_LEN);
-                    bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG, &event_data);
+                    event_data.state = ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_DISCONNECTED;
                     break;
                 default:
-                    break;
+                    return;
             }
+            bt_audio_event_notify(ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG, &event_data);
             break;
         }
         case ESP_A2D_AUDIO_STATE_EVT: {
             a2d = (esp_a2d_cb_param_t *)(p_param);
             ESP_LOGI(TAG, "A2DP audio state: %s (sink)", s_a2d_audio_state_str[a2d->audio_stat.state]);
-            if (!a2dp_sink->stream && ESP_A2D_AUDIO_STATE_STARTED == a2d->audio_stat.state) {
-                esp_err_t ret = bt_audio_classic_stream_create(&a2dp_sink->stream);
+            if (ESP_A2D_AUDIO_STATE_SUSPEND == a2d->audio_stat.state) {
+                a2dp_sink_release_stream();
+                break;
+            }
+            if (ESP_A2D_AUDIO_STATE_STARTED != a2d->audio_stat.state) {
+                break;
+            }
+
+            bt_audio_classic_stream_t *stream = a2dp_sink_retain_stream(a2dp_sink);
+            if (!stream) {
+                bt_audio_classic_stream_t *candidate = NULL;
+                esp_err_t ret = bt_audio_classic_stream_create(&candidate);
                 if (ret != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to create A2DP stream: %s", esp_err_to_name(ret));
                     break;
                 }
-                a2dp_sink->stream->base.profile = ESP_BT_AUDIO_STREAM_PROFILE_CLASSIC_A2DP;
-                a2dp_sink->stream->base.context = ESP_BT_AUDIO_STREAM_CONTEXT_MEDIA;
-                a2dp_sink->stream->conn_handle = a2dp_sink->conn_hdl;
-            }
-
-            if (!a2dp_sink->stream) {
-                break;
-            }
-
-            esp_bt_audio_event_stream_st_t event_data = {0};
-            event_data.stream_handle = a2dp_sink->stream;
-            a2dp_sink->stream->base.direction = ESP_BT_AUDIO_STREAM_DIR_SINK;
-            if (ESP_A2D_AUDIO_STATE_STARTED == a2d->audio_stat.state) {
+                candidate->base.profile = ESP_BT_AUDIO_STREAM_PROFILE_CLASSIC_A2DP;
+                candidate->base.context = ESP_BT_AUDIO_STREAM_CONTEXT_MEDIA;
+                candidate->base.direction = ESP_BT_AUDIO_STREAM_DIR_SINK;
+                candidate->conn_handle = a2dp_sink->conn_hdl;
+                candidate->data_ops = &a2dp_sink_stream_data_ops;
                 if (a2dp_sink->a2d_codec.codec_type == ESP_BT_AUDIO_STREAM_CODEC_UNKNOWN) {
                     ESP_LOGE(TAG, "No negotiated A2DP codec configuration available for sink");
+                    bt_audio_classic_stream_destroy(candidate);
                     break;
                 }
-                memcpy(&a2dp_sink->stream->base.codec_info, &a2dp_sink->a2d_codec, sizeof(esp_bt_audio_stream_codec_info_t));
+                memcpy(&candidate->base.codec_info, &a2dp_sink->a2d_codec,
+                       sizeof(esp_bt_audio_stream_codec_info_t));
 
-                if (!a2dp_sink_prepare_stream_codec_cfg(a2dp_sink->stream)) {
+                if (!a2dp_sink_prepare_stream_codec_cfg(candidate)) {
                     ESP_LOGE(TAG, "Failed to prepare sink codec configuration");
+                    bt_audio_classic_stream_destroy(candidate);
                     break;
                 }
-
-                event_data.state = ESP_BT_AUDIO_STREAM_STATE_ALLOCATED;
-                bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
-                event_data.state = ESP_BT_AUDIO_STREAM_STATE_STARTED;
-                bt_audio_evt_dispatch(ESP_BT_AUDIO_EVT_DST_USR, ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
-            } else if (ESP_A2D_AUDIO_STATE_SUSPEND == a2d->audio_stat.state) {
-                a2dp_sink_release_stream();
+                stream = a2dp_sink_publish_stream(a2dp_sink, candidate);
             }
+
+            if (!stream) {
+                ESP_LOGE(TAG, "A2DP stream is unavailable after publication");
+                break;
+            }
+            esp_bt_audio_event_stream_st_t event_data = {
+                .stream_handle = stream,
+                .state = ESP_BT_AUDIO_STREAM_STATE_ALLOCATED,
+            };
+            bt_audio_event_notify(ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
+            event_data.state = ESP_BT_AUDIO_STREAM_STATE_STARTED;
+            bt_audio_event_notify(ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG, &event_data);
+            esp_bt_audio_stream_release(stream);
             break;
         }
         case ESP_A2D_AUDIO_CFG_EVT: {
@@ -545,14 +608,25 @@ static void bt_a2d_event_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p_para
             esp_a2d_sink_set_delay_value(a2d->a2d_get_delay_value_stat.delay_value + A2DP_SINK_DELAY_VALUE);
             break;
         }
+        case ESP_A2D_SEP_REG_STATE_EVT: {
+            a2d = (esp_a2d_cb_param_t *)(p_param);
+            if (a2d->a2d_sep_reg_stat.reg_state != ESP_A2D_SEP_REG_SUCCESS) {
+                ESP_LOGW(TAG, "A2DP SEP %d register failed: %d", a2d->a2d_sep_reg_stat.seid, a2d->a2d_sep_reg_stat.reg_state);
+            }
+            break;
+        }
         default:
             ESP_LOGI(TAG, "%s unhandled event: %d", __func__, event);
             break;
     }
 }
 
-static esp_err_t a2dp_sink_connect(uint8_t *bda)
+esp_err_t bt_audio_a2dp_sink_connect(uint8_t *bda)
 {
+    if (!a2dp_sink) {
+        ESP_LOGE(TAG, "Connect failed: A2DP sink is not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!bda) {
         ESP_LOGE(TAG, "Invalid BDA for connection");
         return ESP_ERR_INVALID_ARG;
@@ -568,8 +642,12 @@ static esp_err_t a2dp_sink_connect(uint8_t *bda)
     return ret;
 }
 
-static esp_err_t a2dp_sink_disconnect(uint8_t *bda)
+esp_err_t bt_audio_a2dp_sink_disconnect(uint8_t *bda)
 {
+    if (!a2dp_sink) {
+        ESP_LOGE(TAG, "Disconnect failed: A2DP sink is not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!bda) {
         ESP_LOGE(TAG, "Invalid BDA for disconnection");
         return ESP_ERR_INVALID_ARG;
@@ -578,47 +656,67 @@ static esp_err_t a2dp_sink_disconnect(uint8_t *bda)
     ESP_LOGI(TAG, "A2DP sink: Disconnecting from peer: %02x:%02x:%02x:%02x:%02x:%02x",
              bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
 
-    esp_err_t ret = esp_a2d_sink_disconnect(bda);
+    esp_err_t ret;
+#if BT_AUDIO_IDF_CLASSIC_LEGACY_API
+    ret = esp_a2d_sink_disconnect(bda);
+#else
+    ret = esp_a2d_sink_disconnect_by_handle(a2dp_sink->conn_hdl);
+#endif  /* BT_AUDIO_IDF_CLASSIC_LEGACY_API */
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to disconnect from A2DP sink: %s", esp_err_to_name(ret));
     }
     return ret;
 }
 
-static void a2dp_sink_request_stack_deinit(void)
+static esp_err_t a2dp_sink_request_stack_deinit(void)
 {
-    xEventGroupClearBits(s_prof_eg, A2DP_SINK_EG_DEINIT_DONE);
+    if (!a2dp_sink->deinit_pending) {
+        xEventGroupClearBits(s_prof_eg, A2DP_SINK_EG_DEINIT_DONE);
+        a2dp_sink->deinit_pending = true;
 
-    esp_err_t ret = esp_a2d_sink_deinit();
-    if (ret != ESP_OK) {
-        /* The request never reached the BTC task, so no completion event will follow */
-        ESP_LOGW(TAG, "A2DP sink deinit request rejected: %s", esp_err_to_name(ret));
-        return;
+        esp_err_t ret = esp_a2d_sink_deinit();
+        if (ret != ESP_OK) {
+            a2dp_sink->deinit_pending = false;
+            ESP_LOGW(TAG, "A2DP sink deinit request rejected: %s", esp_err_to_name(ret));
+            return ret;
+        }
     }
 
     EventBits_t bits = xEventGroupWaitBits(s_prof_eg, A2DP_SINK_EG_DEINIT_DONE, pdTRUE, pdFALSE,
                                            pdMS_TO_TICKS(A2DP_SINK_PROF_TIMEOUT_MS));
     if ((bits & A2DP_SINK_EG_DEINIT_DONE) == 0) {
         ESP_LOGW(TAG, "A2DP sink deinit: completion not reported within %d ms", A2DP_SINK_PROF_TIMEOUT_MS);
+        return ESP_ERR_TIMEOUT;
     }
+    return ESP_OK;
 }
 
 esp_err_t bt_audio_a2dp_sink_init()
 {
+    esp_err_t ret = ESP_OK;
+    bool stack_inited = false;
     if (a2dp_sink) {
         ESP_LOGW(TAG, "A2DP sink already initialized");
         return ESP_ERR_INVALID_STATE;
     }
     a2dp_sink = heap_caps_calloc_prefer(1, sizeof(a2dp_sink_ctx_t), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     ESP_RETURN_ON_FALSE(a2dp_sink, ESP_ERR_NO_MEM, TAG, "Failed to malloc space for a2dp_sink");
+    a2dp_sink->stream_lock = xSemaphoreCreateMutex();
+    if (!a2dp_sink->stream_lock) {
+        ESP_LOGE(TAG, "A2DP sink initialization failed: no memory for stream mutex");
+        free(a2dp_sink);
+        a2dp_sink = NULL;
+        return ESP_ERR_NO_MEM;
+    }
 
     if (!s_prof_eg) {
         s_prof_eg = xEventGroupCreateStatic(&s_prof_eg_storage);
     }
     xEventGroupClearBits(s_prof_eg, A2DP_SINK_EG_INIT_DONE | A2DP_SINK_EG_DEINIT_DONE);
 
-    ESP_ERROR_CHECK(esp_a2d_register_callback(&bt_a2d_event_cb));
-    ESP_ERROR_CHECK(esp_a2d_sink_init());
+    ESP_GOTO_ON_ERROR(esp_a2d_register_callback(&bt_a2d_event_cb), fail, TAG, "esp_a2d_register_callback failed");
+    ESP_GOTO_ON_ERROR(esp_a2d_sink_init(), fail, TAG, "esp_a2d_sink_init failed");
+    stack_inited = true;
     EventBits_t bits = xEventGroupWaitBits(s_prof_eg, A2DP_SINK_EG_INIT_DONE, pdTRUE, pdFALSE,
                                            pdMS_TO_TICKS(A2DP_SINK_PROF_TIMEOUT_MS));
     if ((bits & A2DP_SINK_EG_INIT_DONE) == 0) {
@@ -626,27 +724,55 @@ esp_err_t bt_audio_a2dp_sink_init()
         a2dp_sink_request_stack_deinit();
         a2dp_sink_ctx_t *ctx = a2dp_sink;
         a2dp_sink = NULL;
+        vSemaphoreDelete(ctx->stream_lock);
         free(ctx);
         return ESP_ERR_TIMEOUT;
     }
-    ESP_ERROR_CHECK(esp_a2d_sink_register_audio_data_callback(bt_a2d_sink_data_cb));
+    ESP_GOTO_ON_ERROR(esp_a2d_sink_register_audio_data_callback(bt_a2d_sink_data_cb), fail, TAG,
+                      "esp_a2d_sink_register_audio_data_callback failed");
     uint8_t seid = 0;
 #if CONFIG_BT_A2DP_CODEC_AAC_ENABLED
-    ESP_ERROR_CHECK(a2dp_sink_register_aac_sep(seid++));
+    ESP_GOTO_ON_ERROR(a2dp_sink_register_aac_sep(seid++), fail, TAG, "a2dp_sink_register_aac_sep failed");
 #else
     ESP_LOGW(TAG, "A2DP AAC codec is disabled. Enable CONFIG_BT_A2DP_CODEC_AAC_ENABLED to advertise AAC");
 #endif  /* CONFIG_BT_A2DP_CODEC_AAC_ENABLED */
 
-    ESP_ERROR_CHECK(a2dp_sink_register_sbc_sep(seid));
-
-    esp_bt_audio_classic_ops_t a2dp_sink_ops = {0};
-    bt_audio_ops_get_classic(&a2dp_sink_ops);
-    a2dp_sink_ops.a2d_sink_connect = a2dp_sink_connect;
-    a2dp_sink_ops.a2d_sink_disconnect = a2dp_sink_disconnect;
-    ESP_ERROR_CHECK(bt_audio_ops_set_classic(&a2dp_sink_ops));
+    ESP_GOTO_ON_ERROR(a2dp_sink_register_sbc_sep(seid), fail, TAG, "a2dp_sink_register_sbc_sep failed");
 
     ESP_LOGI(TAG, "A2DP sink: initialized");
     return ESP_OK;
+
+fail:
+    if (stack_inited) {
+        a2dp_sink_request_stack_deinit();
+    }
+    a2dp_sink_ctx_t *ctx = a2dp_sink;
+    a2dp_sink = NULL;
+    vSemaphoreDelete(ctx->stream_lock);
+    free(ctx);
+    return ret;
+}
+
+static void a2dp_sink_disconnect_active(void)
+{
+    if (!a2dp_sink || a2dp_sink->conn_hdl == 0) {
+        return;
+    }
+
+    esp_err_t ret = bt_audio_a2dp_sink_disconnect(a2dp_sink->peer_bda);
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "A2DP sink disconnect before deinit failed: %s", esp_err_to_name(ret));
+    }
+
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(A2DP_SINK_PROF_TIMEOUT_MS);
+    while (a2dp_sink && a2dp_sink->conn_hdl != 0) {
+        if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) {
+            ESP_LOGW(TAG, "A2DP sink disconnect: peer still connected after %d ms",
+                     A2DP_SINK_PROF_TIMEOUT_MS);
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
 }
 
 esp_err_t bt_audio_a2dp_sink_deinit()
@@ -655,16 +781,17 @@ esp_err_t bt_audio_a2dp_sink_deinit()
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (a2dp_sink->stream) {
-        bt_audio_classic_stream_destroy(a2dp_sink->stream);
-        a2dp_sink->stream = NULL;
-    }
+    a2dp_sink_disconnect_active();
+    a2dp_sink_release_stream();
 
-    a2dp_sink_request_stack_deinit();
-    esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+    esp_err_t ret = a2dp_sink_request_stack_deinit();
+    if (ret != ESP_OK) {
+        return ret;
+    }
 
     a2dp_sink_ctx_t *ctx = a2dp_sink;
     a2dp_sink = NULL;
+    vSemaphoreDelete(ctx->stream_lock);
     free(ctx);
 
     ESP_LOGI(TAG, "A2DP sink: deinitialized");

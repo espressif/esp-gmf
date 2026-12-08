@@ -21,11 +21,11 @@
 #define EVT_FINISHED  BIT(0)
 #define EVT_ERROR     BIT(1)
 
-static const char *TAG = "VIDEO_PLAYER";
-
 typedef struct {
     EventGroupHandle_t  evt;
 } player_evt_ctx_t;
+
+static const char *TAG = "VIDEO_PLAYER";
 
 static esp_err_t mount_sdcard(void)
 {
@@ -110,11 +110,11 @@ static void playback(void)
     esp_player_stop(player);
 
 out:
+    video_player_delete(player);
+    player = NULL;
     if (evt != NULL) {
         vEventGroupDelete(evt);
     }
-    video_player_delete(player);
-    player = NULL;
     video_player_teardown();
 }
 

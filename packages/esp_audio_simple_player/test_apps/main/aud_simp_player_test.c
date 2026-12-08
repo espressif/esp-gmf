@@ -57,10 +57,10 @@ static const char *dec_file_path[] = {
     "file://sdcard/test.m4a",
     "file://sdcard/test.aac",
     "file://sdcard/test.amr",
-    "https://dl.espressif.com/dl/audio/gs-16b-2c-44100hz.mp3",
+    "http://192.168.8.31:8008/gs-16b-2c-44100hz.mp3",
     "file://sdcard/test.flac",
     "file://sdcard/test.wav",
-    "https://dl.espressif.com/dl/audio/gs-16b-2c-44100hz.ts",
+    "http://192.168.8.31:8008/gs-16b-2c-44100hz.ts",
     "file://sdcard/test.ts",
     "file://sdcard/test.unknown",
 };
@@ -76,6 +76,55 @@ static int in_data_callback(uint8_t *data, int data_size, void *ctx)
 {
     int ret = fread(data, 1, data_size, ctx);
     ESP_LOGD(TAG, "%s-%d,rd size:%d", __func__, __LINE__, ret);
+    return ret;
+}
+
+typedef struct {
+    FILE         *file;
+    volatile int  call_count;
+} counting_in_ctx_t;
+
+typedef struct {
+    const uint8_t *data;
+    int            size;
+    int            pos;
+    volatile int   read_calls;
+    volatile int   out_bytes;
+    volatile bool  block_out;
+} pcm_sim_ctx_t;
+
+static int pcm_sim_in_callback(uint8_t *data, int data_size, void *ctx)
+{
+    pcm_sim_ctx_t *pcm = (pcm_sim_ctx_t *)ctx;
+    int left = pcm->size - pcm->pos;
+    int n = left < data_size ? left : data_size;
+    pcm->read_calls++;
+    if (n <= 0) {
+        return 0;
+    }
+    memcpy(data, pcm->data + pcm->pos, n);
+    pcm->pos += n;
+    return n;
+}
+
+static int pcm_sim_out_callback(uint8_t *data, int data_size, void *ctx)
+{
+    pcm_sim_ctx_t *pcm = (pcm_sim_ctx_t *)ctx;
+    (void)data;
+    pcm->out_bytes += data_size;
+    // The sink does not pace playback, so hold the worker here to keep the pipeline running.
+    while (pcm->block_out) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return 0;
+}
+
+static int counting_in_data_callback(uint8_t *data, int data_size, void *ctx)
+{
+    counting_in_ctx_t *in_ctx = (counting_in_ctx_t *)ctx;
+    in_ctx->call_count++;
+    int ret = fread(data, 1, data_size, in_ctx->file);
+    ESP_LOGD(TAG, "%s-%d,rd size:%d, calls:%d", __func__, __LINE__, ret, in_ctx->call_count);
     return ret;
 }
 
@@ -292,7 +341,8 @@ TEST_CASE("Playback with raw MP3 data", "[Simple_Player]")
     FILE *in_file = fopen("/sdcard/test.mp3", "rb");
     if (in_file == NULL) {
         ESP_LOGE(TAG, "Open the source file failed, in:%p", in_file);
-        return;
+        teardown_test_environment(&env);
+        TEST_FAIL_MESSAGE("Failed to open /sdcard/test.mp3");
     }
     esp_asp_handle_t handle = create_simple_player(in_data_callback, in_file, mock_event_callback, NULL);
 
@@ -319,6 +369,50 @@ TEST_CASE("Playback with raw MP3 data", "[Simple_Player]")
     TEST_ASSERT_EQUAL(ESP_OK, err);
 
     destroy_simple_player(handle);
+    fclose(in_file);
+    teardown_test_environment(&env);
+}
+
+TEST_CASE("Play file URI then raw URI uses in callback", "[Simple_Player]")
+{
+    esp_log_level_set("*", ESP_LOG_INFO);
+    test_env_t env = {0};
+    setup_test_environment(&env, false, false);
+
+    FILE *in_file = fopen("/sdcard/test.mp3", "rb");
+    if (in_file == NULL) {
+        ESP_LOGE(TAG, "Open the source file failed, in:%p", in_file);
+        teardown_test_environment(&env);
+        TEST_FAIL_MESSAGE("Failed to open /sdcard/test.mp3");
+    }
+    counting_in_ctx_t in_ctx = {
+        .file = in_file,
+        .call_count = 0,
+    };
+    esp_asp_handle_t handle = create_simple_player(counting_in_data_callback, &in_ctx, mock_event_callback, NULL);
+
+    esp_gmf_err_t err = esp_audio_simple_player_run_to_end(handle, "file://sdcard/test.mp3", NULL);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    int file_calls = in_ctx.call_count;
+    TEST_ASSERT_EQUAL(0, file_calls);
+
+    in_ctx.call_count = 0;
+    fseek(in_file, 0, SEEK_SET);
+    err = esp_audio_simple_player_run_to_end(handle, "raw://sdcard/test.mp3", NULL);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    int raw_calls = in_ctx.call_count;
+    TEST_ASSERT_GREATER_THAN(0, raw_calls);
+
+    esp_gmf_pipeline_handle_t pipe = NULL;
+    err = esp_audio_simple_player_get_pipeline(handle, &pipe);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
+    esp_gmf_io_handle_t in_io = NULL;
+    err = esp_gmf_pipeline_get_in(pipe, &in_io);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
+    TEST_ASSERT_NULL(in_io);
+
+    destroy_simple_player(handle);
+    fclose(in_file);
     teardown_test_environment(&env);
 }
 
@@ -393,14 +487,24 @@ TEST_CASE("Play, Advance API run and stop", "[Simple_Player]")
     esp_ae_alc_cfg_t alc_cfg = DEFAULT_ESP_GMF_ALC_CONFIG();
     alc_cfg.channel = 2;
     esp_gmf_element_handle_t alc_hd = NULL;
-    esp_gmf_alc_init(&alc_cfg, &alc_hd);
-    esp_audio_simple_player_register_el(handle, alc_hd);
+    esp_gmf_err_t err = esp_gmf_alc_init(&alc_cfg, &alc_hd);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
+    err = esp_audio_simple_player_register_el(handle, alc_hd);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
 
     const char *name[] = {"aud_dec", "aud_rate_cvt", "aud_ch_cvt", "aud_bit_cvt", "aud_alc"};
-    esp_audio_simple_player_set_pipeline(handle, NULL, name, 5);
+    err = esp_audio_simple_player_set_pipeline(handle, NULL, name, 5, NULL);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
+    esp_gmf_pipeline_handle_t pipe = NULL;
+    err = esp_audio_simple_player_get_pipeline(handle, &pipe);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
+    TEST_ASSERT_NOT_NULL(pipe);
+    esp_gmf_element_handle_t alc_el = NULL;
+    err = esp_gmf_pipeline_get_el_by_name(pipe, "aud_alc", &alc_el);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
 
     const char *uri = "file://sdcard/test.mp3";
-    esp_gmf_err_t err = esp_audio_simple_player_run(handle, uri, NULL);
+    err = esp_audio_simple_player_run(handle, uri, NULL);
     TEST_ASSERT_EQUAL(ESP_OK, err);
     vTaskDelay(1000 / portTICK_PERIOD_MS);
     esp_asp_state_t state;
@@ -423,6 +527,94 @@ TEST_CASE("Play, Advance API run and stop", "[Simple_Player]")
 
     destroy_simple_player(handle);
     teardown_test_environment(&env);
+}
+
+TEST_CASE("Run, reject set_pipeline while playing, replace and run PCM again", "[Simple_Player]")
+{
+    esp_log_level_set("*", ESP_LOG_INFO);
+    const int sample_rate = 16000;
+    const int duration_ms = 200;
+    const int pcm_bytes = sample_rate * duration_ms / 1000 * (int)sizeof(int16_t);
+    int16_t *pcm_data = malloc(pcm_bytes);
+    TEST_ASSERT_NOT_NULL(pcm_data);
+    int samples = pcm_bytes / (int)sizeof(int16_t);
+    for (int i = 0; i < samples; ++i) {
+        pcm_data[i] = (i & 8) ? 1000 : -1000;
+    }
+    pcm_sim_ctx_t pcm = {
+        .data = (const uint8_t *)pcm_data,
+        .size = pcm_bytes,
+        .block_out = true,
+    };
+    esp_asp_cfg_t cfg = {
+        .in.cb = pcm_sim_in_callback,
+        .in.user_ctx = &pcm,
+        .out.cb = pcm_sim_out_callback,
+        .out.user_ctx = &pcm,
+        .task_prio = 5,
+        .task_stack = 6 * 1024,
+    };
+    esp_asp_handle_t handle = NULL;
+    esp_gmf_err_t err = esp_audio_simple_player_new(&cfg, &handle);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    err = esp_audio_simple_player_set_event(handle, mock_event_callback, NULL);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+
+    esp_asp_music_info_t info = {
+        .sample_rate = sample_rate,
+        .channels = 1,
+        .bits = 16,
+    };
+    const char *uri = "raw://sim/tone.pcm";
+    err = esp_audio_simple_player_run(handle, uri, &info);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+
+    for (int i = 0; i < 50; ++i) {
+        if (pcm.out_bytes > 0) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    int held_out = pcm.out_bytes;
+    TEST_ASSERT_GREATER_THAN(0, held_out);
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    const char *manual[] = {"aud_dec"};
+    err = esp_audio_simple_player_set_pipeline(handle, NULL, manual, 1, NULL);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_INVALID_STATE, err);
+    pcm.block_out = false;
+
+    esp_gmf_pipeline_handle_t before = NULL;
+    err = esp_audio_simple_player_get_pipeline(handle, &before);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
+    TEST_ASSERT_NOT_NULL(before);
+
+    err = esp_audio_simple_player_stop(handle);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    err = esp_audio_simple_player_set_pipeline(handle, NULL, manual, 1, NULL);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
+
+    esp_gmf_pipeline_handle_t after = NULL;
+    err = esp_audio_simple_player_get_pipeline(handle, &after);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
+    TEST_ASSERT_NOT_NULL(after);
+
+    esp_gmf_element_handle_t dec_el = NULL;
+    err = esp_gmf_pipeline_get_el_by_name(after, "aud_dec", &dec_el);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, err);
+
+    pcm.pos = 0;
+    pcm.read_calls = 0;
+    pcm.out_bytes = 0;
+    err = esp_audio_simple_player_run_to_end(handle, uri, &info);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    int reads = pcm.read_calls;
+    int written = pcm.out_bytes;
+    TEST_ASSERT_GREATER_THAN(0, reads);
+    TEST_ASSERT_GREATER_THAN(0, written);
+
+    destroy_simple_player(handle);
+    free(pcm_data);
 }
 
 TEST_CASE("Play, pause,resume", "[Simple_Player]")
@@ -497,8 +689,11 @@ TEST_CASE("Play, Multiple-file Sync Playing", "[Simple_Player][leaks=25000]")
     int repeat = 1;
     for (int i = 0; i < repeat; ++i) {
         for (int i = 0; i < sizeof(dec_file_path) / sizeof(char *); ++i) {
-            esp_audio_simple_player_run_to_end(handle, dec_file_path[i], NULL);
-            // TEST_ASSERT_EQUAL(ESP_OK, err);
+            esp_gmf_err_t err = esp_audio_simple_player_run_to_end(handle, dec_file_path[i], NULL);
+            // The file with an unknown extension has no expected result, so only the other files are checked
+            if (strstr(dec_file_path[i], ".unknown") == NULL) {
+                TEST_ASSERT_EQUAL(ESP_OK, err);
+            }
             ESP_GMF_MEM_SHOW(TAG);
         }
     }

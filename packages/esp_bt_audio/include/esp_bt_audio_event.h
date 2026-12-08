@@ -8,7 +8,6 @@
 
 #include "esp_bt_audio_defs.h"
 #include "esp_bt_audio_stream.h"
-#include "esp_bt_audio_host.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,24 +17,26 @@ extern "C" {
  * @brief  Enumeration for Bluetooth events
  */
 typedef enum {
-    ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG,  /*!< Connection state changed event, the event data is esp_bt_audio_event_connection_st_t */
-    ESP_BT_AUDIO_EVENT_CONNECTION_FAILED,     /*!< Connection attempt failed event, the event data is esp_bt_audio_event_connection_failed_t */
-    ESP_BT_AUDIO_EVENT_DISCOVERY_STATE_CHG,   /*!< Discovery state changed event, the event data is esp_bt_audio_event_discovery_st_t */
-    ESP_BT_AUDIO_EVENT_DEVICE_DISCOVERED,     /*!< Device discovered event, the event data is esp_bt_audio_event_device_discovered_t */
-    ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG,      /*!< Stream state changed event, the event data is esp_bt_audio_event_stream_st_t */
-    ESP_BT_AUDIO_EVENT_MEDIA_CTRL_CMD,        /*!< Media control command received event, the event data is esp_bt_audio_event_media_ctrl_t */
-    ESP_BT_AUDIO_EVENT_PLAYBACK_STATUS_CHG,   /*!< Playback status changed event, the event data is esp_bt_audio_event_playback_status_t */
-    ESP_BT_AUDIO_EVENT_PLAYBACK_METADATA,     /*!< Playback metadata event, the event data is esp_bt_audio_event_playback_metadata_t */
-    ESP_BT_AUDIO_EVENT_VOL_ABSOLUTE,          /*!< Absolute volume set event, the event data is esp_bt_audio_event_vol_absolute_t */
-    ESP_BT_AUDIO_EVENT_VOL_RELATIVE,          /*!< Relative volume set event, the event data is esp_bt_audio_event_vol_relative_t */
-    ESP_BT_AUDIO_EVENT_TEL_STATUS_CHG,        /*!< Telephony status changed event, the event data is esp_bt_audio_event_tel_status_chg_t */
-    ESP_BT_AUDIO_EVENT_CALL_STATE_CHG,        /*!< Call state changed event, the event data is esp_bt_audio_event_call_state_t */
-    ESP_BT_AUDIO_EVENT_PHONEBOOK_COUNT,       /*!< Phonebook count event, the event data is uint16_t */
-    ESP_BT_AUDIO_EVENT_PHONEBOOK_ENTRY,       /*!< Phonebook entry event, the event data is esp_bt_audio_pb_entry_t */
-    ESP_BT_AUDIO_EVENT_PHONEBOOK_HISTORY,     /*!< Phonebook history event, the event data is esp_bt_audio_pb_history_t */
-    ESP_BT_AUDIO_EVENT_BIG_SYNC_LOST,         /*!< LE Audio BIG sync lost event */
-    ESP_BT_AUDIO_EVENT_PA_SYNC_LOST,          /*!< LE Audio PA sync lost event */
-    ESP_BT_AUDIO_EVENT_UNICAST_REJECTED,      /*!< Unicast rejected an acceptor, the event data is esp_bt_audio_event_unicast_rejected_t */
+    ESP_BT_AUDIO_EVENT_CLASSIC_PROFILE_STATE_CHG,        /*!< Classic profile state event, data is esp_bt_audio_event_classic_profile_st_t */
+    ESP_BT_AUDIO_EVENT_LE_PEER_STATE_CHG,                /*!< LE peer state event, data is esp_bt_audio_event_le_peer_st_t */
+    ESP_BT_AUDIO_EVENT_LE_SERVICE_DISCOVERY_STATE_CHG,   /*!< LE service discovery event, data is esp_bt_audio_event_le_service_discovery_st_t */
+    ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITY_STATE_CHG,   /*!< Remote capability event, data is esp_bt_audio_event_le_remote_capability_st_t */
+    ESP_BT_AUDIO_EVENT_LE_REMOTE_CAPABILITIES_COMPLETE,  /*!< Remote capability completion event, data is esp_bt_audio_le_remote_capability_snapshot_t */
+    ESP_BT_AUDIO_EVENT_STREAM_STATE_CHG,                 /*!< Stream state changed event, the event data is esp_bt_audio_event_stream_st_t */
+    ESP_BT_AUDIO_EVENT_MEDIA_CTRL_CMD,                   /*!< Media control command received event, the event data is esp_bt_audio_event_media_ctrl_t */
+    ESP_BT_AUDIO_EVENT_PLAYBACK_STATUS_CHG,              /*!< Playback status changed event, the event data is esp_bt_audio_event_playback_status_t */
+    ESP_BT_AUDIO_EVENT_PLAYBACK_METADATA,                /*!< Playback metadata event, the event data is esp_bt_audio_event_playback_metadata_t */
+    ESP_BT_AUDIO_EVENT_VOL_ABSOLUTE,                     /*!< Absolute volume set event, the event data is esp_bt_audio_event_vol_absolute_t */
+    ESP_BT_AUDIO_EVENT_VOL_RELATIVE,                     /*!< Relative volume set event, the event data is esp_bt_audio_event_vol_relative_t */
+    ESP_BT_AUDIO_EVENT_TEL_STATUS_CHG,                   /*!< Telephony status changed event, the event data is esp_bt_audio_event_tel_status_chg_t */
+    ESP_BT_AUDIO_EVENT_CALL_STATE_CHG,                   /*!< Call state changed event, the event data is esp_bt_audio_event_call_state_t */
+    ESP_BT_AUDIO_EVENT_PHONEBOOK_COUNT,                  /*!< Phonebook count event, the event data is uint16_t */
+    ESP_BT_AUDIO_EVENT_PHONEBOOK_ENTRY,                  /*!< Phonebook entry event, the event data is esp_bt_audio_pb_entry_t */
+    ESP_BT_AUDIO_EVENT_PHONEBOOK_HISTORY,                /*!< Phonebook history event, the event data is esp_bt_audio_pb_history_t */
+    ESP_BT_AUDIO_EVENT_BIG_SYNC_LOST,                    /*!< LE Audio BIG sync lost event */
+    ESP_BT_AUDIO_EVENT_PA_SYNC_LOST,                     /*!< LE Audio PA sync lost event */
+    ESP_BT_AUDIO_EVENT_UNICAST_REJECTED,                 /*!< Unicast rejected an acceptor, the event data is esp_bt_audio_event_unicast_rejected_t */
+    ESP_BT_AUDIO_EVENT_MIC_MUTE,                         /*!< Microphone mute changed, the event data is esp_bt_audio_event_mic_mute_t */
 } esp_bt_audio_event_t;
 
 /**
@@ -49,68 +50,86 @@ typedef enum {
 } esp_bt_audio_unicast_reject_reason_t;
 
 /**
- * @brief  Connection state changed event data
- */
-typedef struct {
-    esp_bt_audio_tech_t  tech;          /*!< Bluetooth technology (Classic/LE) */
-    bool                 connected;     /*!< Connection state */
-    uint8_t              addr[6];       /*!< Remote device Bluetooth address */
-    uint16_t             conn_handle;   /*!< LE ACL handle; zero for Classic events */
-} esp_bt_audio_event_connection_st_t;
-
-/**
- * @brief  Connection attempt failed event data
+ * @brief  Classic profile state changed event data
  *
- *         Posted when an LE connection attempt fails before the peer is
- *         reported as connected. Distinct from
- *         `ESP_BT_AUDIO_EVENT_CONNECTION_STATE_CHG` with `connected == false`,
- *         which means an established connection was later dropped.
+ * @note  A2DP and HFP report all four profile states. AVRCP and PBAP report
+ *       connected and disconnected states because their backends expose no
+ *       intermediate transition callbacks.
  */
 typedef struct {
-    esp_bt_audio_tech_t  tech;     /*!< Bluetooth technology; currently LE only */
-    uint8_t              addr[6];  /*!< Remote device Bluetooth address */
-    uint8_t              reason;   /*!< Host/controller failure status or disconnect reason */
-} esp_bt_audio_event_connection_failed_t;
+    esp_bt_audio_role_t                   role;     /*!< Local Classic profile role */
+    esp_bt_audio_classic_profile_state_t  state;    /*!< Profile connection state */
+    uint8_t                               addr[6];  /*!< Remote address, MSB-first */
+    uint32_t                              reason;   /*!< Backend status or disconnection reason, zero when unavailable */
+} esp_bt_audio_event_classic_profile_st_t;
 
 /**
- * @brief  Discovery state changed event data
+ * @brief  LE peer state changed event data
  */
 typedef struct {
-    esp_bt_audio_tech_t  tech;         /*!< Bluetooth technology (Classic/LE) */
-    bool                 discovering;  /*!< Discovery state */
-} esp_bt_audio_event_discovery_st_t;
+    esp_bt_audio_le_peer_state_t  state;        /*!< LE peer lifecycle state */
+    uint8_t                       addr[6];      /*!< Remote address, LSB-first */
+    uint16_t                      conn_handle;  /*!< LE ACL handle, or UINT16_MAX before ACL establishment */
+    int32_t                       reason;       /*!< Host, controller, or security status; zero on success */
+} esp_bt_audio_event_le_peer_st_t;
 
 /**
- * @brief  Device discovered event data
+ * @brief  LE service discovery state changed event data
  */
 typedef struct {
-    esp_bt_audio_tech_t  tech;                                      /*!< Bluetooth technology (Classic/LE) */
-    uint8_t              addr[6];                                   /*!< Bluetooth device address */
-    char                 name[ESP_BT_AUDIO_HOST_MAX_DEV_NAME_LEN];  /*!< Device name (null-terminated string) */
-    int32_t              rssi;                                      /*!< Signal strength (RSSI) */
-    union {
-        struct {
-            uint32_t  cod;  /*!< Class of Device (for Classic Bluetooth only) */
-        } classic;          /*!< Classic Bluetooth specific discovery data */
-        struct {
-            uint8_t   addr_type;           /*!< LE peer address type */
-            uint8_t   sid;                 /*!< LE advertising SID */
-            char      broadcast_name[30];  /*!< LE broadcast name if present */
-            uint32_t  broadcast_id;        /*!< LE broadcast ID if present, otherwise 0 */
-            bool      bass_included;       /*!< True if BASS service is advertised */
-            bool      pacs_included;       /*!< True if PACS service is advertised */
-            bool      connectable;         /*!< True if the advertising event is connectable */
-            bool      bonded;              /*!< True if the peer is present in the local bond database */
-            uint16_t  tmap_role;           /*!< Advertised TMAP role bitmap, or 0 if absent */
-        } le;                              /*!< LE specific discovery data */
-    } disc_data;                           /*!< Discovery data union */
-} esp_bt_audio_event_device_discovered_t;
+    uint16_t                                   conn_handle;  /*!< LE ACL handle */
+    esp_bt_audio_le_service_discovery_state_t  state;        /*!< Current service discovery state */
+    int32_t                                    status;       /*!< Backend status, zero on success */
+} esp_bt_audio_event_le_service_discovery_st_t;
+
+/**
+ * @brief  Data discovered for a remote TMAP capability
+ */
+typedef struct {
+    uint32_t  roles;  /*!< ESP_BLE_AUDIO_TMAP_ROLE_* bits reported by remote TMAS */
+} esp_bt_audio_le_remote_tmap_capability_data_t;
+
+/**
+ * @brief  Capability-specific data discovered for a remote LE Audio peer
+ */
+typedef union {
+    esp_bt_audio_le_remote_tmap_capability_data_t  tmap;  /*!< Data for ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_TMAP */
+} esp_bt_audio_le_remote_capability_data_t;
+
+/**
+ * @brief  Remote LE capability state changed event data
+ */
+typedef struct {
+    uint16_t                                  conn_handle;  /*!< LE ACL handle */
+    esp_bt_audio_le_remote_capability_t       capability;   /*!< Remote capability whose state changed */
+    esp_bt_audio_le_capability_state_t        state;        /*!< Current discovery state */
+    int32_t                                   status;       /*!< Backend status; zero for available, unavailable or skipped */
+    esp_bt_audio_le_remote_capability_data_t  data;         /*!< Capability-specific data; valid when state is available */
+} esp_bt_audio_event_le_remote_capability_st_t;
+
+/**
+ * @brief  Remote LE capability discovery snapshot
+ */
+typedef struct {
+    uint16_t  conn_handle;     /*!< LE ACL handle */
+    uint32_t  attempted;       /*!< Remote capabilities included in discovery */
+    uint32_t  available;       /*!< Successfully discovered remote capabilities */
+    uint32_t  unavailable;     /*!< Optional remote capabilities not found */
+    uint32_t  failed;          /*!< Remote capabilities whose discovery failed */
+    uint32_t  skipped;         /*!< Capabilities whose discovery was skipped (prerequisite missing) */
+    uint32_t  tmap_role_mask;  /*!< ESP_BLE_AUDIO_TMAP_ROLE_* bits reported by remote TMAS */
+} esp_bt_audio_le_remote_capability_snapshot_t;
 
 /**
  * @brief  Stream state changed event data
+ *
+ * @note  `stream_handle` is borrowed and remains valid only until the event callback returns.
+ *        Call esp_bt_audio_stream_retain() during the callback before storing it, and pair
+ *        every successful retain with esp_bt_audio_stream_release().
  */
 typedef struct {
-    esp_bt_audio_stream_handle_t  stream_handle;  /*!< Stream handle */
+    esp_bt_audio_stream_handle_t  stream_handle;  /*!< Borrowed stream handle, valid only during the event callback;
+                                                       retain it to store beyond the callback */
     esp_bt_audio_stream_state_t   state;          /*!< Stream state */
 } esp_bt_audio_event_stream_st_t;
 
@@ -171,10 +190,32 @@ typedef struct {
 } esp_bt_audio_event_unicast_rejected_t;
 
 /**
+ * @brief  Microphone mute state changed
+ *
+ *         Posted when the local MICP Microphone Device reports its mute value,
+ *         including a remote write and the completion of a local mute change.
+ */
+typedef struct {
+    esp_bt_audio_mic_mute_state_t  mute;  /*!< Microphone mute state */
+} esp_bt_audio_event_mic_mute_t;
+
+/**
  * @brief  Callback function type for Bluetooth events
  *
+ * @note  The callback is invoked synchronously in the context that reports the
+ *         event; there is no dedicated event-dispatch task. Return promptly and
+ *         do not block or call APIs that may wait on the same Bluetooth host or
+ *         profile task. `esp_bt_audio_deinit()` waits for an active callback to
+ *         return. Calling it from this callback returns ESP_ERR_INVALID_STATE
+ *         and does not change lifecycle state.
+ *
+ * @note  The callback is not ISR-safe. `event_data` and any memory referenced
+ *         by it remain valid only until the callback returns. Deep-copy ordinary
+ *         payloads before queuing them. For stream events, retain `stream_handle`
+ *         during the callback and release it after asynchronous use.
+ *
  * @param[in]  event       Event ID
- * @param[in]  event_data  Pointer to event data
+ * @param[in]  event_data  Pointer to callback-scoped event data
  * @param[in]  user_data   User data pointer
  */
 typedef void (*esp_bt_audio_event_cb_t)(esp_bt_audio_event_t event, void *event_data, void *user_data);

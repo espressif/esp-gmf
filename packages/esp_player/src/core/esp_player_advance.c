@@ -9,8 +9,16 @@
 
 #include "esp_player_advance.h"
 #include "esp_fourcc.h"
+#include "player_events.h"
 #include "player_internal.h"
 #include "player_submit_frame.h"
+
+static inline bool player_can_submit_frame(const esp_player_stream_t *stream)
+{
+    esp_player_state_t st = __atomic_load_n(&stream->main_state, __ATOMIC_SEQ_CST);
+    bool stopping = __atomic_load_n(&stream->is_stop, __ATOMIC_SEQ_CST);
+    return !stopping && (st == ESP_PLAYER_STATE_PLAYING || st == ESP_PLAYER_STATE_PREPARING);
+}
 
 void player_free_custom_elements(esp_player_stream_t *stream)
 {
@@ -29,22 +37,27 @@ esp_player_err_t esp_player_set_custom_elements(esp_player_handle_t handle,
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to set custom elements. state: %d", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
     if (custom == NULL) {
         player_free_custom_elements(stream);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_OK;
     }
     if (stream->custom_elements == NULL) {
         stream->custom_elements = (esp_player_custom_elements_t *)calloc(1, sizeof(esp_player_custom_elements_t));
         if (stream->custom_elements == NULL) {
             ESP_LOGE(ESP_PLAYER_TAG, "Failed to allocate custom elements");
+            PLAYER_STREAM_UNLOCK(stream);
             return ESP_PLAYER_ERR_NO_MEM;
         }
     }
     *stream->custom_elements = *custom;
+    PLAYER_STREAM_UNLOCK(stream);
     return ESP_PLAYER_ERR_OK;
 }
 
@@ -55,11 +68,15 @@ esp_player_err_t esp_player_set_dec_cfg(esp_player_handle_t handle, esp_player_f
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to set dec cfg. state: %d", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
-    return player_set_dec_cfg_impl(stream, type, cfg, cfg_sz);
+    esp_player_err_t ret = player_set_dec_cfg_impl(stream, type, cfg, cfg_sz);
+    PLAYER_STREAM_UNLOCK(stream);
+    return ret;
 }
 
 esp_player_err_t esp_player_set_track_info(esp_player_handle_t handle,
@@ -70,39 +87,58 @@ esp_player_err_t esp_player_set_track_info(esp_player_handle_t handle,
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to set track info. state: %d", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
     if (info->track_type == ESP_PLAYER_TRACK_TYPE_VIDEO) {
-        return player_set_video_track_info(stream, &info->video_info);
+        esp_player_err_t ret = player_set_video_track_info(stream, &info->video_info);
+        PLAYER_STREAM_UNLOCK(stream);
+        return ret;
     }
     if (info->track_type == ESP_PLAYER_TRACK_TYPE_AUDIO) {
-        return player_set_audio_track_info(stream, &info->audio_info);
+        esp_player_err_t ret = player_set_audio_track_info(stream, &info->audio_info);
+        PLAYER_STREAM_UNLOCK(stream);
+        return ret;
     }
+    PLAYER_STREAM_UNLOCK(stream);
     ESP_LOGE(ESP_PLAYER_TAG, "Invalid track_type: %d", (int)info->track_type);
     return ESP_PLAYER_ERR_INVALID_ARG;
 }
 
 esp_player_err_t esp_player_submit_frame(esp_player_handle_t handle, esp_player_frame_t *frame, uint32_t timeout_ms)
 {
-    if (handle == NULL || frame == NULL || frame->data == NULL) {
+    if (handle == NULL || frame == NULL || (frame->data == NULL && (!frame->eos || frame->data_len > 0))) {
         ESP_LOGE(ESP_PLAYER_TAG, "Invalid argument, handle: %p, frame: %p, frame->data: %p", handle, frame, frame == NULL ? NULL : frame->data);
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
-    if (stream->main_state != ESP_PLAYER_STATE_PLAYING && stream->main_state != ESP_PLAYER_STATE_PREPARING) {
+    if (!player_can_submit_frame(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to submit frame. state: %d", stream->main_state);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
+    __atomic_add_fetch(&stream->submit_inflight, 1, __ATOMIC_SEQ_CST);
+    if (!player_can_submit_frame(stream)) {
+        if (__atomic_sub_fetch(&stream->submit_inflight, 1, __ATOMIC_SEQ_CST) == 0) {
+            player_set_events(stream, _CTRL_SUBMIT_IDLE);
+        }
+        ESP_LOGE(ESP_PLAYER_TAG, "Failed to submit frame. state: %d", stream->main_state);
+        return ESP_PLAYER_ERR_INVALID_STATE;
+    }
+    esp_player_err_t ret = ESP_PLAYER_ERR_NOT_SUPPORT;
     if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_FILL) {
-        return player_submit_frame_fill(stream, frame, timeout_ms);
+        ret = player_submit_frame_fill(stream, frame, timeout_ms);
+    } else if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_BLOCK) {
+        ret = player_submit_frame_block(stream, frame);
+    } else {
+        ESP_LOGE(ESP_PLAYER_TAG, "Failed to submit frame: set correct url first");
     }
-    if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_BLOCK) {
-        return player_submit_frame_block(stream, frame);
+    if (__atomic_sub_fetch(&stream->submit_inflight, 1, __ATOMIC_SEQ_CST) == 0) {
+        player_set_events(stream, _CTRL_SUBMIT_IDLE);
     }
-    ESP_LOGE(ESP_PLAYER_TAG, "Failed to submit frame: set correct url first");
-    return ESP_PLAYER_ERR_NOT_SUPPORT;
+    return ret;
 }
 
 esp_player_err_t esp_player_set_task_config(esp_player_handle_t handle, const esp_player_task_config_t *config)
@@ -112,11 +148,15 @@ esp_player_err_t esp_player_set_task_config(esp_player_handle_t handle, const es
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to set task config. state: %d", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
-    return player_set_task_config_impl(stream, config);
+    esp_player_err_t ret = player_set_task_config_impl(stream, config);
+    PLAYER_STREAM_UNLOCK(stream);
+    return ret;
 }
 
 esp_player_err_t esp_player_set_buffer_config(esp_player_handle_t handle, const esp_player_buffer_config_t *config)
@@ -126,11 +166,15 @@ esp_player_err_t esp_player_set_buffer_config(esp_player_handle_t handle, const 
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to set buffer config. state: %d", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
-    return player_set_buffer_config_impl(stream, config);
+    esp_player_err_t ret = player_set_buffer_config_impl(stream, config);
+    PLAYER_STREAM_UNLOCK(stream);
+    return ret;
 }
 
 esp_player_err_t esp_player_enable_id3_parse(esp_player_handle_t handle, bool enable)
@@ -140,15 +184,19 @@ esp_player_err_t esp_player_enable_id3_parse(esp_player_handle_t handle, bool en
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
     if (!is_state_allowed_for_operation(stream)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to set ID3 parse enable. state: %d", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
     if (stream->id3.enable == enable) {
+        PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_OK;
     }
     stream->id3.enable = enable;
     player_id3_reset(stream);
+    PLAYER_STREAM_UNLOCK(stream);
     return ESP_PLAYER_ERR_OK;
 }
 

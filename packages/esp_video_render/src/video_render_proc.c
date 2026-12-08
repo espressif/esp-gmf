@@ -33,6 +33,7 @@ typedef struct {
     void                        *ctx;
     uint8_t                     *frame_buffer;
     uint32_t                     frame_size;
+    uint64_t                     frame_pts;
     uint8_t                     *out_frame_buf[MAX_FRAME_COUNT];
     uint8_t                     *borrow_frame_buf;
     uint32_t                     out_frame_size;
@@ -77,6 +78,7 @@ static esp_gmf_err_io_t src_acquire(void *handle, esp_gmf_payload_t *load, uint3
         load->buf = proc->frame_buffer;
         load->buf_length = proc->frame_size;
         load->valid_size = proc->frame_size;
+        load->pts = proc->frame_pts;
         return ESP_GMF_IO_OK;
     }
     return ESP_GMF_IO_FAIL;
@@ -141,6 +143,7 @@ static esp_gmf_err_io_t sink_release(void *handle, esp_gmf_payload_t *load, int 
     if (load->buf) {
         proc->out_frame.data = load->buf;
         proc->out_frame.size = load->valid_size;
+        proc->out_frame.pts = load->pts;
         int ret = 0;
         if (proc->writer) {
             ret = proc->writer(&proc->out_frame, proc->ctx);
@@ -157,6 +160,25 @@ static esp_gmf_err_io_t sink_release(void *handle, esp_gmf_payload_t *load, int 
         }
     }
     return ESP_GMF_IO_OK;
+}
+
+static esp_video_render_err_t write_to_out_port(video_proc_t *proc, esp_video_render_frame_t *frame)
+{
+    esp_gmf_payload_t load = {
+        .buf = frame->data,
+        .buf_length = frame->size,
+        .valid_size = frame->size,
+        .pts = frame->pts,
+    };
+    if (proc->out_acquire(proc->ctx, &load, frame->size, ESP_GMF_MAX_DELAY) != ESP_GMF_IO_OK) {
+        return ESP_VIDEO_RENDER_ERR_FAIL;
+    }
+    load.valid_size = frame->size;
+    load.pts = frame->pts;
+    if (proc->out_release(proc->ctx, &load, ESP_GMF_MAX_DELAY) != ESP_GMF_IO_OK) {
+        return ESP_VIDEO_RENDER_ERR_FAIL;
+    }
+    return ESP_VIDEO_RENDER_ERR_OK;
 }
 
 static void free_procs(video_proc_t *proc)
@@ -261,6 +283,7 @@ esp_video_render_err_t video_render_proc_add(video_render_proc_handle_t handle, 
     // Set new elements to NULL
     memset(new_element + proc->proc_num, 0, proc_num * sizeof(esp_gmf_element_handle_t));
     proc->proc_elements = new_element;
+    uint8_t old_proc_num = proc->proc_num;
     new_proc_num = proc->proc_num;
     esp_video_render_err_t ret = ESP_VIDEO_RENDER_ERR_OK;
     for (int i = 0; i < proc_num; i++) {
@@ -277,11 +300,15 @@ esp_video_render_err_t video_render_proc_add(video_render_proc_handle_t handle, 
         }
         new_proc_num++;
     }
+    if (ret != ESP_VIDEO_RENDER_ERR_OK) {
+        for (int i = old_proc_num; i < new_proc_num; i++) {
+            esp_gmf_obj_delete(proc->proc_elements[i]);
+            proc->proc_elements[i] = NULL;
+        }
+        return ret;
+    }
     proc->proc_num = new_proc_num;
     video_render_printf(ESP_VIDEO_RENDER_LOG_LEVEL_DEBUG, "add proc %d\n", new_proc_num);
-    if (ret != ESP_VIDEO_RENDER_ERR_OK) {
-        free_procs(proc);
-    }
     return ret;
 }
 
@@ -371,6 +398,10 @@ esp_video_render_err_t video_render_proc_open(video_render_proc_handle_t handle,
                 ESP_LOGE(TAG, "Fail to create pipeline");
                 break;
             }
+        } else {
+            proc->out_frame.format = out_frame_info->format;
+            proc->out_frame.width = out_frame_info->width;
+            proc->out_frame.height = out_frame_info->height;
         }
         proc->is_opened = true;
         return ret;
@@ -430,6 +461,9 @@ esp_video_render_err_t video_render_proc_write(video_render_proc_handle_t handle
     proc->is_writing = true;
     // Return if no need further process
     if (proc->pipeline == NULL) {
+        if (proc->out_acquire && proc->out_release) {
+            return write_to_out_port(proc, frame);
+        }
         if (proc->writer) {
             return proc->writer(frame, proc->ctx);
         }
@@ -437,6 +471,7 @@ esp_video_render_err_t video_render_proc_write(video_render_proc_handle_t handle
     }
     proc->frame_buffer = frame->data;
     proc->frame_size = frame->size;
+    proc->frame_pts = frame->pts;
 
     // Exit only when all input data consumed
     while (proc->frame_size > 0) {

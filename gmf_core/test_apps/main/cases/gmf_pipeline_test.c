@@ -394,7 +394,7 @@ TEST_CASE("Pipeline finish with strategy RESET action", "[ESP_GMF_PIPELINE]")
     }
     // Wait a bit more for reset jobs to complete
     vTaskDelay(500 / portTICK_PERIOD_MS);
-    pipeline_api_count_check(ctx.pipe, 1, 1);
+    TEST_ASSERT_TRUE(pipeline_api_count_check(ctx.pipe, 1, 1));
 
     pipeline_test_cleanup(&ctx);
 }
@@ -414,30 +414,21 @@ TEST_CASE("Pipeline abort with strategy RESET action", "[ESP_GMF_PIPELINE]")
     pipeline_test_ctx_t ctx = {};
     pipeline_test_setup(&ctx, cfg, 4, pipeline_event, &strategy_ctx);
 
-    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_run(ctx.pipe));
-
-    vTaskDelay(50 / portTICK_PERIOD_MS);
-
-    // Set fake_io to return ABORT to trigger abort strategy
     fake_io_t *fake_reader = (fake_io_t *)ctx.reader;
     fake_reader->acquire_read_return = ESP_GMF_IO_ABORT;
-    ESP_LOGI(TAG, "Set fake_io to return ABORT");
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pipeline_run(ctx.pipe));
 
-    int timeout = 15;
     esp_gmf_element_handle_t head_el = NULL;
     esp_gmf_pipeline_get_head_el(ctx.pipe, &head_el);
+    int timeout = 15;
     while (timeout-- > 0) {
-        vTaskDelay(10 / portTICK_PERIOD_MS);
-        if (head_el) {
-            general_el_t *el = (general_el_t *)head_el;
-            if (el->reset_count >= 1) {
-                break;
-            }
+        vTaskDelay(100 / portTICK_PERIOD_MS);
+        general_el_t *el = (general_el_t *)head_el;
+        if (el && el->reset_count >= 1 && el->close_count >= 1 && el->running_count >= 1) {
+            break;
         }
     }
-    fake_reader->acquire_read_return = ESP_GMF_IO_OK;
-    vTaskDelay(200 / portTICK_PERIOD_MS);
-    pipeline_api_count_check(ctx.pipe, 1, 1);
+    TEST_ASSERT_TRUE(pipeline_api_count_check(ctx.pipe, 1, 1));
 
     pipeline_test_cleanup(&ctx);
 }
@@ -464,7 +455,7 @@ TEST_CASE("Pipeline finish with strategy DEFAULT action", "[ESP_GMF_PIPELINE]")
     // Wait a bit more for state transition to complete
     vTaskDelay(200 / portTICK_PERIOD_MS);
 
-    pipeline_api_count_check(ctx.pipe, 0, 0);
+    TEST_ASSERT_TRUE(pipeline_api_count_check(ctx.pipe, 0, 0));
 
     pipeline_test_cleanup(&ctx);
 }
@@ -498,7 +489,7 @@ TEST_CASE("Pipeline abort with strategy DEFAULT action", "[ESP_GMF_PIPELINE]")
     }
     // Wait a bit more for state transition to complete
     vTaskDelay(200 / portTICK_PERIOD_MS);
-    pipeline_api_count_check(ctx.pipe, 0, 0);
+    TEST_ASSERT_TRUE(pipeline_api_count_check(ctx.pipe, 0, 0));
 
     pipeline_test_cleanup(&ctx);
 }
@@ -538,7 +529,7 @@ TEST_CASE("Pipeline failed on IO OPEN the reuse the pipeline", "[ESP_GMF_PIPELIN
         vTaskDelay(100 / portTICK_PERIOD_MS);
     }
     vTaskDelay(200 / portTICK_PERIOD_MS);
-    pipeline_api_count_check(ctx.pipe, 0, 1);
+    TEST_ASSERT_TRUE(pipeline_api_count_check(ctx.pipe, 0, 1));
 
     pipeline_test_cleanup(&ctx);
 }

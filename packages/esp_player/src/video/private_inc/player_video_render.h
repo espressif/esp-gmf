@@ -40,6 +40,7 @@ typedef struct {
 } player_video_render_config_t;
 
 esp_gmf_err_t player_video_render_init(player_video_render_config_t *config, esp_gmf_element_handle_t *handle);
+esp_gmf_err_t player_video_render_set_config(esp_gmf_element_handle_t handle, const player_video_render_config_t *config);
 esp_gmf_err_t player_video_render_flush_enable(esp_gmf_element_handle_t handle, bool enable);
 
 #ifdef __cplusplus

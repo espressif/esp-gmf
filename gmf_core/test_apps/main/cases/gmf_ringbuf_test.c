@@ -8,7 +8,6 @@
 #include "string.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_private/esp_clk.h"
-#include "driver/sdmmc_host.h"
 #include "esp_log.h"
 
 #include "esp_gmf_oal_mem.h"
@@ -132,8 +131,7 @@ TEST_CASE("Ringbuffer read and write on different task", "[ESP_GMF_RINGBUF]")
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("ESP_GMF_RINGBUF", ESP_LOG_VERBOSE);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     read_is_done = false;
     write_is_done = false;
@@ -154,7 +152,7 @@ TEST_CASE("Ringbuffer read and write on different task", "[ESP_GMF_RINGBUF]")
 
     esp_gmf_rb_destroy(rb);
 
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
     vTaskDelay(10 / portTICK_PERIOD_MS);
 }
 
@@ -163,8 +161,7 @@ TEST_CASE("Abort when Ringbuffer read and write on different task", "[ESP_GMF_RI
     esp_log_level_set("*", ESP_LOG_INFO);
     // esp_log_level_set("ESP_GMF_RINGBUF", ESP_LOG_VERBOSE);
 
-    sdmmc_card_t *card = NULL;
-    esp_gmf_ut_setup_sdmmc(&card);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_gmf_ut_prepare_fs());
 
     esp_gmf_rb_handle_t rb = NULL;
     esp_gmf_rb_create(2, 8 * 1024, &rb);
@@ -199,7 +196,7 @@ TEST_CASE("Abort when Ringbuffer read and write on different task", "[ESP_GMF_RI
         esp_gmf_rb_reset(rb);
     }
     esp_gmf_rb_destroy(rb);
-    esp_gmf_ut_teardown_sdmmc(card);
+    esp_gmf_ut_release_fs();
     vTaskDelay(10 / portTICK_PERIOD_MS);
 }
 
@@ -260,5 +257,70 @@ TEST_CASE("Abort and clear abort function", "[ESP_GMF_RINGBUF]")
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, ret);
 
     esp_gmf_oal_free(blk.buf);
+    esp_gmf_rb_destroy(rb);
+}
+
+TEST_CASE("Partial write timeout updates valid_size and preserves error", "[ESP_GMF_RINGBUF]")
+{
+    esp_gmf_rb_handle_t rb = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_rb_create(100, 1, &rb));
+    TEST_ASSERT_NOT_NULL(rb);
+
+    uint8_t src[80];
+    uint8_t dst[100] = {0};
+    for (size_t i = 0; i < sizeof(src); i++) {
+        src[i] = (uint8_t)(i + 1);
+    }
+
+    esp_gmf_data_bus_block_t blk = {
+        .buf = src,
+        .buf_length = 60,
+        .valid_size = 60,
+        .is_last = false,
+    };
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_rb_release_write(rb, &blk, 0));
+    TEST_ASSERT_EQUAL(60, blk.valid_size);
+
+    /* Non-blocking partial write: 40 bytes fit, 40 remain -> TIMEOUT with valid_size == 40 */
+    blk.buf = src;
+    blk.buf_length = 80;
+    blk.valid_size = 80;
+    blk.is_last = false;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_TIMEOUT, esp_gmf_rb_release_write(rb, &blk, 0));
+    TEST_ASSERT_EQUAL(40, blk.valid_size);
+
+    /* Blocking finite timeout when full and is_last=true -> still TIMEOUT, valid_size == 0, not marked done */
+    blk.buf = src;
+    blk.buf_length = 10;
+    blk.valid_size = 10;
+    blk.is_last = true;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_TIMEOUT, esp_gmf_rb_release_write(rb, &blk, 1));
+    TEST_ASSERT_EQUAL(0, blk.valid_size);
+
+    /* Read all 100 bytes; is_last must not be set because the timed-out write failed */
+    esp_gmf_data_bus_block_t rblk = {
+        .buf = dst,
+        .buf_length = sizeof(dst),
+        .valid_size = sizeof(dst),
+    };
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_rb_acquire_read(rb, &rblk, 100, 0));
+    TEST_ASSERT_EQUAL(100, rblk.valid_size);
+    TEST_ASSERT_FALSE(rblk.is_last);
+    TEST_ASSERT_EQUAL_MEMORY(src, dst, 60);
+    TEST_ASSERT_EQUAL_MEMORY(src, dst + 60, 40);
+
+    /* Finite-timeout partial write: fill 70, then try writing 50 with block_ticks=1 -> 30 written, TIMEOUT */
+    blk.buf = src;
+    blk.buf_length = 70;
+    blk.valid_size = 70;
+    blk.is_last = false;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_OK, esp_gmf_rb_release_write(rb, &blk, 0));
+    blk.buf = src;
+    blk.buf_length = 50;
+    blk.valid_size = 50;
+    blk.is_last = true;
+    TEST_ASSERT_EQUAL(ESP_GMF_IO_TIMEOUT, esp_gmf_rb_release_write(rb, &blk, 1));
+    TEST_ASSERT_EQUAL(30, blk.valid_size);
+
     esp_gmf_rb_destroy(rb);
 }

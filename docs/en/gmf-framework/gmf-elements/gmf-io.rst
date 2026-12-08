@@ -109,7 +109,7 @@ Custom IOs that want to take priority over the default implementation (e.g., HLS
 io_file
 ^^^^^^^
 
-Based on POSIX stdio. :cpp:func:`esp_gmf_io_file_init` allocates an instance according to :cpp:type:`file_io_cfg_t`; at open, the URI is obtained via ``esp_gmf_io_get_uri``, supporting ``/sdcard/xxx`` absolute paths and ``file:///sdcard/xxx`` file URIs. The read direction uses ``"rb"``; the write direction uses ``"wb"``; the read direction writes the file size obtained from ``stat`` back to the base class, used for progress reporting and seek validation.
+Based on POSIX stdio. :cpp:func:`esp_gmf_io_file_init` allocates an instance according to :cpp:type:`file_io_cfg_t`; at open, the URI is obtained via ``esp_gmf_io_get_uri``, supporting ``/sdcard/xxx`` absolute paths and ``file:///sdcard/xxx`` file URIs. The read direction uses ``"rb"``; the write direction uses ``"wb"``; the read direction writes the file size obtained from ``fstat`` back to the base class, used for progress reporting and seek validation.
 
 **Resume from position**. If the base class has a non-zero ``info.pos`` at the open stage, the subclass calls ``fseek(SEEK_SET)`` to jump to that position. Combined with the pipeline's ``seek`` / application's ``esp_gmf_io_set_pos``, playback can start from a specified byte offset.
 
@@ -218,7 +218,7 @@ Runtime Control
 
 All subclasses share the same set of control interfaces, grouped by purpose into four categories.
 
-**Position and size**. ``esp_gmf_io_set_uri`` / ``get_uri`` maintains the URL; ``set_size`` / ``get_size`` and ``set_pos`` / ``update_pos`` / ``get_pos`` maintain bytes read and total bytes. Subclasses write the total size to the base class at open (file from ``stat``, http from ``Content-Length``); used by the pipeline for progress reporting and seek validation.
+**Position and size**. ``esp_gmf_io_set_uri`` / ``get_uri`` maintains the URL; ``set_size`` / ``get_size`` and ``set_pos`` / ``update_pos`` / ``get_pos`` maintain bytes read and total bytes. Subclasses write the total size to the base class at open (file from ``fstat``, http from ``Content-Length``); used by the pipeline for progress reporting and seek validation.
 
 **End-of-stream and abort**. ``esp_gmf_io_done`` marks the current data source as fully read; downstream ``acquire_*`` returns payloads with ``is_done = true``; in asynchronous mode, it also pauses the IO task, which resumes after the application calls ``esp_gmf_io_clear_done``. ``esp_gmf_io_abort`` is stronger: subsequent ``acquire_*`` / ``release_*`` return ``ESP_GMF_IO_ABORT`` directly; ``esp_gmf_io_clear_abort`` is needed to recover. These correspond to the two distinct semantics of "skip track" and "user stop".
 

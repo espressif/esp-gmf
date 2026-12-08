@@ -57,8 +57,8 @@ typedef struct {
     emu_gmf_video_element_t  rotate_el;
 
     uint8_t  *out_buf;
-    uint32_t  out_buf_size;
-    bool      is_borrowed;
+    uint32_t  out_buf_size;    // Capacity of out_buf
+    uint32_t  out_frame_size;  // Bytes of one output frame for the current pipeline
 
     // Persistent gst-launch subprocess
     pid_t  child_pid;
@@ -433,10 +433,13 @@ static esp_video_render_err_t build_pipeline_cmd(
     return ESP_VIDEO_RENDER_ERR_OK;
 }
 
-static bool check_caps_line(int fd, int *w, int *h)
+static bool check_caps_line(int fd, int *w, int *h, bool *eof)
 {
     char line[4096];
     ssize_t n = read(fd, line, sizeof(line) - 1);
+    if (n == 0 && eof) {
+        *eof = true;
+    }
     if (n <= 0) {
         return false;
     }
@@ -483,8 +486,8 @@ static int run_cmd_detect_dims(const char *cmd,
             break;
         }
         ofst += wr;
-        if (check_caps_line(tmp_proc.child_stdout_fd, &w, &h) ||
-            check_caps_line(tmp_proc.child_stderr_fd, &w, &h)) {
+        if (check_caps_line(tmp_proc.child_stdout_fd, &w, &h, NULL) ||
+            check_caps_line(tmp_proc.child_stderr_fd, &w, &h, NULL)) {
             found = true;
             goto done;
         }
@@ -492,26 +495,31 @@ static int run_cmd_detect_dims(const char *cmd,
     close(tmp_proc.child_stdin_fd);
     tmp_proc.child_stdin_fd = -1;
 
-    int timeout = 200;
-    while (found == false && timeout > 0) {
+    // Wait at most 200ms (wall clock) for the caps line; stop early once both outputs reach EOF
+    const uint64_t deadline = esp_timer_get_time() + 200 * 1000;
+    bool out_eof = false, err_eof = false;
+    while (found == false && !(out_eof && err_eof) && esp_timer_get_time() < deadline) {
         fd_set rfds;
         FD_ZERO(&rfds);
-        FD_SET(tmp_proc.child_stdout_fd, &rfds);
-        FD_SET(tmp_proc.child_stderr_fd, &rfds);
+        if (!out_eof) {
+            FD_SET(tmp_proc.child_stdout_fd, &rfds);
+        }
+        if (!err_eof) {
+            FD_SET(tmp_proc.child_stderr_fd, &rfds);
+        }
         struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
         int max_fd = tmp_proc.child_stdout_fd > tmp_proc.child_stderr_fd ? tmp_proc.child_stdout_fd : tmp_proc.child_stderr_fd;
         int r = select(max_fd + 1, &rfds, NULL, NULL, &tv);
         if (r <= 0) {
-            timeout -= 50;
             continue;
         }
         if (FD_ISSET(tmp_proc.child_stdout_fd, &rfds) &&
-            check_caps_line(tmp_proc.child_stdout_fd, &w, &h)) {
+            check_caps_line(tmp_proc.child_stdout_fd, &w, &h, &out_eof)) {
             found = true;
             goto done;
         }
         if (FD_ISSET(tmp_proc.child_stderr_fd, &rfds) &&
-            check_caps_line(tmp_proc.child_stderr_fd, &w, &h)) {
+            check_caps_line(tmp_proc.child_stderr_fd, &w, &h, &err_eof)) {
             found = true;
             goto done;
         }
@@ -780,6 +788,7 @@ esp_video_render_err_t video_render_proc_write(video_render_proc_handle_t proc, 
             }
             p->out_buf_size = sz;
         }
+        p->out_frame_size = sz;
     }
 
     // Non-blocking I/O with select() timeout for reading and writing
@@ -794,7 +803,7 @@ esp_video_render_err_t video_render_proc_write(video_render_proc_handle_t proc, 
         FD_ZERO(&wfds);
 
         // Set up read fd if we still need to read
-        if (read_filled < (int)p->out_buf_size) {
+        if (read_filled < (int)p->out_frame_size) {
             FD_SET(p->child_stdout_fd, &rfds);
         }
 
@@ -830,12 +839,12 @@ esp_video_render_err_t video_render_proc_write(video_render_proc_handle_t proc, 
         }
 
         // Read data if pipe is readable
-        if (FD_ISSET(p->child_stdout_fd, &rfds) && read_filled < (int)p->out_buf_size) {
-            int to_read = (int)p->out_buf_size - read_filled;
+        if (FD_ISSET(p->child_stdout_fd, &rfds) && read_filled < (int)p->out_frame_size) {
+            int to_read = (int)p->out_frame_size - read_filled;
             ssize_t rd = read(p->child_stdout_fd, p->out_buf + read_filled, (size_t)to_read);
             if (rd > 0) {
                 read_filled += (int)rd;
-                if (read_filled == (int)p->out_buf_size) {
+                if (read_filled == (int)p->out_frame_size) {
                     break;
                 }
             } else if (rd == 0) {
@@ -854,7 +863,7 @@ esp_video_render_err_t video_render_proc_write(video_render_proc_handle_t proc, 
         }
     }
 
-    if (read_filled != (int)p->out_buf_size) {
+    if (read_filled != (int)p->out_frame_size) {
         ESP_LOGE(TAG, "gst-launch read timeout %d", read_filled);
         gstcli_stop_child(p);
         p->need_rebuild = true;
@@ -867,24 +876,31 @@ esp_video_render_err_t video_render_proc_write(video_render_proc_handle_t proc, 
             .width = p->out.width,
             .height = p->out.height,
             .data = p->out_buf,
-            .size = p->out_buf_size,
+            .size = p->out_frame_size,
         };
         (void)p->writer(&out_frame, p->writer_ctx);
         if (out_frame.data == NULL) {
-            p->is_borrowed = true;
+            // Writer took ownership of the buffer: detach it so later writes neither overwrite nor free it
+            p->out_buf = NULL;
+            p->out_buf_size = 0;
+            p->out_frame_size = 0;
         }
     } else {
         esp_gmf_payload_t payload = {0};
-        if (p->out_acquire(p->out_ctx, &payload, p->out_buf_size, 0) != ESP_GMF_IO_OK) {
+        if (p->out_acquire(p->out_ctx, &payload, p->out_frame_size, 0) != ESP_GMF_IO_OK) {
             return ESP_VIDEO_RENDER_ERR_NO_RESOURCE;
         }
         if (payload.buf == NULL) {
             payload.buf = p->out_buf;
             payload.buf_length = p->out_buf_size;
         } else {
-            memcpy(payload.buf, p->out_buf, p->out_buf_size);
+            if (payload.buf_length < p->out_frame_size) {
+                (void)p->out_release(p->out_ctx, &payload, 0);
+                return ESP_VIDEO_RENDER_ERR_FAIL;
+            }
+            memcpy(payload.buf, p->out_buf, p->out_frame_size);
         }
-        payload.valid_size = p->out_buf_size;
+        payload.valid_size = p->out_frame_size;
         (void)p->out_release(p->out_ctx, &payload, 0);
     }
     return ESP_VIDEO_RENDER_ERR_OK;
@@ -898,13 +914,13 @@ esp_video_render_err_t video_render_proc_close(video_render_proc_handle_t proc)
     gstcli_proc_t *p = (gstcli_proc_t *)proc;
     gstcli_stop_child(p);
     p->opened = false;
-    // Do not free when output buffer is borrowed by writer
-    if (p->out_buf && !p->is_borrowed) {
+    // A buffer borrowed by the writer was already detached in write, so out_buf is owned here
+    if (p->out_buf) {
         video_render_free(p->out_buf);
         p->out_buf = NULL;
-        p->out_buf_size = 0;
     }
-    p->is_borrowed = false;
+    p->out_buf_size = 0;
+    p->out_frame_size = 0;
     return ESP_VIDEO_RENDER_ERR_OK;
 }
 

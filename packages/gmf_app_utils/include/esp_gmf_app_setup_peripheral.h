@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "stdint.h"
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -137,16 +137,19 @@ void esp_gmf_app_teardown_codec_dev(void);
  *           user_event_handler,
  *           NULL,
  *           NULL);
- *@endcode
+ * @endcode
  *
  */
-void esp_gmf_app_wifi_connect(void);
+esp_err_t esp_gmf_app_wifi_connect(void);
 
 /**
  * @brief  Disconnect from current WiFi network
  *         This function performs a clean disconnection from the current WiFi access point by:
  *         1. Terminating the WiFi connection and releasing resources
  *         2. Deinitializing the network interface via `esp_netif_deinit`
+ *
+ * @note  Safe to call when `esp_gmf_app_wifi_connect` failed. A failed connect has already
+ *        unregistered the STA handlers, so this path stops the driver without `example_disconnect`.
  *
  * @note  The function will log disconnection status
  */

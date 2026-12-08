@@ -133,6 +133,8 @@ esp_gmf_err_io_t esp_gmf_pbuf_acquire_write(esp_gmf_pbuf_handle_t handle, esp_gm
  * @note  1. The stored buffer MUST be acquired from `esp_gmf_pbuf_acquire_write` to ensure proper synchronization
  *        2. `esp_gmf_pbuf_acquire_write` and `esp_gmf_pbuf_release_write` must be called in pairs, and consecutive acquisition
  *            followed by consecutive release is not allowed
+ *        3. Releasing with `valid_size == 0` and `is_last == false` rolls back the write slot and keeps the node in the free list
+ *            without enqueuing an empty block for readers
  *
  * @param[in]  handle       Handle to the pointer buffer
  * @param[in]  blk          Pointer to the data bus block structure containing the space to be released

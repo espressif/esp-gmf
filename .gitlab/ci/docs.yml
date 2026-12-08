@@ -54,6 +54,7 @@ variables:
 check_docs_lang_sync:
   stage: pre_check
   image: $ESP_DOCS_ENV_IMAGE
+  interruptible: true
   tags:
     - build_docs
   extends:
@@ -67,6 +68,7 @@ check_docs_lang_sync:
 .build_docs_template:
   stage: build_docs
   image: $ESP_DOCS_ENV_IMAGE
+  interruptible: true
   tags:
     - build_docs
   dependencies: []
@@ -125,6 +127,7 @@ deploy_docs_preview:
     - .deploy_docs_template
     - .rules:deploy:docs_preview
   stage: test_deploy
+  interruptible: true
   needs:
     - job: build_docs_html
       artifacts: true

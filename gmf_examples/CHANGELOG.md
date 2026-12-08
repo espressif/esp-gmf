@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.2.0
+
+### Changes
+
+- Updated all GMF dependencies to v1.2
+
+### Bug Fixes
+
+- After a flash tone, switch back to the saved source and resume it only when that source was playing
+- Pytest waits for pipeline `FINISHED` or `STOPPED`, or for the HTTP server's saved-file response, instead of an early log
+- The HTTP upload server stops on a truncated chunk, accepts G.711 and AMR-WB, and sets `Content-Length` to the response body
+
 ## v1.1.1
 
 ### Bug Fixes

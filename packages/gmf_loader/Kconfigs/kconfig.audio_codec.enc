@@ -46,6 +46,12 @@ config GMF_AUDIO_CODEC_INIT_ENCODER
         config GMF_AUDIO_CODEC_ENCODER_TYPE_G722
             bool "G722 Encoder"
             depends on AUDIO_ENCODER_G722_SUPPORT
+        config GMF_AUDIO_CODEC_ENCODER_TYPE_G726
+            bool "G726 Encoder"
+            depends on AUDIO_ENCODER_G726_SUPPORT
+        config GMF_AUDIO_CODEC_ENCODER_TYPE_MS_ADPCM
+            bool "MS-ADPCM Encoder"
+            depends on AUDIO_ENCODER_MS_ADPCM_SUPPORT
     endchoice
 
     menu "AMR-NB Encoder Configuration"
@@ -159,7 +165,7 @@ config GMF_AUDIO_CODEC_INIT_ENCODER
         config GMF_AUDIO_CODEC_ENC_AAC_BITRATE
             int "AAC Encoder Bitrate (bps)"
             default 90000
-            range 12000 160000
+            range 12000 320000
             help
                 Support bitrate (bps) range for mono stream:
                 | Sample Rate (Hz) | Bitrate Range (bps) |
@@ -247,7 +253,7 @@ config GMF_AUDIO_CODEC_INIT_ENCODER
         config GMF_AUDIO_CODEC_ENC_OPUS_BITRATE
             int "OPUS Encoder Bitrate (bps)"
             default 90000
-            range 60000 510000
+            range 6000 510000
             help
                 Suggest bitrate(Kbps) range on mono stream:
                 | frame_duration(ms)|    2.5    |     5     |    10    |    20    |    40    |    60    |    80    |   100    |   120    |
@@ -709,6 +715,87 @@ config GMF_AUDIO_CODEC_INIT_ENCODER
             range 1 120
             help
                 Configure the input PCM frame duration in milliseconds.
+    endmenu
+
+    menu "G726 Encoder Configuration"
+        depends on GMF_AUDIO_CODEC_ENCODER_TYPE_G726
+
+        config GMF_AUDIO_CODEC_ENC_G726_SAMPLE_RATE
+            int
+            default 8000
+
+        choice
+            prompt "G726 Encoder Bitrate"
+            default GMF_AUDIO_CODEC_ENC_G726_BITRATE_32K
+            help
+                Configure the bitrate for the G726 encoder. Only 16, 24, 32, and 40 Kbps are valid.
+
+            config GMF_AUDIO_CODEC_ENC_G726_BITRATE_16K
+                bool "16 Kbps"
+
+            config GMF_AUDIO_CODEC_ENC_G726_BITRATE_24K
+                bool "24 Kbps"
+
+            config GMF_AUDIO_CODEC_ENC_G726_BITRATE_32K
+                bool "32 Kbps"
+
+            config GMF_AUDIO_CODEC_ENC_G726_BITRATE_40K
+                bool "40 Kbps"
+        endchoice
+
+        config GMF_AUDIO_CODEC_ENC_G726_BITRATE
+            int
+            default 16000 if GMF_AUDIO_CODEC_ENC_G726_BITRATE_16K
+            default 24000 if GMF_AUDIO_CODEC_ENC_G726_BITRATE_24K
+            default 32000 if GMF_AUDIO_CODEC_ENC_G726_BITRATE_32K
+            default 40000 if GMF_AUDIO_CODEC_ENC_G726_BITRATE_40K
+
+        config GMF_AUDIO_CODEC_ENC_G726_PACKED
+            bool "G726 Encoder Packed Output"
+            default y
+            help
+                Pack 2/3/4/5-bit codes into bytes. Disable to store one code in each byte.
+
+        config GMF_AUDIO_CODEC_ENC_G726_FRAME_DURATION
+            int "G726 Encoder Frame Duration (ms)"
+            default 20
+            range 1 120
+            help
+                Configure the input PCM frame duration in milliseconds.
+    endmenu
+
+    menu "MS-ADPCM Encoder Configuration"
+        depends on GMF_AUDIO_CODEC_ENCODER_TYPE_MS_ADPCM
+
+        config GMF_AUDIO_CODEC_ENC_MS_ADPCM_SAMPLE_RATE
+            int "MS-ADPCM Encoder Sample Rate"
+            default 16000
+            range 8000 96000
+            help
+                Configure the input PCM sample rate for the MS-ADPCM encoder.
+
+        choice
+            prompt "MS-ADPCM Encoder Channel"
+            default GMF_AUDIO_CODEC_ENC_MS_ADPCM_CHANNEL_MONO
+
+            config GMF_AUDIO_CODEC_ENC_MS_ADPCM_CHANNEL_MONO
+                bool "Mono"
+
+            config GMF_AUDIO_CODEC_ENC_MS_ADPCM_CHANNEL_STEREO
+                bool "Stereo"
+        endchoice
+
+        config GMF_AUDIO_CODEC_ENC_MS_ADPCM_CHANNEL
+            int
+            default 1 if GMF_AUDIO_CODEC_ENC_MS_ADPCM_CHANNEL_MONO
+            default 2 if GMF_AUDIO_CODEC_ENC_MS_ADPCM_CHANNEL_STEREO
+
+        config GMF_AUDIO_CODEC_ENC_MS_ADPCM_BLOCK_SIZE
+            int "MS-ADPCM Encoder Block Size"
+            default 256
+            range 14 4096
+            help
+                Encoded block size in bytes. It must hold the block header and must be at most 4096.
     endmenu
 
 

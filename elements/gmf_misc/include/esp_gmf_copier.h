@@ -15,9 +15,13 @@ extern "C" {
 
 /**
  * @brief  Configuration for the GMF copier.
+ *
+ * @note  Currently, `copy_num` is not used. To get multiple copies, use one of the following:
+ *        - Manually call `esp_gmf_element_register_out_port` to register multiple output ports
+ *        - Call `esp_gmf_pipeline_connect_pipe` to connect multiple pipeline ports to this element
  */
 typedef struct {
-    uint8_t  copy_num; /*!< Number of copies */
+    uint8_t  copy_num;  /*!< Number of copies (unused yet) */
 } esp_gmf_copier_cfg_t;
 
 /**

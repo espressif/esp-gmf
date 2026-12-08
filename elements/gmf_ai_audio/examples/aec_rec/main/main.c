@@ -39,13 +39,21 @@
 #define OUTPUT_PCM_PATH       ("/sdcard/aec_8k_16bit_1ch.pcm")
 #endif  /* CONFIG_GMF_AI_AUDIO_AEC_INPUT_SAMPLING_RATE_8K */
 
-#define ENCODER_ENABLE (false)
+#define ENCODER_ENABLE  (false)
+#if ENCODER_ENABLE && !defined(CONFIG_GMF_AUDIO_CODEC_ENCODER_TYPE_AAC)
+#error "ENCODER_ENABLE requires CONFIG_GMF_AUDIO_CODEC_INIT_ENCODER, CONFIG_AUDIO_ENCODER_AAC_SUPPORT and CONFIG_GMF_AUDIO_CODEC_ENCODER_TYPE_AAC"
+#endif  /* ENCODER_ENABLE && !defined(CONFIG_GMF_AUDIO_CODEC_ENCODER_TYPE_AAC) */
+
+#define RECORD_DURATION_MS  (20000)
+/* Mono 16-bit AEC output for the whole recording window, plus 1 s margin for pipeline start-up */
+#define PCM_BUFFER_SIZE     (((RECORD_DURATION_MS / 1000) + 1) * AEC_INPUT_SAMPLE_RATE * sizeof(int16_t))
 
 static const char *TAG = "AEC_EL_2_FILE";
 
-static uint8_t *pcm_buffer   = NULL;
-const uint32_t  buf_size     = 600 * 1024;
-static size_t   pcm_received = 0;
+static uint8_t *pcm_buffer = NULL;
+const uint32_t buf_size = PCM_BUFFER_SIZE;
+static size_t pcm_received = 0;
+static size_t pcm_dropped = 0;
 
 static uint8_t count_codec_label_channels(const char *label)
 {
@@ -107,9 +115,14 @@ static esp_gmf_err_io_t pcm_buf_release_write(void *handle, esp_gmf_payload_t *l
     if (load == NULL) {
         return ESP_GMF_IO_FAIL;
     }
-    if (load->valid_size && (pcm_received + load->valid_size <= buf_size)) {
-        memcpy(pcm_buffer + pcm_received, load->buf, load->valid_size);
-        pcm_received += load->valid_size;
+    if (load->valid_size) {
+        size_t copy_size = buf_size - pcm_received;
+        if (copy_size > load->valid_size) {
+            copy_size = load->valid_size;
+        }
+        memcpy(pcm_buffer + pcm_received, load->buf, copy_size);
+        pcm_received += copy_size;
+        pcm_dropped += load->valid_size - copy_size;
     }
     return ESP_GMF_IO_OK;
 }
@@ -124,6 +137,7 @@ void app_main(void)
         return;
     }
     pcm_received = 0;
+    pcm_dropped = 0;
 
     esp_gmf_app_codec_info_t codec_info = ESP_GMF_APP_CODEC_INFO_DEFAULT();
     uint8_t input_ch_num = 0;
@@ -210,9 +224,13 @@ void app_main(void)
     esp_gmf_pipeline_set_event(play_pipe, _pipeline_event, NULL);
     esp_gmf_pipeline_run(play_pipe);
 
-    vTaskDelay(20000 / portTICK_PERIOD_MS);
+    vTaskDelay(RECORD_DURATION_MS / portTICK_PERIOD_MS);
     esp_gmf_pipeline_stop(read_pipe);
     esp_gmf_pipeline_stop(play_pipe);
+
+    if (pcm_dropped) {
+        ESP_LOGW(TAG, "Record buffer full (%lu bytes), dropped %lu bytes", (unsigned long)buf_size, (unsigned long)pcm_dropped);
+    }
 
 #if ENCODER_ENABLE
     FILE *file = fopen("/sdcard/aec.aac", "wb");

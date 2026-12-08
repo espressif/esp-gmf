@@ -260,6 +260,9 @@ int audio_capture_run_dual_sink(int duration)
             // Enable sink and start
             esp_capture_sink_enable(sink[i], ESP_CAPTURE_RUN_MODE_ALWAYS);
         }
+        if (ret != ESP_CAPTURE_ERR_OK) {
+            break;
+        }
 
         ret = esp_capture_start(capture_sys.capture);
         if (ret != ESP_CAPTURE_ERR_OK) {

@@ -169,6 +169,9 @@ esp_gmf_err_t esp_gmf_afe_manager_set_read_cb(esp_gmf_afe_manager_handle_t handl
  * @param[in]  proc_cb   Function pointer to the result callback
  * @param[in]  user_ctx  User-defined context to be passed to the callback
  *
+ * @note  Passing NULL waits for any in-flight callback to finish; afterwards the manager
+ *        no longer invokes the callback.
+ *
  * @return
  *       - ESP_GMF_ERR_OK           Success
  *       - ESP_GMF_ERR_INVALID_ARG  Invalid arguments

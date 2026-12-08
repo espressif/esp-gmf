@@ -122,7 +122,7 @@ void example(esp_codec_dev_handle_t play_handle)
         .out_ctx = play_handle,
         .out_sample_info = {
             .sample_rate = 48000,
-            .channels = 2,
+            .channel = 2,
             .bits_per_sample = 16,
         },
         .pool = pool,
@@ -133,7 +133,7 @@ void example(esp_codec_dev_handle_t play_handle)
     // 假设输入采样信息为 16kHz、2ch、16bit
     esp_audio_render_sample_info_t in = {
         .sample_rate = 16000,
-        .channels = 2,
+        .channel = 2,
         .bits_per_sample = 16,
     };
     esp_audio_render_stream_handle_t stream;

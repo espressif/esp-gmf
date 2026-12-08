@@ -17,8 +17,6 @@
 #include "player_url.h"
 #include "player_internal.h"
 
-static const char *TAG = "ESP_PLAYER_PORTS";
-
 #define PUSH_POLL_TICK_MS    20U
 #define PUSH_STALL_LIMIT_MS  2000U
 
@@ -30,14 +28,16 @@ static const char *TAG = "ESP_PLAYER_PORTS";
  * The extractor retries every 10 ms, so 50 is about 500 ms. */
 #define PLAYER_BUFFER_POOL_SATURATED_RETRIES  (50U)
 
+static const char *TAG = "ESP_PLAYER_PORTS";
+
 static inline bool player_audio_decoder_expected(esp_player_stream_t *stream)
 {
-    return (stream->expected_tasks & TASK_STATUS_AUDIO_DECODER_RUNNING) != 0;
+    return player_pipe_is_expected(stream, PLAYER_PIPE_AUDIO_DEC);
 }
 
 static inline bool player_video_decoder_expected(esp_player_stream_t *stream)
 {
-    return (stream->expected_tasks & TASK_STATUS_VIDEO_DECODER_RUNNING) != 0;
+    return player_pipe_is_expected(stream, PLAYER_PIPE_VIDEO_DEC);
 }
 
 static inline player_buffer_ctrl_t *player_buffer_ctrl(esp_player_stream_t *stream)
@@ -45,7 +45,6 @@ static inline player_buffer_ctrl_t *player_buffer_ctrl(esp_player_stream_t *stre
     return stream ? stream->buffer_ctrl : NULL;
 }
 
-/* PTS span still between extractor and decoder (newest queued − newest consumed). */
 static uint32_t player_buffer_track_buffered_ms(esp_player_stream_t *stream, bool is_audio)
 {
     player_buffer_ctrl_t *ctrl = player_buffer_ctrl(stream);
@@ -99,7 +98,6 @@ static uint32_t player_buffer_effective_ms(esp_player_stream_t *stream)
     return player_buffer_track_buffered_ms(stream, true);
 }
 
-/* Gated decoders return nothing to the pool; waiting further cannot grow the buffer. */
 static bool buffer_gate_pool_saturated(esp_player_stream_t *stream)
 {
     uint8_t wait_count = 0;
@@ -230,6 +228,23 @@ static bool player_ports_buffer_gate_try_leave(esp_player_stream_t *stream)
     return left;
 }
 
+bool player_ports_is_track_skipped(esp_player_stream_t *stream, bool is_audio)
+{
+    if (stream == NULL) {
+        return true;
+    }
+    if (is_audio) {
+        return (stream->error_source == ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER
+                || stream->error_source == ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER
+                || !player_pipe_is_expected(stream, PLAYER_PIPE_AUDIO_DEC)
+                || player_audio_track_idx(stream) < 0);
+    }
+    return (stream->error_source == ESP_PLAYER_ERROR_SOURCE_VIDEO_DECODER
+            || stream->error_source == ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER
+            || !player_pipe_is_expected(stream, PLAYER_PIPE_VIDEO_DEC)
+            || player_video_track_idx(stream) < 0);
+}
+
 esp_gmf_err_io_t player_ports_push_bounded(esp_player_stream_t *stream, esp_gmf_data_queue_t *q,
                                            esp_gmf_payload_t *load,
                                            bool is_audio)
@@ -239,10 +254,9 @@ esp_gmf_err_io_t player_ports_push_bounded(esp_player_stream_t *stream, esp_gmf_
     const uint32_t total_limit_ms = PUSH_STALL_LIMIT_MS;
     uint32_t waited_ms = 0;
     for (;;) {
-        if (stream->_is_stop
+        if (stream->is_stop
             || stream->error_source == ESP_PLAYER_ERROR_SOURCE_EXTRACTOR
-            || (is_audio && stream->error_source == ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER)
-            || (!is_audio && stream->error_source == ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER)) {
+            || player_ports_is_track_skipped(stream, is_audio)) {
             return ESP_GMF_IO_ABORT;
         }
         if (player_frame_queue_push_ref(q, load, ESP_PLAYER_DEC_FRAME_MODE_EXTRACTOR,
@@ -272,7 +286,7 @@ esp_gmf_err_io_t player_ports_push_bounded(esp_player_stream_t *stream, esp_gmf_
 
 esp_gmf_err_io_t player_ports_handle_stop_state(esp_player_stream_t *stream, esp_gmf_payload_t *load, const char *queue_name)
 {
-    if (stream->_is_stop) {
+    if (stream->is_stop) {
         ESP_LOGD(TAG, "%s out push abort", queue_name);
         player_release_extractor_payload(stream, load);
         PLAYER_PORTS_EMPTY_LOAD(load);
@@ -362,6 +376,9 @@ void player_ports_buffer_note_source_eos(esp_player_stream_t *stream)
 
 bool player_ports_buffer_gate_wait(esp_player_stream_t *stream, bool is_audio_path)
 {
+    if (stream == NULL || stream->is_seeking || stream->is_stop) {
+        return true;
+    }
     player_ports_buffer_gate_try_enter(stream, is_audio_path);
     player_buffer_ctrl_t *ctrl = player_buffer_ctrl(stream);
     if (ctrl == NULL || ctrl->gate_state == ESP_PLAYER_BUFFER_GATE_NONE) {

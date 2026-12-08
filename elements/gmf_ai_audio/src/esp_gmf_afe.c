@@ -13,6 +13,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_idf_version.h"
 #include "esp_timer.h"
 #include "esp_gmf_audio_element.h"
 #include "esp_gmf_err.h"
@@ -80,21 +81,22 @@ typedef struct {
  * @brief  Structure representing the ESP GMF AFE component
  */
 typedef struct {
-    esp_gmf_audio_element_t parent;
-    esp_gmf_db_handle_t     in_db;
-    esp_gmf_db_handle_t     out_db;
-    wakeup_state_t          wakeup_state;
-    wakeup_event_t          last_event;
-    bool                    origin_vad_enable;
-    bool                    keep_wake;
-    esp_timer_handle_t      wakeup_timer;
-    SemaphoreHandle_t       wake_st_lock;
-    model_iface_data_t     *mn_handle;
-    bool                    mn_detecting;
-    SemaphoreHandle_t       mn_lock;
-    esp_mn_state_t          mn_state;
-    esp_mn_iface_t         *multinet;
-    QueueHandle_t           msg_queue;
+    esp_gmf_audio_element_t  parent;
+    esp_gmf_db_handle_t      in_db;
+    esp_gmf_db_handle_t      out_db;
+    wakeup_state_t           wakeup_state;
+    wakeup_event_t           last_event;
+    bool                     origin_vad_enable;
+    bool                     keep_wake;
+    esp_timer_handle_t       wakeup_timer;
+    SemaphoreHandle_t        wake_st_lock;
+    bool                     wake_closed;
+    model_iface_data_t      *mn_handle;
+    bool                     mn_detecting;
+    SemaphoreHandle_t        mn_lock;
+    esp_mn_state_t           mn_state;
+    esp_mn_iface_t          *multinet;
+    QueueHandle_t            msg_queue;
 } esp_gmf_afe_t;
 
 static const char *TAG = "GMF_AFE";
@@ -191,6 +193,11 @@ static void wakeup_state_update(esp_gmf_afe_t *gmf_afe, wakeup_event_t event, vo
         return;
     }
     xSemaphoreTake(gmf_afe->wake_st_lock, portMAX_DELAY);
+    if (gmf_afe->wake_closed) {
+        /* close() retired the wakeup state machine: never touch the timer or the element state again */
+        xSemaphoreGive(gmf_afe->wake_st_lock);
+        return;
+    }
     if ((event == ET_WWE_DECT || event == ET_TRIGGER_WAKEUP) && gmf_afe->wakeup_state != ST_IDLE) {
         wakeup_state_reset(gmf_afe);
     }
@@ -441,6 +448,13 @@ static esp_gmf_err_t esp_gmf_afe_new(void *cfg, esp_gmf_obj_handle_t *handle)
 static esp_gmf_err_t esp_gmf_afe_destroy(esp_gmf_audio_element_handle_t self)
 {
     if (self) {
+        esp_gmf_afe_t *gmf_afe = (esp_gmf_afe_t *)self;
+        /* `wake_st_lock` lives as long as the element: close() only retires the state machine under it.
+           A wakeup callback that outlived close therefore always finds a live lock. */
+        if (gmf_afe->wake_st_lock) {
+            vSemaphoreDelete(gmf_afe->wake_st_lock);
+            gmf_afe->wake_st_lock = NULL;
+        }
         if (OBJ_GET_CFG(self)) {
             esp_gmf_oal_free(OBJ_GET_CFG(self));
         }
@@ -464,14 +478,23 @@ static esp_gmf_job_err_t esp_gmf_afe_open(esp_gmf_audio_element_handle_t self, v
     esp_gmf_afe_manager_features_t feat = {0};
     esp_gmf_afe_manager_get_features(cfg->afe_manager, &feat);
     if (feat.wakeup || feat.vad) {
-        gmf_afe->wake_st_lock = xSemaphoreCreateMutex();
+        /* The lock is owned by the element, not by open()/close(): it is released only in destroy, so a
+           wakeup callback that was dispatched by a previous close can never take a deleted lock. */
+        if (gmf_afe->wake_st_lock == NULL) {
+            gmf_afe->wake_st_lock = xSemaphoreCreateMutex();
+        }
+        ESP_GMF_NULL_CHECK(TAG, gmf_afe->wake_st_lock, return ESP_GMF_JOB_ERR_FAIL);
+        xSemaphoreTake(gmf_afe->wake_st_lock, portMAX_DELAY);
+        gmf_afe->wake_closed = false;
+        xSemaphoreGive(gmf_afe->wake_st_lock);
         esp_timer_create_args_t wakeup_timer_cfg = {
             .callback = wakeup_timer_expired,
             .arg = gmf_afe,
             .dispatch_method = ESP_TIMER_TASK,
             .name = "wakeup_timer",
         };
-        esp_timer_create(&wakeup_timer_cfg, &gmf_afe->wakeup_timer);
+        esp_err_t timer_err = esp_timer_create(&wakeup_timer_cfg, &gmf_afe->wakeup_timer);
+        ESP_GMF_RET_ON_NOT_OK(TAG, timer_err, {return ESP_GMF_JOB_ERR_FAIL;}, "Failed to create wakeup timer");
         if (feat.wakeup && feat.vad) {
             esp_gmf_afe_manager_enable_features(cfg->afe_manager, ESP_AFE_FEATURE_VAD, false);
             gmf_afe->origin_vad_enable = true;
@@ -495,12 +518,15 @@ static esp_gmf_job_err_t esp_gmf_afe_open(esp_gmf_audio_element_handle_t self, v
         esp_mn_commands_update_from_sdkconfig((esp_mn_iface_t *)gmf_afe->multinet, gmf_afe->mn_handle);
     }
     esp_gmf_db_new_ringbuf(2, buf_size, &gmf_afe->in_db);
+    ESP_GMF_NULL_CHECK(TAG, gmf_afe->in_db, return ESP_GMF_JOB_ERR_FAIL);
     esp_gmf_db_new_ringbuf(1, buf_size * 2 + (cfg->delay_samples * sizeof(uint16_t)), &gmf_afe->out_db);
+    ESP_GMF_NULL_CHECK(TAG, gmf_afe->out_db, return ESP_GMF_JOB_ERR_FAIL);
     esp_gmf_afe_manager_set_result_cb(cfg->afe_manager, esp_gmf_afe_result_proc, self);
     esp_gmf_afe_manager_set_read_cb(cfg->afe_manager, esp_gmf_afe_read_cb, self);
     if (gmf_afe->msg_queue == NULL) {
         gmf_afe->msg_queue = xQueueCreate(4, sizeof(afe_evt_msg_t));
-        ESP_GMF_NULL_CHECK(TAG, gmf_afe->msg_queue, goto __failed);
+        /* The element is still owned by the pipeline, which runs close after a failed open to release the resources above */
+        ESP_GMF_NULL_CHECK(TAG, gmf_afe->msg_queue, return ESP_GMF_JOB_ERR_FAIL);
     }
     esp_gmf_info_sound_t snd_info = {0};
     snd_info.sample_rates = 16000;
@@ -508,17 +534,14 @@ static esp_gmf_job_err_t esp_gmf_afe_open(esp_gmf_audio_element_handle_t self, v
     snd_info.channels = 1;
     esp_gmf_element_notify_snd_info(self, &snd_info);
     return ESP_GMF_JOB_ERR_OK;
-
-__failed:
-    esp_gmf_obj_delete(self);
-    return ESP_GMF_JOB_ERR_FAIL;
 }
 
 static esp_gmf_job_err_t esp_gmf_afe_close(esp_gmf_audio_element_handle_t self, void *para)
 {
     esp_gmf_afe_t *gmf_afe = (esp_gmf_afe_t *)self;
     esp_gmf_afe_cfg_t *cfg = OBJ_GET_CFG(self);
-    if (cfg->vcmd_detect_en) {
+    /* `mn_lock` is NULL when open failed before voice command detection was set up */
+    if (cfg->vcmd_detect_en && gmf_afe->mn_lock) {
         vcmd_det_cancel(gmf_afe);
     }
     /* The feed task may be waiting for data on `in_db` while holding the read lock.
@@ -538,14 +561,30 @@ static esp_gmf_job_err_t esp_gmf_afe_close(esp_gmf_audio_element_handle_t self, 
         esp_gmf_db_deinit(gmf_afe->out_db);
         gmf_afe->out_db = NULL;
     }
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0) || (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 6) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0))
+    /* `esp_timer_stop()` cannot preempt an already-dispatched callback, and that callback takes
+       `wake_st_lock`: wait for it before taking the lock (waiting while holding the lock would
+       deadlock). Releases without this API (v5.3, v5.4.x, v5.5.0-5.5.5, v6.0.x) rely on the flag below. */
+    if (gmf_afe->wakeup_timer) {
+        esp_err_t wait_err = esp_timer_stop_blocking(gmf_afe->wakeup_timer, pdMS_TO_TICKS(100));
+        if (wait_err != ESP_OK) {
+            ESP_LOGW(TAG, "Wakeup timer callback still running (ret %d), rely on wake_closed only", wait_err);
+        }
+    }
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0) || (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 6) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)) */
     if (gmf_afe->wake_st_lock) {
-        vSemaphoreDelete(gmf_afe->wake_st_lock);
-        gmf_afe->wake_st_lock = NULL;
+        xSemaphoreTake(gmf_afe->wake_st_lock, portMAX_DELAY);
+        /* Retire the state machine for the timer callback; the manager callbacks were already
+           detached by set_result_cb(NULL) above. */
+        gmf_afe->wake_closed = true;
     }
     if (gmf_afe->wakeup_timer) {
         esp_timer_stop(gmf_afe->wakeup_timer);
         esp_timer_delete(gmf_afe->wakeup_timer);
         gmf_afe->wakeup_timer = NULL;
+    }
+    if (gmf_afe->wake_st_lock) {
+        xSemaphoreGive(gmf_afe->wake_st_lock);
     }
     if (gmf_afe->mn_lock) {
         vSemaphoreDelete(gmf_afe->mn_lock);
@@ -607,30 +646,55 @@ static esp_gmf_job_err_t esp_gmf_afe_proc(esp_gmf_audio_element_handle_t self, v
     }
 
     esp_gmf_data_bus_block_t blk = {0};
-    esp_gmf_db_acquire_write(gmf_afe->in_db, &blk, in_load->valid_size, ESP_GMF_MAX_DELAY);
-    blk.buf = in_load->buf;
-    blk.valid_size = in_load->valid_size;
-    esp_gmf_db_release_write(gmf_afe->in_db, &blk, ESP_GMF_MAX_DELAY);
+    ret = esp_gmf_db_acquire_write(gmf_afe->in_db, &blk, in_load->valid_size, ESP_GMF_MAX_DELAY);
+    if (ret == ESP_GMF_IO_OK) {
+        blk.buf = in_load->buf;
+        blk.valid_size = in_load->valid_size;
+        ret = esp_gmf_db_release_write(gmf_afe->in_db, &blk, ESP_GMF_MAX_DELAY);
+    }
+    if (ret < 0) {
+        ESP_LOGE(TAG, "Write AFE input error, ret:%d, line:%d", ret, __LINE__);
+        ret = ret == ESP_GMF_IO_ABORT ? ESP_GMF_JOB_ERR_OK : ESP_GMF_JOB_ERR_FAIL;
+        goto __quit;
+    }
 
     uint32_t filled_size = 0;
     esp_gmf_db_get_filled_size(gmf_afe->out_db, &filled_size);
 
     if (filled_size > (cfg->delay_samples * sizeof(uint16_t))) {
         uint32_t rsize = filled_size - (cfg->delay_samples * sizeof(uint16_t));
-        esp_gmf_port_acquire_out(out_port, &out_load, rsize, ESP_GMF_MAX_DELAY);
+        ret = esp_gmf_port_acquire_out(out_port, &out_load, rsize, ESP_GMF_MAX_DELAY);
+        if (ret < 0) {
+            ESP_LOGE(TAG, "Acquire out error, ret:%d, line:%d", ret, __LINE__);
+            /* Nothing was acquired, so there is no output payload to release */
+            out_load = NULL;
+            ret = ret == ESP_GMF_IO_ABORT ? ESP_GMF_JOB_ERR_OK : ESP_GMF_JOB_ERR_FAIL;
+            goto __quit;
+        }
         esp_gmf_data_bus_block_t blk = {0};
         blk.buf = out_load->buf;
         blk.buf_length = rsize;
-        esp_gmf_db_acquire_read(gmf_afe->out_db, &blk, rsize, ESP_GMF_MAX_DELAY);
-        esp_gmf_db_release_read(gmf_afe->out_db, &blk, ESP_GMF_MAX_DELAY);
+        ret = esp_gmf_db_acquire_read(gmf_afe->out_db, &blk, rsize, ESP_GMF_MAX_DELAY);
+        if (ret == ESP_GMF_IO_OK) {
+            ret = esp_gmf_db_release_read(gmf_afe->out_db, &blk, ESP_GMF_MAX_DELAY);
+        }
+        if (ret < 0) {
+            ESP_LOGE(TAG, "Read AFE output error, ret:%d, line:%d", ret, __LINE__);
+            out_load->valid_size = 0;
+            ret = ret == ESP_GMF_IO_ABORT ? ESP_GMF_JOB_ERR_OK : ESP_GMF_JOB_ERR_FAIL;
+            goto __quit;
+        }
         out_load->valid_size = rsize;
-        esp_gmf_port_release_out(out_port, out_load, ESP_GMF_MAX_DELAY);
         ret = ESP_GMF_JOB_ERR_OK;
     } else {
         ret = ESP_GMF_JOB_ERR_CONTINUE;
     }
     if (in_load->is_done) {
         ret = ESP_GMF_JOB_ERR_DONE;
+    }
+__quit:
+    if (out_load) {
+        esp_gmf_port_release_out(out_port, out_load, ESP_GMF_MAX_DELAY);
     }
     esp_gmf_port_release_in(in_port, in_load, ESP_GMF_MAX_DELAY);
     return ret;
@@ -717,10 +781,12 @@ esp_gmf_err_t esp_gmf_afe_init(void *config, esp_gmf_obj_handle_t *handle)
     obj->new_obj = esp_gmf_afe_new;
     obj->del_obj = esp_gmf_afe_destroy;
 
+    int ret;
     esp_gmf_afe_cfg_t *obj_cfg = esp_gmf_oal_calloc(1, sizeof(esp_gmf_afe_cfg_t));
+    ESP_GMF_MEM_CHECK(TAG, obj_cfg, {ret = ESP_GMF_ERR_MEMORY_LACK; goto __failed;});
     memcpy(obj_cfg, config, sizeof(esp_gmf_afe_cfg_t));
     esp_gmf_obj_set_config(obj, obj_cfg, sizeof(esp_gmf_afe_cfg_t));
-    int ret = esp_gmf_obj_set_tag(obj, "ai_afe");
+    ret = esp_gmf_obj_set_tag(obj, "ai_afe");
     ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto __failed, "Failed set OBJ tag");
 
     esp_gmf_element_cfg_t el_cfg = {0};
@@ -744,8 +810,8 @@ esp_gmf_err_t esp_gmf_afe_init(void *config, esp_gmf_obj_handle_t *handle)
     return ESP_GMF_ERR_OK;
 
 __failed:
-    esp_gmf_afe_destroy(gmf_afe);
-    return ESP_GMF_ERR_FAIL;
+    esp_gmf_obj_delete(obj);
+    return ret;
 }
 
 static esp_gmf_err_t esp_gmf_afe_set_vcmd_detection(esp_gmf_element_handle_t handle, bool enable)

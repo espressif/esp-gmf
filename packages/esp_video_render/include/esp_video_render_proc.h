@@ -243,6 +243,32 @@ esp_video_render_err_t esp_video_render_proc_release_out(esp_video_render_proc_h
  */
 esp_video_render_err_t esp_video_render_proc_close(esp_video_render_proc_handle_t proc);
 
+/**
+ * @brief  Keep a processor alive across close
+ *
+ * @note  Acquire before another task may close the same handle. Close drops one
+ *        reference and the processor stays until the matching release. Do not use
+ *        the handle after release.
+ *
+ * @param[in]  proc  Video processor handle
+ *
+ * @return
+ *       - ESP_VIDEO_RENDER_ERR_OK           On success
+ *       - ESP_VIDEO_RENDER_ERR_INVALID_ARG  Invalid input argument
+ */
+esp_video_render_err_t esp_video_render_proc_acquire(esp_video_render_proc_handle_t proc);
+
+/**
+ * @brief  Drop a reference taken by esp_video_render_proc_acquire
+ *
+ * @param[in]  proc  Video processor handle
+ *
+ * @return
+ *       - ESP_VIDEO_RENDER_ERR_OK           On success
+ *       - ESP_VIDEO_RENDER_ERR_INVALID_ARG  Invalid input argument
+ */
+esp_video_render_err_t esp_video_render_proc_release(esp_video_render_proc_handle_t proc);
+
 #ifdef __cplusplus
 }
 #endif  /* __cplusplus */

@@ -205,6 +205,37 @@ static esp_gmf_err_t gmf_loader_setup_default_doa(esp_gmf_pool_handle_t pool)
 }
 #endif  /* CONFIG_GMF_AI_AUDIO_INIT_DOA */
 
+static void gmf_loader_free_ai_audio_ctx(void)
+{
+    if (ai_audio_ctx == NULL) {
+        return;
+    }
+#if defined(CONFIG_GMF_AI_AUDIO_INIT_AFE)
+    if (ai_audio_ctx->afe_manager) {
+        esp_gmf_afe_manager_destroy(ai_audio_ctx->afe_manager);
+        ai_audio_ctx->afe_manager = NULL;
+    }
+#endif  /* defined(CONFIG_GMF_AI_AUDIO_INIT_AFE) */
+#if defined(CONFIG_GMF_AI_AUDIO_INIT_WN) || defined(CONFIG_GMF_AI_AUDIO_INIT_AFE)
+    if (ai_audio_ctx->models) {
+        esp_srmodel_deinit(ai_audio_ctx->models);
+        ai_audio_ctx->models = NULL;
+    }
+#endif  /* defined(CONFIG_GMF_AI_AUDIO_INIT_WN) || defined(CONFIG_GMF_AI_AUDIO_INIT_AFE) */
+    esp_gmf_oal_free(ai_audio_ctx);
+    ai_audio_ctx = NULL;
+}
+
+static void gmf_loader_release_ai_audio_setup(void)
+{
+    if (ai_audio_ctx == NULL || ai_audio_ctx->setup_cnt == 0) {
+        return;
+    }
+    if ((--ai_audio_ctx->setup_cnt) == 0) {
+        gmf_loader_free_ai_audio_ctx();
+    }
+}
+
 esp_gmf_err_t gmf_loader_setup_ai_audio_default(esp_gmf_pool_handle_t pool)
 {
     ESP_GMF_NULL_CHECK(TAG, pool, return ESP_GMF_ERR_INVALID_ARG);
@@ -227,6 +258,7 @@ esp_gmf_err_t gmf_loader_setup_ai_audio_default(esp_gmf_pool_handle_t pool)
                                                 ai_audio_ctx->models,
                                                 AFE_TYPE_SR,
                                                 AFE_MODE_HIGH_PERF);
+        ESP_GMF_NULL_CHECK(TAG, afe_cfg, {gmf_loader_free_ai_audio_ctx(); return ESP_GMF_ERR_MEMORY_LACK;});
 #if defined(CONFIG_GMF_AI_AUDIO_AFE_VAD_ENABLE)
         afe_cfg->vad_init = true;
         afe_cfg->vad_mode = CONFIG_GMF_AI_AUDIO_VAD_MODE;
@@ -254,40 +286,40 @@ esp_gmf_err_t gmf_loader_setup_ai_audio_default(esp_gmf_pool_handle_t pool)
         afe_manager_cfg.fetch_task_setting.prio = CONFIG_GMF_AI_AUDIO_FETCH_TASK_PRIORITY;
         afe_manager_cfg.fetch_task_setting.stack_size = CONFIG_GMF_AI_AUDIO_FETCH_TASK_STACK_SIZE;
         ret = esp_gmf_afe_manager_create(&afe_manager_cfg, &ai_audio_ctx->afe_manager);
-        ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to create afe manager");
         afe_config_free(afe_cfg);
+        ESP_GMF_RET_ON_ERROR(TAG, ret, {gmf_loader_free_ai_audio_ctx(); return ret;}, "Failed to create afe manager");
 #endif  /* CONFIG_GMF_AI_AUDIO_INIT_AFE */
     }
     ai_audio_ctx->setup_cnt++;
 
 #ifdef CONFIG_GMF_AI_AUDIO_INIT_AEC
     ret = gmf_loader_setup_default_aec(pool);
-    ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to register aec");
+    ESP_GMF_RET_ON_ERROR(TAG, ret, {gmf_loader_release_ai_audio_setup(); return ret;}, "Failed to register aec");
 #endif  /* CONFIG_GMF_AI_AUDIO_INIT_AEC */
 
 #ifdef CONFIG_GMF_AI_AUDIO_INIT_WN
     ret = gmf_loader_setup_default_wn(pool, ai_audio_ctx);
-    ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to register wn");
+    ESP_GMF_RET_ON_ERROR(TAG, ret, {gmf_loader_release_ai_audio_setup(); return ret;}, "Failed to register wn");
 #endif  /* CONFIG_GMF_AI_AUDIO_INIT_WN */
 
 #ifdef CONFIG_GMF_AI_AUDIO_INIT_AFE
     ret = gmf_loader_setup_default_afe(pool, ai_audio_ctx);
-    ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to register afe");
+    ESP_GMF_RET_ON_ERROR(TAG, ret, {gmf_loader_release_ai_audio_setup(); return ret;}, "Failed to register afe");
 #endif  /* CONFIG_GMF_AI_AUDIO_INIT_AFE */
 
 #ifdef CONFIG_GMF_AI_AUDIO_INIT_VAD
     ret = gmf_loader_setup_default_vad(pool);
-    ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to register vad");
+    ESP_GMF_RET_ON_ERROR(TAG, ret, {gmf_loader_release_ai_audio_setup(); return ret;}, "Failed to register vad");
 #endif  /* CONFIG_GMF_AI_AUDIO_INIT_VAD */
 
 #ifdef CONFIG_GMF_AI_AUDIO_INIT_NS
     ret = gmf_loader_setup_default_ns(pool);
-    ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to register ns");
+    ESP_GMF_RET_ON_ERROR(TAG, ret, {gmf_loader_release_ai_audio_setup(); return ret;}, "Failed to register ns");
 #endif  /* CONFIG_GMF_AI_AUDIO_INIT_NS */
 
 #ifdef CONFIG_GMF_AI_AUDIO_INIT_DOA
     ret = gmf_loader_setup_default_doa(pool);
-    ESP_GMF_RET_ON_ERROR(TAG, ret, return ret, "Failed to register doa");
+    ESP_GMF_RET_ON_ERROR(TAG, ret, {gmf_loader_release_ai_audio_setup(); return ret;}, "Failed to register doa");
 #endif  /* CONFIG_GMF_AI_AUDIO_INIT_DOA */
 
     return ret;
@@ -301,22 +333,9 @@ esp_gmf_err_t gmf_loader_teardown_ai_audio_default(esp_gmf_pool_handle_t pool)
         ESP_LOGI(TAG, "AI audio context not initialized");
         return ESP_GMF_ERR_INVALID_STATE;
     }
-    if ((--ai_audio_ctx->setup_cnt) == 0) {
-#if defined(CONFIG_GMF_AI_AUDIO_INIT_AFE)
-        if (ai_audio_ctx->afe_manager) {
-            esp_gmf_afe_manager_destroy(ai_audio_ctx->afe_manager);
-            ai_audio_ctx->afe_manager = NULL;
-        }
-#endif  /* defined(CONFIG_GMF_AI_AUDIO_INIT_AFE) */
-#if defined(CONFIG_GMF_AI_AUDIO_INIT_WN) || defined(CONFIG_GMF_AI_AUDIO_INIT_AFE)
-        if (ai_audio_ctx->models) {
-            esp_srmodel_deinit(ai_audio_ctx->models);
-            ai_audio_ctx->models = NULL;
-        }
-#endif  /* defined(CONFIG_GMF_AI_AUDIO_INIT_WN) || defined(CONFIG_GMF_AI_AUDIO_INIT_AFE) */
-        esp_gmf_oal_free(ai_audio_ctx);
-        ai_audio_ctx = NULL;
-    } else {
+    bool shared = ai_audio_ctx->setup_cnt > 1;
+    gmf_loader_release_ai_audio_setup();
+    if (shared) {
         ESP_LOGW(TAG, "AI audio context still in use");
     }
 

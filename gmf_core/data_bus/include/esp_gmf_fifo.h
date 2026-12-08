@@ -137,7 +137,9 @@ esp_gmf_err_io_t esp_gmf_fifo_acquire_write(esp_gmf_fifo_handle_t handle, esp_gm
  *
  * @note  1. The returned buffer MUST be acquired from `esp_gmf_fifo_acquire_write` to ensure proper synchronization
  *        2. `esp_gmf_fifo_acquire_write` and `esp_gmf_fifo_release_write` must be called in pairs
- *        3. Calling this function once makes one block available for read operations, and the count of freed blocks will be decremented by one
+ *        3. Calling this function with `valid_size > 0` or `is_last == true` makes one block available for read operations,
+ *           and the count of freed blocks will be decremented by one; releasing with `valid_size == 0` and `is_last == false`
+ *           rolls back the write slot and keeps the block in the free list without waking readers
  *
  * @param[in]  handle       FIFO handle
  * @param[in]  blk          Pointer to the data block structure to be released

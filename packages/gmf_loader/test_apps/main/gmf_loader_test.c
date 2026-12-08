@@ -127,9 +127,10 @@ TEST_CASE("GMF video effects", "[GMF_LOADER]")
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, ret);
 
     ret = gmf_loader_setup_video_effects_default(pool);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, ret);
 
     // Test color convert effect
-#ifdef CONFIG_GMF_VIDEO_EFFECTS_CC
+#ifdef CONFIG_GMF_VIDEO_EFFECTS_INIT_COLOR_CONVERT
     element = get_element_by_tag_from_pool(pool, "vid_color_cvt");
     TEST_ASSERT_NOT_NULL(element);
 
@@ -137,11 +138,11 @@ TEST_CASE("GMF video effects", "[GMF_LOADER]")
     TEST_ASSERT_NOT_NULL(cc_cfg);
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CC_INPUT_PIXEL_FORMAT, cc_cfg->in_pixel_fmt);
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CC_OUTPUT_PIXEL_FORMAT, cc_cfg->out_pixel_fmt);
-    TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CC_COLOR_SPACE, cc_cfg->color_space);
-#endif  /* CONFIG_GMF_VIDEO_EFFECTS_CC */
+    TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CC_COLOR_SPACE, cc_cfg->color_space_std);
+#endif  /* CONFIG_GMF_VIDEO_EFFECTS_INIT_COLOR_CONVERT */
 
     // Test scale effect
-#ifdef CONFIG_GMF_VIDEO_EFFECTS_SCALE
+#ifdef CONFIG_GMF_VIDEO_EFFECTS_INIT_SCALE
     element = get_element_by_tag_from_pool(pool, "vid_scale");
     TEST_ASSERT_NOT_NULL(element);
 
@@ -153,10 +154,10 @@ TEST_CASE("GMF video effects", "[GMF_LOADER]")
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_SCALE_OUTPUT_WIDTH, scale_cfg->scale_res.width);
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_SCALE_OUTPUT_HEIGHT, scale_cfg->scale_res.height);
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_SCALE_FILTER_TYPE, scale_cfg->filter_type);
-#endif  /* CONFIG_GMF_VIDEO_EFFECTS_SCALE */
+#endif  /* CONFIG_GMF_VIDEO_EFFECTS_INIT_SCALE */
 
     // Test rotate effect
-#ifdef CONFIG_GMF_VIDEO_EFFECTS_ROTATE
+#ifdef CONFIG_GMF_VIDEO_EFFECTS_INIT_ROTATE
     element = get_element_by_tag_from_pool(pool, "vid_rotate");
     TEST_ASSERT_NOT_NULL(element);
 
@@ -166,10 +167,10 @@ TEST_CASE("GMF video effects", "[GMF_LOADER]")
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_ROTATE_INPUT_WIDTH, rotate_cfg->in_res.width);
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_ROTATE_INPUT_HEIGHT, rotate_cfg->in_res.height);
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_ROTATE_DEGREE, rotate_cfg->degree);
-#endif  /* CONFIG_GMF_VIDEO_EFFECTS_ROTATE */
+#endif  /* CONFIG_GMF_VIDEO_EFFECTS_INIT_ROTATE */
 
     // Test crop effect
-#ifdef CONFIG_GMF_VIDEO_EFFECTS_CROP
+#ifdef CONFIG_GMF_VIDEO_EFFECTS_INIT_CROP
     element = get_element_by_tag_from_pool(pool, "vid_crop");
     TEST_ASSERT_NOT_NULL(element);
 
@@ -178,11 +179,11 @@ TEST_CASE("GMF video effects", "[GMF_LOADER]")
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_INPUT_PIXEL_FORMAT, crop_cfg->in_pixel_fmt);
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_INPUT_WIDTH, crop_cfg->in_res.width);
     TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_INPUT_HEIGHT, crop_cfg->in_res.height);
-    TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_X, crop_cfg->crop_x);
-    TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_Y, crop_cfg->crop_y);
-    TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_WIDTH, crop_cfg->crop_res.width);
-    TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_HEIGHT, crop_cfg->crop_res.height);
-#endif  /* CONFIG_GMF_VIDEO_EFFECTS_CROP */
+    TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_X_POS, crop_cfg->x_pos);
+    TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_Y_POS, crop_cfg->y_pos);
+    TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_OUTPUT_WIDTH, crop_cfg->cropped_res.width);
+    TEST_ASSERT_EQUAL(CONFIG_GMF_VIDEO_EFFECTS_CROP_OUTPUT_HEIGHT, crop_cfg->cropped_res.height);
+#endif  /* CONFIG_GMF_VIDEO_EFFECTS_INIT_CROP */
 
     ret = gmf_loader_teardown_video_effects_default(pool);
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, ret);

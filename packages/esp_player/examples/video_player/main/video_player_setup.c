@@ -155,6 +155,16 @@ static int render_writer_cb(uint8_t *pcm, uint32_t len, void *ctx)
     return esp_codec_dev_write(dev, pcm, len);
 }
 
+static int pool_add_element(esp_gmf_pool_handle_t pool, esp_gmf_element_handle_t el)
+{
+    if (esp_gmf_pool_register_element(pool, el, NULL) != ESP_GMF_ERR_OK) {
+        /* Not owned by the pool yet: delete it here; the caller deinitializes the pool. */
+        esp_gmf_obj_delete(el);
+        return -1;
+    }
+    return 0;
+}
+
 static int register_audio_render_pool(esp_gmf_pool_handle_t *out_pool)
 {
     *out_pool = NULL;
@@ -165,22 +175,30 @@ static int register_audio_render_pool(esp_gmf_pool_handle_t *out_pool)
 
     esp_ae_ch_cvt_cfg_t ch_cfg = DEFAULT_ESP_GMF_CH_CVT_CONFIG();
     if (esp_gmf_ch_cvt_init(&ch_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
 
     esp_ae_bit_cvt_cfg_t bit_cfg = DEFAULT_ESP_GMF_BIT_CVT_CONFIG();
     if (esp_gmf_bit_cvt_init(&bit_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
 
     esp_ae_rate_cvt_cfg_t rate_cfg = DEFAULT_ESP_GMF_RATE_CVT_CONFIG();
     if (esp_gmf_rate_cvt_init(&rate_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
 
     esp_ae_alc_cfg_t alc_cfg = DEFAULT_ESP_GMF_ALC_CONFIG();
     if (esp_gmf_alc_init(&alc_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -196,20 +214,26 @@ static int register_video_render_pool(esp_gmf_pool_handle_t *out_pool)
 
 #if CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
     if (esp_gmf_video_ppa_init(NULL, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
 #else
     esp_imgfx_scale_cfg_t scale_cfg = {
         .filter_type = ESP_IMGFX_SCALE_FILTER_TYPE_BILINEAR,
     };
     if (esp_gmf_video_scale_init(&scale_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
 
     el = NULL;
     esp_imgfx_crop_cfg_t crop_cfg = {};
     if (esp_gmf_video_crop_init(&crop_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
 #endif  /* CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31 */
 
@@ -218,7 +242,9 @@ static int register_video_render_pool(esp_gmf_pool_handle_t *out_pool)
         .color_space_std = ESP_IMGFX_COLOR_SPACE_STD_BT601,
     };
     if (esp_gmf_video_color_convert_init(&color_cfg, &el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(*out_pool, el, NULL);
+        if (pool_add_element(*out_pool, el) != 0) {
+            return -1;
+        }
     }
 
     return 0;
@@ -358,6 +384,7 @@ static esp_player_err_t create_video_render(const video_render_settings_t *setti
         ESP_LOGE(TAG, "Failed to create esp_video_render");
         goto fail;
     }
+    s_video_render_hd = render;
 
     esp_video_render_lcd_cfg_t lcd_backend_cfg = {};
     if (fill_lcd_backend_cfg(&lcd_backend_cfg, lcd_cfg, lcd_handle) != ESP_PLAYER_ERR_OK) {
@@ -375,7 +402,6 @@ static esp_player_err_t create_video_render(const video_render_settings_t *setti
         goto fail;
     }
 
-    s_video_render_hd = render;
     ESP_LOGI(TAG, "Video render ready: %ux%u, out_format=0x%" PRIx32 "",
              (unsigned)lcd_cfg->lcd_width, (unsigned)lcd_cfg->lcd_height,
              (uint32_t)lcd_backend_cfg.out_format);

@@ -1238,3 +1238,61 @@ TEST_CASE("Strategy RESET then finish with DEFAULT", "[ESP_GMF_TASK]")
 
     ESP_GMF_MEM_SHOW(TAG);
 }
+
+typedef struct {
+    int                calls;
+    int                ret_num;
+    esp_gmf_job_err_t  rets[2];
+} test_seq_job_t;
+
+static esp_gmf_job_err_t seq_job(void *self, void *para)
+{
+    test_seq_job_t *job = (test_seq_job_t *)self;
+    int idx = (job->calls < job->ret_num) ? job->calls : (job->ret_num - 1);
+    job->calls++;
+    return job->rets[idx];
+}
+
+TEST_CASE("Infinite job marked deleted is not executed again", "[ESP_GMF_TASK]")
+{
+    esp_log_level_set("*", ESP_LOG_INFO);
+    esp_gmf_task_cfg_t cfg = DEFAULT_ESP_GMF_TASK_CONFIG();
+    cfg.ctx = NULL;
+    cfg.cb = NULL;
+    esp_gmf_task_handle_t hd = NULL;
+    esp_gmf_event_state_t state = ESP_GMF_EVENT_STATE_NONE;
+
+    // A is DONE, then B returns CONTINUE: the restart must skip A
+    test_seq_job_t job_a = {.ret_num = 1, .rets = {ESP_GMF_JOB_ERR_DONE}};
+    test_seq_job_t job_b = {.ret_num = 2, .rets = {ESP_GMF_JOB_ERR_CONTINUE, ESP_GMF_JOB_ERR_DONE}};
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_task_init(&cfg, &hd));
+    esp_gmf_task_register_ready_job(hd, "A", seq_job, ESP_GMF_JOB_TIMES_INFINITE, &job_a, false);
+    esp_gmf_task_register_ready_job(hd, "B", seq_job, ESP_GMF_JOB_TIMES_INFINITE, &job_b, true);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_task_run(hd));
+    vTaskDelay(500 / portTICK_PERIOD_MS);
+    esp_gmf_task_get_state(hd, &state);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_task_deinit(hd));
+    TEST_ASSERT_EQUAL(ESP_GMF_EVENT_STATE_FINISHED, state);
+    TEST_ASSERT_EQUAL(1, job_a.calls);
+    TEST_ASSERT_EQUAL(2, job_b.calls);
+
+    // B is DONE first, then A is DONE: the next job after A must skip B
+    test_seq_job_t job_c = {.ret_num = 2, .rets = {ESP_GMF_JOB_ERR_OK, ESP_GMF_JOB_ERR_DONE}};
+    test_seq_job_t job_d = {.ret_num = 1, .rets = {ESP_GMF_JOB_ERR_DONE}};
+    test_seq_job_t job_e = {.ret_num = 2, .rets = {ESP_GMF_JOB_ERR_OK, ESP_GMF_JOB_ERR_DONE}};
+    hd = NULL;
+    state = ESP_GMF_EVENT_STATE_NONE;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_task_init(&cfg, &hd));
+    esp_gmf_task_register_ready_job(hd, "A", seq_job, ESP_GMF_JOB_TIMES_INFINITE, &job_c, false);
+    esp_gmf_task_register_ready_job(hd, "B", seq_job, ESP_GMF_JOB_TIMES_INFINITE, &job_d, false);
+    esp_gmf_task_register_ready_job(hd, "C", seq_job, ESP_GMF_JOB_TIMES_INFINITE, &job_e, true);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_task_run(hd));
+    vTaskDelay(500 / portTICK_PERIOD_MS);
+    esp_gmf_task_get_state(hd, &state);
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_task_deinit(hd));
+    TEST_ASSERT_EQUAL(ESP_GMF_EVENT_STATE_FINISHED, state);
+    TEST_ASSERT_EQUAL(2, job_c.calls);
+    TEST_ASSERT_EQUAL(1, job_d.calls);
+    TEST_ASSERT_EQUAL(2, job_e.calls);
+    ESP_GMF_MEM_SHOW(TAG);
+}

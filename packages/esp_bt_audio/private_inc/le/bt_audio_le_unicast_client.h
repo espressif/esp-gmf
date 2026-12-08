@@ -39,11 +39,26 @@ extern "C" {
 esp_err_t bt_audio_le_unicast_client_init(const esp_bt_audio_le_cfg_t *cfg);
 
 /**
- * @brief  Tear down CAP/BAP/CSIP registrations and free resources.
+ * @brief  Read the local media player's content control ID cached by this module.
  *
- *         Stops active streams, cancels pending operations, and releases allocated state.
+ * @param[out]  ccid  Receives the content control ID; unchanged when false is returned
+ *
+ * @return
+ *       - true   A CCID is known
+ *       - false  No CCID is cached
  */
-void bt_audio_le_unicast_client_deinit(void);
+bool bt_audio_le_uc_local_ccid(uint8_t *ccid);
+
+/**
+ * @brief  Tear down CAP/BAP/CSIP registrations and free resources
+ *
+ * @return
+ *       - ESP_OK           On success, or if the client is not initialized
+ *       - ESP_ERR_TIMEOUT  The BLE Audio host lock timed out; the client stays allocated
+ *       - ESP_FAIL         Unicast group deletion failed; the client stays allocated
+ *       - Others           Another group-deletion error; the client stays allocated
+ */
+esp_err_t bt_audio_le_unicast_client_deinit(void);
 
 /**
  * @brief  Start unicast audio (or defer until set is assembled).

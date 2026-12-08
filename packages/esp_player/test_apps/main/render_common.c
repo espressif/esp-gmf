@@ -33,11 +33,11 @@
 
 #include "render_common.h"
 
-static const char *TAG = "RENDER_COMMON";
-
 #ifdef CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
 #define VIDEO_UT_WARMUP_DRAW_WAIT_MS  500
 #endif  /* CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT */
+
+static const char *TAG = "RENDER_COMMON";
 
 static esp_audio_render_handle_t g_audio_render_handle = NULL;
 static esp_gmf_pool_handle_t g_render_pool = NULL;
@@ -98,16 +98,6 @@ static int audio_render_writer_cb(uint8_t *pcm_data, uint32_t pcm_size, void *ct
     g_audio_write_bytes += pcm_size;
     ESP_LOGD(TAG, "Audio data written: %" PRIu32 " bytes", pcm_size);
     return 0;
-}
-
-void audio_render_reset_write_bytes(void)
-{
-    g_audio_write_bytes = 0;
-}
-
-uint32_t audio_render_get_write_bytes(void)
-{
-    return g_audio_write_bytes;
 }
 
 static esp_player_err_t create_default_pool(esp_gmf_pool_handle_t *pool)
@@ -330,6 +320,16 @@ static esp_player_err_t video_render_test_warmup_draw(void)
 }
 #endif  /* CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT */
 
+void audio_render_reset_write_bytes(void)
+{
+    g_audio_write_bytes = 0;
+}
+
+uint32_t audio_render_get_write_bytes(void)
+{
+    return g_audio_write_bytes;
+}
+
 #ifdef CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
 void video_render_reconfig_lcd(void)
 {
@@ -384,7 +384,10 @@ esp_player_err_t audio_render_create_handle(esp_audio_render_stream_handle_t *st
 
     esp_gmf_app_codec_info_t codec_info = ESP_GMF_APP_CODEC_INFO_DEFAULT();
     codec_info.play_info.sample_rate = sample_rate;
+    codec_info.play_info.bits_per_sample = bits_per_sample;
     codec_info.play_info.channel = channels;
+    codec_info.record_info.sample_rate = sample_rate;
+    codec_info.record_info.bits_per_sample = bits_per_sample;
     esp_gmf_app_setup_codec_dev(&codec_info);
 
     if (g_codec_dev_io_handle == NULL) {
@@ -469,11 +472,11 @@ void audio_render_destroy_handle(void)
     }
 
     if (g_codec_dev_io_handle) {
-        esp_gmf_app_teardown_codec_dev();
         esp_gmf_io_close(g_codec_dev_io_handle);
         esp_gmf_io_deinit(g_codec_dev_io_handle);
         esp_gmf_obj_delete(g_codec_dev_io_handle);
         g_codec_dev_io_handle = NULL;
+        esp_gmf_app_teardown_codec_dev();
         ESP_LOGI(TAG, "Codec dev IO handle destroyed");
     }
 

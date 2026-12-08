@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.2.0
+
+### Bug Fixes
+
+- Fixed PIE `esp_gmf_fft_forward` storing a wrapped DC in `data[0]` and the DC high half in `data[1]` on ESP32-S3, ESP32-P4 and ESP32-S31 (when `CONFIG_GMF_FFT_S31_USE_ASM` is enabled). `data[0]` and `data[1]` now hold saturated DC and Nyquist real as documented.
+- Fixed PIE `esp_gmf_fft_inverse` truncating the DC plus or minus Nyquist unpack instead of saturating, matching the portable C and HP paths.
+- `esp_gmf_fft_inverse` logs a warning and copies `data[n_fft] = data[1]` when the two Nyquist slots differ before inverse.
+
+### Changes
+
+- `esp_gmf_fft_inverse` now reads `data[n_fft]`, and may write it during Nyquist reconciliation, on all builds including the portable C implementation. The data buffer must hold `ESP_GMF_FFT_BUFFER_SIZE(n_fft)` elements, as already documented. Code that passed an `n_fft`-element buffer to inverse on non-PIE targets must grow the buffer.
+
 ## v1.1.0
 
 ### Features

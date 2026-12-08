@@ -9,10 +9,13 @@
 
 #include <stdint.h>
 
-#define ESP_FOURCC_VERSION ("v1.0.3")
+#define ESP_FOURCC_VERSION  ("v1.0.4")
 
 /**
 # Changelog
+## [v1.0.4]
+    - Added audio codecs: ESP_FOURCC_G726, ESP_FOURCC_MS_ADPCM
+ *
 ## [v1.0.3]
     - Fixed incorrect fourcc codes for ESP_FOURCC_TS and ESP_FOURCC_FLV
     - Added container formats: ESP_FOURCC_M2TS, ESP_FOURCC_CAF
@@ -107,6 +110,8 @@ static inline void gmf_fourcc_to_str(uint32_t fourcc, char out[5]) {
 #define ESP_FOURCC_SPEEX            ESP_FOURCC_TO_INT('S', 'P', 'E', 'X') /* Speex Audio */
 #define ESP_FOURCC_PCM              ESP_FOURCC_TO_INT('P', 'C', 'M', ' ') /* PCM Audio Type*/
 #define ESP_FOURCC_G722             ESP_FOURCC_TO_INT('G', '7', '2', '2') /* G.722 Audio Type*/
+#define ESP_FOURCC_G726             ESP_FOURCC_TO_INT('G', '7', '2', '6') /* G.726 Audio Type*/
+#define ESP_FOURCC_MS_ADPCM         ESP_FOURCC_TO_INT('M', 'S', 'A', 'D') /* Microsoft ADPCM Audio Type*/
 
 
 /***************************************************************/

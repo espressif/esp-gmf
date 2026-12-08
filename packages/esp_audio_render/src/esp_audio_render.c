@@ -94,20 +94,21 @@ struct audio_render_t {
     esp_audio_render_stream_id_t      solo_stream;
 };
 
+static inline uint8_t get_input_stream_num(audio_render_t *render)
+{
+    return render->stream_num > 1 ? (render->stream_num - 1) : render->stream_num;
+}
+
 static inline audio_render_stream_t* get_stream(audio_render_t* render, esp_audio_render_stream_id_t stream_id)
 {
-    uint8_t idx = 0;
     if (stream_id == ESP_AUDIO_RENDER_MIXED_STREAM) {
         if (render->stream_num > 1) {
-            idx = render->stream_num - 1;
-        } else {
-            return NULL;
+            return &render->streams[render->stream_num - 1];
         }
-    } else {
-        idx = stream_id;
+        return NULL;
     }
-    if (idx < render->stream_num) {
-        return &render->streams[idx];
+    if (stream_id < get_input_stream_num(render)) {
+        return &render->streams[stream_id];
     }
     return NULL;
 }
@@ -188,24 +189,24 @@ static void audio_render_task(void *arg)
     uint8_t actual_stream = audio_render->stream_num - 1;
     esp_ae_sample_t in_sample[actual_stream];
     for (int i = 0; i < actual_stream; i++) {
-        audio_render_stream_t* stream = &audio_render->streams[i];
+        audio_render_stream_t *stream = &audio_render->streams[i];
         in_sample[i] = (esp_ae_sample_t)stream->mixed_in_buf;
     }
     esp_ae_sample_t out_sample = (esp_ae_sample_t)audio_render->mixed_out_buf;
     int samples = GET_SAMPLE_BY_PERIOD(audio_render->cfg.process_period, audio_render->cfg.out_sample_info);
-    audio_render_stream_t* post_stream = get_stream(audio_render, ESP_AUDIO_RENDER_MIXED_STREAM);
+    audio_render_stream_t *post_stream = get_stream(audio_render, ESP_AUDIO_RENDER_MIXED_STREAM);
     bool consume_fast = false;
     ESP_LOGD(TAG, "Audio Mixer running");
     while (audio_render->running) {
         bool had_valid_data = false;
         uint32_t loop_start = esp_timer_get_time() / 1000;
         for (int i = 0; i < actual_stream; i++) {
-            audio_render_stream_t* stream = &audio_render->streams[i];
+            audio_render_stream_t *stream = &audio_render->streams[i];
             // Snapshot state to avoid races with closer
             atomic_ushort state = atomic_load(&stream->state);
             bool exiting = (state & AUDIO_RENDER_STREAM_STATE_EXITING) > 0;
             bool running = (state & AUDIO_RENDER_STREAM_STATE_RUNNING) > 0;
-            bool writing = (state & AUDIO_RENDER_STREAM_STATE_WRITING) > 0;;
+            bool writing = (state & AUDIO_RENDER_STREAM_STATE_WRITING) > 0;
             bool flushing = (state & AUDIO_RENDER_STREAM_STATE_FLUSHING) > 0;
             bool pause = (state & AUDIO_RENDER_STREAM_STATE_PAUSE) > 0;
             esp_gmf_rb_handle_t rb = stream->rb;
@@ -755,7 +756,7 @@ esp_audio_render_err_t esp_audio_render_set_solo_stream(esp_audio_render_handle_
         return ESP_AUDIO_RENDER_ERR_INVALID_ARG;
     }
     audio_render_t *audio_render = (audio_render_t *)render;
-    if (stream_id >= audio_render->stream_num && stream_id != ESP_AUDIO_RENDER_MIXED_STREAM) {
+    if (stream_id >= get_input_stream_num(audio_render) && stream_id != ESP_AUDIO_RENDER_MIXED_STREAM) {
         ESP_LOGE(TAG, "Invalid stream id %d", stream_id);
         return ESP_AUDIO_RENDER_ERR_INVALID_ARG;
     }

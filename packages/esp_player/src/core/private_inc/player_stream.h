@@ -51,9 +51,8 @@ extern "C" {
 #define ESP_PLAYER_VIDEO_QUEUE_SIZE  (128)
 #define ESP_PLAYER_AUDIO_QUEUE_SIZE  (128)
 
-#define ESP_PLAYER_VIDEO_BLOCK_NUM        (4)
-#define ESP_PLAYER_AUDIO_RB_TIME_MS       (400)
-#define ESP_PLAYER_AUDIO_RENDER_FRAME_MS  (ESP_PLAYER_AUDIO_RB_TIME_MS >> 2)
+#define ESP_PLAYER_VIDEO_BLOCK_NUM   (4)
+#define ESP_PLAYER_AUDIO_RB_TIME_MS  (400)
 
 #define LOCK_TIMEOUT_MS  5000
 #define TASK_TIMEOUT_MS  60000
@@ -64,19 +63,41 @@ extern "C" {
 #define AUDIO_RENDER_TAG   "aud_render"
 #define VIDEO_RENDER_TAG   "vid_render"
 
-#define TASK_STATUS_EXTRACTOR_RUNNING      (1u << 0)
-#define TASK_STATUS_AUDIO_DECODER_RUNNING  (1u << 1)
-#define TASK_STATUS_VIDEO_DECODER_RUNNING  (1u << 2)
-#define TASK_STATUS_AUDIO_RENDER_RUNNING   (1u << 3)
-#define TASK_STATUS_VIDEO_RENDER_RUNNING   (1u << 4)
-#define TASK_STATUS_ALL_RUNNING            (TASK_STATUS_EXTRACTOR_RUNNING | TASK_STATUS_AUDIO_DECODER_RUNNING | TASK_STATUS_VIDEO_DECODER_RUNNING | TASK_STATUS_AUDIO_RENDER_RUNNING | TASK_STATUS_VIDEO_RENDER_RUNNING)
-#if CONFIG_ESP_PLAYER_ENABLE_AUDIO && CONFIG_ESP_PLAYER_ENABLE_VIDEO
-#define TASK_STATUS_MASK_NO_RENDER  (TASK_STATUS_EXTRACTOR_RUNNING | TASK_STATUS_AUDIO_DECODER_RUNNING | TASK_STATUS_VIDEO_DECODER_RUNNING)
-#elif CONFIG_ESP_PLAYER_ENABLE_AUDIO
-#define TASK_STATUS_MASK_NO_RENDER  (TASK_STATUS_EXTRACTOR_RUNNING | TASK_STATUS_AUDIO_DECODER_RUNNING)
-#elif CONFIG_ESP_PLAYER_ENABLE_VIDEO
-#define TASK_STATUS_MASK_NO_RENDER  (TASK_STATUS_EXTRACTOR_RUNNING | TASK_STATUS_VIDEO_DECODER_RUNNING)
-#endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO && CONFIG_ESP_PLAYER_ENABLE_VIDEO */
+#define PLAYER_STREAM_LOCK(stream)  do {                                        \
+    if ((stream)->lock == NULL) {                                               \
+        ESP_LOGE(ESP_PLAYER_TAG, "Lock is NULL, player may be deinitialized");  \
+        return ESP_PLAYER_ERR_INVALID_ARG;                                      \
+    }                                                                           \
+    xSemaphoreTake((stream)->lock, portMAX_DELAY);                              \
+} while (0)
+
+#define PLAYER_STREAM_UNLOCK(stream)  xSemaphoreGive((stream)->lock)
+
+/**
+ * @brief  Pipeline slot identifiers managed by esp_player
+ */
+typedef enum {
+    PLAYER_PIPE_EXTRACTOR    = 0,  /*!< Container extractor pipeline */
+    PLAYER_PIPE_AUDIO_DEC    = 1,  /*!< Audio decoder pipeline */
+    PLAYER_PIPE_AUDIO_RENDER = 2,  /*!< Audio renderer pipeline */
+    PLAYER_PIPE_VIDEO_DEC    = 3,  /*!< Video decoder pipeline */
+    PLAYER_PIPE_VIDEO_RENDER = 4,  /*!< Video renderer pipeline */
+    PLAYER_PIPE_MAX          = 5,  /*!< Total number of pipeline slots */
+} player_pipe_id_t;
+
+/**
+ * @brief  Lifecycle state of each pipeline slot (owned and mutated by player_cmd task)
+ */
+typedef enum {
+    PLAYER_PIPE_STATE_NONE     = 0,  /*!< Not participating in current session */
+    PLAYER_PIPE_STATE_PENDING  = 1,  /*!< Expected in current session, waiting for upstream info to start */
+    PLAYER_PIPE_STATE_STARTING = 2,  /*!< esp_gmf_pipeline_run() called, waiting for STATE_RUNNING */
+    PLAYER_PIPE_STATE_RUNNING  = 3,  /*!< Pipeline is actively running */
+    PLAYER_PIPE_STATE_PAUSED   = 4,  /*!< Pipeline is paused (e.g. during seek) */
+    PLAYER_PIPE_STATE_FINISHED = 5,  /*!< Pipeline finished naturally (EOS) */
+    PLAYER_PIPE_STATE_STOPPED  = 6,  /*!< Pipeline was explicitly stopped */
+    PLAYER_PIPE_STATE_ERROR    = 7,  /*!< Pipeline encountered a runtime error */
+} player_pipe_state_t;
 
 /**
  * @brief  Player frame mode structure
@@ -178,29 +199,34 @@ typedef struct esp_player_stream {
     esp_gmf_pool_handle_t      io_pool;       /*!< Input IO pool handle */
     esp_gmf_pipeline_handle_t  extractor;     /*!< Extractor pipeline; av_mask == AV */
 #if CONFIG_ESP_PLAYER_ENABLE_AUDIO
-    esp_audio_simple_dec_cfg_t  dec_cfg;          /*!< Decoder cfg; dec_cfg.heap player-owned when set */
+    esp_audio_simple_dec_cfg_t  dec_cfg;             /*!< Decoder cfg; dec_cfg.heap player-owned when set */
 #endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO */
-    esp_player_dec_frame_mode_t  dec_frame_mode;  /*!< Decoder frame mode */
-    char                        *frame_url;       /*!< Active fill/block URL; owned by player */
-    uint64_t                     start_pos_ms;    /*!< Start position of the next run; cleared at bring-up */
-    player_audio_side_t         *audio_side;      /*!< Audio track side (lazy alloc) */
-    player_video_side_t         *video_side;      /*!< Video track side (lazy alloc) */
-    player_sync_handle_t         sync_handle;     /*!< PTS / sync logic (reused across runs) */
-    player_buffer_ctrl_t        *buffer_ctrl;     /*!< Optional network rebuffer ctrl */
-    player_id3_ctx_t             id3;             /*!< ID3 parsing state and cached tags (MP3 only) */
+    esp_player_dec_frame_mode_t  dec_frame_mode;     /*!< Decoder frame mode */
+    char                        *frame_url;          /*!< Active fill/block URL; owned by player */
+    uint64_t                     start_pos_ms;       /*!< Start position of the next run; cleared at bring-up */
+    uint32_t                     seek_bookmark_gen;  /*!< Generation of the newest accepted seek; matched against
+                                                          cmd->seek_gen to discard superseded seeks */
+    int32_t                      loop_count;         /*!< Remaining repeat count (0, N>0, or -1 infinite) */
+    player_audio_side_t         *audio_side;         /*!< Audio track side (lazy alloc) */
+    player_video_side_t         *video_side;         /*!< Video track side (lazy alloc) */
+    player_sync_handle_t         sync_handle;        /*!< PTS / sync logic (reused across runs) */
+    player_buffer_ctrl_t        *buffer_ctrl;        /*!< Optional network rebuffer ctrl */
+    player_id3_ctx_t             id3;                /*!< ID3 parsing state and cached tags (MP3 only) */
 
-    /* Private (masks & flags) */
-    uint8_t                   av_mask;         /*!< Audio/Video mask */
-    uint8_t                   task_status;     /*!< TASK_STATUS_* running bits */
-    uint8_t                   expected_tasks;  /*!< Expected TASK_STATUS_* bits */
-    uint8_t                   runned_status;   /*!< Reached RUNNING at least once */
-    bool                      _is_stop;        /*!< Stop requested (internal) */
-    bool                      is_seeking;      /*!< Seek in flight */
-    esp_player_input_state_t  input_state;     /*!< Input IO open state */
+    /* Private (pipeline slots & flags) */
+    uint8_t                   av_mask;                      /*!< Audio/Video mask */
+    player_pipe_state_t       pipe_state[PLAYER_PIPE_MAX];  /*!< Per-pipeline lifecycle state */
+    uint16_t                  pipe_gen[PLAYER_PIPE_MAX];    /*!< Per-pipeline instance generation; matched against
+                                                                 cmd->pipe_gen to discard stale async events */
+    bool                      is_stop;                      /*!< Stop requested (internal) */
+    bool                      is_seeking;                   /*!< Seek in flight */
+    bool                      run_failed;                   /*!< Latched when a run ends in terminal ERROR (for run_to_end) */
+    uint32_t                  submit_inflight;              /*!< Active esp_player_submit_frame calls */
+    esp_player_input_state_t  input_state;                  /*!< Input IO open state */
 
     /* Private (FSM) */
     esp_player_state_t         main_state;    /*!< High-level player state */
-    esp_player_error_source_t  error_source;  /*!< Sticky error source; cleared on leave ERROR / prepare */
+    esp_player_error_source_t  error_source;  /*!< Active fault; cleared on prepare or partial-error survival */
 } esp_player_stream_t;
 
 /** @brief  Signature of the pipeline factory accepted by `player_create_pipeline_if_expected`. */
@@ -274,6 +300,7 @@ void player_reset_audio_db(esp_player_stream_t *stream);
 void player_reset_video_db(esp_player_stream_t *stream);
 void player_reset_all_db(esp_player_stream_t *stream);
 void player_clear_all_queues(esp_player_stream_t *stream);
+void player_abort_all_queues(esp_player_stream_t *stream);
 void player_send_event(esp_player_stream_t *stream, esp_player_event_msg_t *event_msg);
 void player_close_input_io(esp_player_stream_t *stream);
 void player_destroy_input_io(esp_player_stream_t *stream);
@@ -282,10 +309,10 @@ void player_destroy_video_path(esp_player_stream_t *stream);
 void player_destroy_extractor_path(esp_player_stream_t *stream);
 esp_gmf_err_t player_stop_decoder(esp_player_stream_t *stream, esp_gmf_data_queue_t *queue,
                                   player_frame_node_t **read_node,
-                                  uint8_t task_status, uint8_t bit,
+                                  player_pipe_id_t pipe_id,
                                   esp_gmf_pipeline_handle_t pipe_hd,
                                   esp_gmf_db_handle_t db);
-esp_gmf_err_t player_stop_render(esp_player_stream_t *stream, uint8_t task_status, uint8_t bit,
+esp_gmf_err_t player_stop_render(esp_player_stream_t *stream, player_pipe_id_t pipe_id,
                                  esp_gmf_db_handle_t db,
                                  esp_gmf_pipeline_handle_t pipe_hd);
 esp_gmf_err_t player_stop_extractor(esp_player_stream_t *stream);
@@ -297,7 +324,10 @@ void player_pause_decoder_task(esp_player_stream_t *stream,
                                esp_gmf_db_handle_t db, esp_gmf_data_queue_t *queue,
                                player_frame_node_t **read_node,
                                esp_gmf_event_state_t *state,
-                               uint8_t bit, esp_gmf_err_t *ret);
+                               player_pipe_id_t pipe_id, esp_gmf_err_t *ret);
+void player_sync_pipe_state_from_task(esp_player_stream_t *stream,
+                                      esp_gmf_pipeline_handle_t pipe,
+                                      player_pipe_id_t pipe_id);
 void player_raise_error_source(esp_player_stream_t *stream,
                                esp_player_error_source_t error_source,
                                const char *reason);
@@ -312,7 +342,75 @@ esp_player_err_t player_run_pipeline_with_timeout(esp_player_stream_t *stream,
 
 esp_player_err_t player_create_pipeline_if_expected(esp_player_stream_t *stream,
                                                     player_pipeline_factory_t func,
-                                                    uint8_t bit, bool is_audio);
+                                                    player_pipe_id_t pipe_id, bool is_audio);
+
+static inline player_pipe_state_t player_pipe_get_state(const esp_player_stream_t *stream, player_pipe_id_t id)
+{
+    return (stream && id < PLAYER_PIPE_MAX) ? stream->pipe_state[id] : PLAYER_PIPE_STATE_NONE;
+}
+
+static inline void player_pipe_set_state(esp_player_stream_t *stream, player_pipe_id_t id, player_pipe_state_t st)
+{
+    if (stream && id < PLAYER_PIPE_MAX) {
+        stream->pipe_state[id] = st;
+    }
+}
+
+static inline uint16_t player_pipe_bump_gen(esp_player_stream_t *stream, player_pipe_id_t id)
+{
+    if (stream && id < PLAYER_PIPE_MAX) {
+        return ++stream->pipe_gen[id];
+    }
+    return 0;
+}
+
+/**
+ * @brief  Reset all pipeline slots to NONE and bump their generation counters
+ *
+ * @note  Bumping pipe_gen invalidates any late-arriving async pipeline events
+ *        (checked in handle_cmd_pipe_state and handle_cmd_report_info) that were
+ *        already queued in cmd_queue by a previous session or stopped pipeline.
+ */
+static inline void player_pipe_reset_all(esp_player_stream_t *stream)
+{
+    if (stream == NULL) {
+        return;
+    }
+    for (int i = 0; i < PLAYER_PIPE_MAX; ++i) {
+        stream->pipe_state[i] = PLAYER_PIPE_STATE_NONE;
+        stream->pipe_gen[i]++;
+    }
+}
+
+static inline bool player_pipe_is_expected(const esp_player_stream_t *stream, player_pipe_id_t id)
+{
+    return player_pipe_get_state(stream, id) != PLAYER_PIPE_STATE_NONE;
+}
+
+static inline bool player_pipe_is_active(const esp_player_stream_t *stream, player_pipe_id_t id)
+{
+    player_pipe_state_t st = player_pipe_get_state(stream, id);
+    return (st == PLAYER_PIPE_STATE_STARTING
+            || st == PLAYER_PIPE_STATE_RUNNING
+            || st == PLAYER_PIPE_STATE_PAUSED);
+}
+
+static inline void player_send_pipe_state_cmd(esp_player_stream_t *stream, player_pipe_id_t id,
+                                              esp_gmf_event_state_t evt_state)
+{
+    if (stream == NULL || id >= PLAYER_PIPE_MAX) {
+        return;
+    }
+    esp_player_cmd_msg_t cmd = {
+        .cmd_type = ESP_PLAYER_CMD_PIPE_STATE,
+        .data = NULL,
+        .data_len = 0,
+        .pipe_id = (uint8_t)id,
+        .pipe_evt_state = (uint8_t)evt_state,
+        .pipe_gen = stream->pipe_gen[id],
+    };
+    player_send_cmd(stream, &cmd);
+}
 
 /**
  * @brief  Release the player-owned ID3 parser and reset probe state for a new source/session

@@ -8,14 +8,20 @@
 
 - [esp_gmf_afe_manager](./src/esp_gmf_afe_manager.c): `audio front end(afe)` 管理器
 - [esp_gmf_aec](./src/esp_gmf_aec.c): 回声消除
-- [esp_gmf_wn](./src/esp_gmf_wn.c): 独立的唤醒词检测模块，不依赖AFE
+- [esp_gmf_wn](./src/esp_gmf_wn.c): 独立的唤醒词检测模块，不依赖 AFE
 - [esp_gmf_afe](./src/esp_gmf_afe.c): 基于 `esp-sr` 中 `audio front end (afe)` 实现的易用接口，提供了语音唤醒，命令词识别，人声检测等语音识别的功能
+- [esp_gmf_vad](./src/esp_gmf_vad.c): 独立的人声检测模块，不依赖 AFE
+- [esp_gmf_ns](./src/esp_gmf_ns.c): 独立的降噪模块
+- [esp_gmf_doa](./src/esp_gmf_doa.c): 基于两个麦克风通道的声源方向估计
 
 | 名称 | 标签 | 功能 | 函数方法 | 输入通道 | 输出通道 | 依赖模型数据分区 | 输入帧长 | 备注 |
 |:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----|
 | esp_gmf_afe | ai_afe | 语音前处理：唤醒词检测、命令词识别、人声增强、回声消除、降噪、自动增益控制 | `start_vcmd_det` | 1-4 | 1 | 是 | 256(sample) | 目前最多支持2通道麦克风+1个扬声器的回采信号，剩余通道选择记为N，同时需要按照命令词检测步骤操作 |
 | esp_gmf_aec | ai_aec | 回声消除：消除音频中的回声干扰，提升语音质量 | 无 | 1-4 | 1 | 否 | 256(sample) | 输入通道可以设置多个麦克风，采用第一个麦克风通道和回采通道进行计算，且必须包含回采信号 |
-| esp_gmf_wn | ai_wn | 独立唤醒词检测：轻量级唤醒词检测，不依赖AFE，资源占用小 | 无 | 1-4 | 1 | 是 | 256(sample) | 最高支持3通道麦克风，输入格式中的麦克风通道数需要与工作模式对应 |
+| esp_gmf_wn | ai_wn | 独立唤醒词检测：轻量级唤醒词检测，不依赖 AFE，资源占用小 | 无 | 1-4 | 1 | 是 | 256(sample) | 最高支持3通道麦克风，输入格式中的麦克风通道数需要与工作模式对应 |
+| esp_gmf_vad | ai_vad | 独立人声检测：检测音频中是否存在人声 | 无 | 1 | 1 | 仅VADNet后端 | 480(sample) | 输出为输入音频的透传，人声状态变化通过回调通知，支持 WebRTC 和 VADNet 双后端 |
+| esp_gmf_ns | ai_ns | 独立降噪：降低音频中的背景噪声，提升语音质量 | 无 | 1 | 1 | 仅NSNet2后端 | 160(sample) | 支持 WebRTC NS 和 NSNet2 双后端 |
+| esp_gmf_doa | ai_doa | 声源方向估计：基于两个麦克风通道估计声源方向 | 无 | 2-4 | 0 | 否 | 1024(sample) | 输入格式必须包含恰好两个 `M` 麦克风通道，估计的 DOA 角度通过回调通知，无音频数据输出 |
 
 ## AFE 管理器 `esp_gmf_afe_manager`
 
@@ -70,9 +76,9 @@ cfg.fetch_task_setting.stack_in_internal = true;
 
 ### 技术规格
 
-- 支持硬件：`ESP32`、`ESP32-S3` 和 `ESP32-P4`
+- 支持硬件：见 [esp-sr](https://github.com/espressif/esp-sr)
 - 输入格式
-  - 采样率：16 kHz
+  - 采样率：8 kHz（需在配置中设置 `type = AFE_TYPE_VC_8K`）、16 kHz
   - 位宽：16-bit PCM
 - 通道配置：字符串标识（如 `MMNR`）
   - `M`：麦克风通道
@@ -84,15 +90,15 @@ cfg.fetch_task_setting.stack_in_internal = true;
 
 ### 功能
 
-- 独立运行，不依赖AFE，资源占用小
+- 独立运行，不依赖 AFE，资源占用小
 - 支持多通道输入，单通道输出
 - 通过回调函数通知唤醒词检测结果
 
 ### 技术规格
 
-- 支持硬件：`ESP32`、`ESP32-S3`、`ESP32-C3`、`ESP32-C5` 和 `ESP32-P4`
+- 支持硬件：见 [esp-sr](https://github.com/espressif/esp-sr)
 - 输入格式
-  - 采样率：8 kHz, 16 kHz
+  - 采样率：16 kHz
   - 位宽：16-bit PCM
 - 通道配置：字符串标识（如 `MMNR`）
   - `M`：麦克风通道
@@ -110,7 +116,7 @@ cfg.fetch_task_setting.stack_in_internal = true;
 
 ### 关键特性
 
-- 支持硬件: `esp32`, `esp32s3` 和 `esp32p4`
+- 支持硬件：见 [esp-sr](https://github.com/espressif/esp-sr)
 - 输入与输出同上文中的 `esp_gmf_aec`
 - 统一事件接口：通过回调函数通知事件（唤醒开始/结束、VAD 状态变化、命令词触发）
 - 状态机管理：自动维护唤醒、语音、静音等状态切换
@@ -164,11 +170,12 @@ cfg.fetch_task_setting.stack_in_internal = true;
 
   该场景主要关注唤醒词的检测，同时可以配置（wakeup_time），在一段时间后触发结束事件
 
-  修改示例 [wwe](./examples/wwe/main/main.c) 中的配置，从而使用该场景
+  在 [wwe](./examples/wwe/) 示例中通过 menuconfig 配置该场景：
 
-  ```c
-  #define WAKENET_ENABLE (true)
-  #define VAD_ENABLE     (false)
+  ```
+  CONFIG_GMF_AI_AUDIO_INIT_AFE=y
+  CONFIG_GMF_AI_AUDIO_WAKEUP_ENABLE=y
+  CONFIG_GMF_AI_AUDIO_AFE_VAD_ENABLE=n
   ```
 
   ```mermaid
@@ -184,11 +191,12 @@ cfg.fetch_task_setting.stack_in_internal = true;
 
   该场景主要关注人声的检测，在检测到人说话的前后节点触发相应事件
 
-  修改示例 [wwe](./examples/wwe/main/main.c) 中的配置，从而使用该场景
+  在 [wwe](./examples/wwe/) 示例中通过 menuconfig 配置该场景：
 
-  ```c
-  #define WAKENET_ENABLE (false)
-  #define VAD_ENABLE     (true)
+  ```
+  CONFIG_GMF_AI_AUDIO_INIT_AFE=y
+  CONFIG_GMF_AI_AUDIO_WAKEUP_ENABLE=n
+  CONFIG_GMF_AI_AUDIO_AFE_VAD_ENABLE=y
   ```
 
   ```mermaid
@@ -204,11 +212,12 @@ cfg.fetch_task_setting.stack_in_internal = true;
 
   该场景结合唤醒词与人声检测，避免在唤醒间隔之外频繁触发人声检测事件
 
-  修改示例 [wwe](./examples/wwe/main/main.c) 中的配置，从而使用该场景
+  在 [wwe](./examples/wwe/) 示例中通过 menuconfig 配置该场景：
 
-  ```c
-  #define WAKENET_ENABLE (true)
-  #define VAD_ENABLE     (true)
+  ```
+  CONFIG_GMF_AI_AUDIO_INIT_AFE=y
+  CONFIG_GMF_AI_AUDIO_WAKEUP_ENABLE=y
+  CONFIG_GMF_AI_AUDIO_AFE_VAD_ENABLE=y
   ```
 
   ```mermaid
@@ -232,6 +241,65 @@ cfg.fetch_task_setting.stack_in_internal = true;
 
 - 命令词检测与唤醒状态机独立
 - 命令词支持连续检测，直到超时
+
+## 人声检测 `esp_gmf_vad`
+
+### 功能
+
+- 独立运行的人声检测模块，不依赖 AFE，资源占用小
+- 支持 WebRTC VAD 和 VADNet（基于模型）双后端
+- 通过回调函数通知人声状态变化
+
+### 技术规格
+
+- 支持硬件：见 [esp-sr](https://github.com/espressif/esp-sr)
+- 输入格式
+  - 采样率：WebRTC 后端支持 8 kHz、16 kHz 和 32 kHz；VADNet 后端使用模型要求的采样率（默认 16 kHz）
+  - 位宽：16-bit PCM
+- 通道：单通道输入
+- 帧长：WebRTC 后端支持 10、20 或 30 ms（默认 30 ms）；VADNet 后端由模型决定
+- 模型分区：仅 VADNet 后端需要
+- 输出格式：16-bit 单通道 PCM；输出为输入音频的透传，人声状态变化通过结果回调通知
+
+## 降噪 `esp_gmf_ns`
+
+### 功能
+
+- 独立的降噪模块，降低背景噪声，提升语音质量
+- 支持 WebRTC NS 和 NSNet2（基于模型）双后端
+
+### 技术规格
+
+- 支持硬件：见 [esp-sr](https://github.com/espressif/esp-sr)
+- 输入格式
+  - 采样率：16 kHz
+  - 位宽：16-bit PCM
+- 通道：单通道输入和输出
+- 帧长：WebRTC NS 后端支持 10、20 或 30 ms（默认 10 ms）；NSNet2 后端由模型决定
+- 模型分区：仅 NSNet2 后端需要（默认模型名 `nsnet2`）
+- 输出格式：16-bit 单通道 PCM（降噪后的音频）
+
+## 声源方向估计 `esp_gmf_doa`
+
+### 功能
+
+- 基于两个麦克风通道估计声源方向（DOA）
+- 纯算法实现，无需模型分区
+- 通过回调函数通知声源方向估计结果
+
+### 技术规格
+
+- 支持硬件：见 [esp-sr](https://github.com/espressif/esp-sr)
+- 输入格式
+  - 采样率：16 kHz
+  - 位宽：16-bit PCM
+- 通道配置：字符串标识（如 `MM`），必须包含恰好两个 `M` 麦克风通道
+  - `M`：麦克风通道
+  - `R`：回采信号通道
+  - `N`：无效信号
+- 帧长：默认 64 ms（16 kHz 下 1024 个采样点），可配置范围 4-1000 ms；帧长越大，延迟和内存占用越高（每个采样点、每个麦克风通道约 4 字节）
+- 模型分区：不需要
+- 输出：无音频数据输出，估计的 DOA 角度通过结果回调通知
 
 ## 示例
 

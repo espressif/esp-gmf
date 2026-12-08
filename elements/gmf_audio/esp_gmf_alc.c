@@ -262,7 +262,8 @@ static esp_gmf_err_t alc_received_event_handler(esp_gmf_event_pkt_t *evt, void *
         }
         alc->max_ch = info->channels;
     }
-    alc->need_reopen = (config->sample_rate != info->sample_rates)
+    alc->need_reopen = alc->need_reopen
+                       || (config->sample_rate != info->sample_rates)
                        || (info->channels != config->channel)
                        || (config->bits_per_sample != info->bits);
     config->sample_rate = info->sample_rates;
@@ -352,6 +353,15 @@ static esp_gmf_err_t _load_alc_methods_func(esp_gmf_element_handle_t handle)
     return ESP_GMF_ERR_OK;
 }
 
+static uint8_t alc_gain_index_limit(esp_gmf_alc_t *alc)
+{
+    esp_ae_alc_cfg_t *config = (esp_ae_alc_cfg_t *)OBJ_GET_CFG(alc);
+    if (alc->alc_hd != NULL && config != NULL && config->channel > 0) {
+        return config->channel;
+    }
+    return (uint8_t)alc->max_ch;
+}
+
 esp_gmf_err_t esp_gmf_alc_set_gain(esp_gmf_element_handle_t handle, uint8_t idx, int8_t gain)
 {
     ESP_LOGI(TAG, "handle:%p esp_gmf_alc_set_gain: idx=%u, gain=%d", handle, idx, gain);
@@ -359,12 +369,14 @@ esp_gmf_err_t esp_gmf_alc_set_gain(esp_gmf_element_handle_t handle, uint8_t idx,
     esp_gmf_alc_t *alc = (esp_gmf_alc_t *)handle;
     esp_gmf_err_t ret = ESP_GMF_JOB_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);
-    if (idx >= alc->max_ch) {
+    if (idx >= alc_gain_index_limit(alc)) {
         ESP_LOGE(TAG, "Gain index %d is out of range", idx);
         ret = ESP_GMF_ERR_INVALID_ARG;
         goto __alc_set_gain_exit;
     }
-    if (alc->alc_hd) {
+    /* A pending reopen still owns the previous channel count. Keep the new gain in
+     * the cache and apply it when open rebuilds the effect handle. */
+    if (alc->alc_hd && !alc->need_reopen) {
         esp_ae_err_t ae_ret = esp_ae_alc_set_gain(alc->alc_hd, idx, gain);
         if (ae_ret != ESP_AE_ERR_OK) {
             ret = ESP_GMF_JOB_ERR_FAIL;
@@ -385,12 +397,12 @@ esp_gmf_err_t esp_gmf_alc_get_gain(esp_gmf_element_handle_t handle, uint8_t idx,
     esp_gmf_alc_t *alc = (esp_gmf_alc_t *)handle;
     esp_gmf_err_t ret = ESP_GMF_JOB_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);
-    if (idx >= alc->max_ch) {
+    if (idx >= alc_gain_index_limit(alc)) {
         ESP_LOGE(TAG, "Gain index %d is out of range", idx);
         ret = ESP_GMF_ERR_INVALID_ARG;
         goto __alc_get_gain_exit;
     }
-    if (alc->alc_hd) {
+    if (alc->alc_hd && !alc->need_reopen) {
         esp_ae_err_t ae_ret = esp_ae_alc_get_gain(alc->alc_hd, idx, gain);
         ret = (ae_ret == ESP_AE_ERR_OK) ? ESP_GMF_JOB_ERR_OK : ESP_GMF_JOB_ERR_FAIL;
         goto __alc_get_gain_exit;

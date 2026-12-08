@@ -120,7 +120,6 @@ struct esp_capture_video_src_if_t {
      * @brief  Release video frame from the source
      *
      * @note  This function should be called for each frame acquired using acquire_frame
-     *        The frame must be released before acquiring a new one
      *
      * @param[in]  src    Pointer to the video source interface
      * @param[in]  frame  Pointer to the frame to be released

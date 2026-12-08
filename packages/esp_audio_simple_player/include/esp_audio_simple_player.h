@@ -71,7 +71,10 @@ typedef struct {
  * @brief  Configuration structure for the audio simple player
  */
 typedef struct {
-    esp_asp_func_t       in;                    /*!< Input data callback, it is required only for raw data(raw://xxx/xxx.mp3), and is ignored in other cases */
+    esp_asp_func_t       in;                    /*!< Input data callback, required only for raw data (raw://xxx/xxx.mp3) and ignored otherwise.
+                                                     Return the number of bytes written to `data`: 0 ends the stream, a value smaller than
+                                                     `data_size` is partial data and playback continues, and a negative value is an error
+                                                     which ends the stream with no data */
     esp_asp_func_t       out;                   /*!< Output data callback configuration, it is required for all cases */
     int                  task_prio;             /*!< Priority of the player task */
     int                  task_stack;            /*!< Size of the task stack */

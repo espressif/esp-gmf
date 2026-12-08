@@ -232,16 +232,22 @@ static esp_gmf_job_err_t vdec_emit_from_pool(vdec_t *vdec, esp_gmf_port_t *out)
     int io_ret = esp_gmf_port_acquire_in(vdec->pool_port, &pool_load, vdec->pool_frame_size, ESP_GMF_MAX_DELAY);
     if (io_ret < 0 || pool_load == NULL) {
         el->in = bitstr_in;
+        if (io_ret == ESP_GMF_IO_ABORT) {
+            return ESP_GMF_JOB_ERR_ABORT;
+        }
         ESP_LOGE(TAG, "Acquire pool frame failed ret:%d", io_ret);
-        return (io_ret == ESP_GMF_IO_ABORT) ? ESP_GMF_JOB_ERR_OK : ESP_GMF_JOB_ERR_FAIL;
+        return ESP_GMF_JOB_ERR_FAIL;
     }
     out_load = pool_load;
     io_ret = esp_gmf_port_acquire_out(out, &out_load, out_load->valid_size ? out_load->valid_size : 1, ESP_GMF_MAX_DELAY);
     if (io_ret < 0) {
         esp_gmf_port_release_in(vdec->pool_port, pool_load, 0);
         el->in = bitstr_in;
+        if (io_ret == ESP_GMF_IO_ABORT) {
+            return ESP_GMF_JOB_ERR_ABORT;
+        }
         ESP_LOGE(TAG, "Acquire out for pool frame failed ret:%d", io_ret);
-        return (io_ret == ESP_GMF_IO_ABORT) ? ESP_GMF_JOB_ERR_OK : ESP_GMF_JOB_ERR_FAIL;
+        return ESP_GMF_JOB_ERR_FAIL;
     }
     bool is_done = pool_load->is_done;
     esp_gmf_port_release_out(out, out_load, 0);
@@ -274,6 +280,7 @@ static esp_gmf_job_err_t vdec_push_pool_frame(vdec_t *vdec, esp_video_dec_in_fra
 
     if (in_frame && in_frame->size) {
         esp_video_dec_out_frame_t decoded_frame = {
+            .pts = (uint32_t)pts,
             .data = pixels,
             .size = vdec->pool_frame_size,
         };
@@ -284,7 +291,12 @@ static esp_gmf_job_err_t vdec_push_pool_frame(vdec_t *vdec, esp_video_dec_in_fra
             esp_gmf_data_queue_release_write(vdec->out_pool, 0);
             return ESP_GMF_JOB_ERR_CONTINUE;
         }
+        if (decoded_frame.decoded_size == 0 && !is_done) {
+            esp_gmf_data_queue_release_write(vdec->out_pool, 0);
+            return ESP_GMF_JOB_ERR_CONTINUE;
+        }
         hdr->decoded_size = decoded_frame.decoded_size;
+        hdr->pts = decoded_frame.pts;
     }
     if (esp_gmf_data_queue_release_write(vdec->out_pool, (int)vdec->pool_slot_size) != 0) {
         ESP_LOGE(TAG, "Release pool write failed");
@@ -475,11 +487,16 @@ static esp_gmf_job_err_t vdec_el_process(esp_gmf_video_element_handle_t self, vo
         }
         ret = esp_gmf_port_acquire_out(out, &out_load, ESP_GMF_ELEMENT_GET(vdec)->out_attr.data_size, ESP_GMF_MAX_DELAY);
         if (ret < 0) {
-            ESP_LOGE(TAG, "Write data error, ret:%d, line:%d", ret, __LINE__);
-            ret = (ret == ESP_GMF_IO_ABORT) ? ESP_GMF_JOB_ERR_OK : ESP_GMF_JOB_ERR_FAIL;
+            if (ret == ESP_GMF_IO_ABORT) {
+                ret = ESP_GMF_JOB_ERR_ABORT;
+            } else {
+                ESP_LOGE(TAG, "Write data error, ret:%d, line:%d", ret, __LINE__);
+                ret = ESP_GMF_JOB_ERR_FAIL;
+            }
             break;
         }
         out_load->valid_size = 0;
+        decoded_frame.pts = (uint32_t)in_load->pts;
         decoded_frame.data = out_load->buf;
         decoded_frame.size = ESP_GMF_ELEMENT_GET(vdec)->out_attr.data_size;
         ret = esp_video_dec_process(vdec->dec_handle, &in_frame, &decoded_frame);
@@ -489,8 +506,8 @@ static esp_gmf_job_err_t vdec_el_process(esp_gmf_video_element_handle_t self, vo
             break;
         }
         out_load->valid_size = decoded_frame.decoded_size;
-        out_load->pts = in_load->pts;
-        ret = ESP_GMF_JOB_ERR_OK;
+        out_load->pts = decoded_frame.pts;
+        ret = (decoded_frame.decoded_size == 0 && !in_load->is_done) ? ESP_GMF_JOB_ERR_CONTINUE : ESP_GMF_JOB_ERR_OK;
     } while (0);
 __vid_proc_release:
     if (out_load) {
@@ -502,7 +519,7 @@ __vid_proc_release:
     if (in_load != NULL) {
         bool is_done = in_load->is_done;
         esp_gmf_port_release_in(in, in_load, 0);
-        if (is_done && ret != ESP_GMF_JOB_ERR_DONE) {
+        if (is_done && ret != ESP_GMF_JOB_ERR_DONE && ret != ESP_GMF_JOB_ERR_ABORT) {
             ret = ESP_GMF_JOB_ERR_DONE;
         }
     }
@@ -666,14 +683,16 @@ esp_gmf_err_t esp_gmf_video_dec_init(esp_gmf_video_dec_cfg_t *cfg, esp_gmf_eleme
     obj->new_obj = vdec_el_new;
     obj->del_obj = vdec_el_destroy;
     if (cfg) {
-        esp_gmf_video_dec_cfg_t *dec_cfg = (esp_gmf_video_dec_cfg_t *) calloc(1, sizeof(esp_gmf_video_dec_cfg_t));
-        ESP_GMF_MEM_CHECK(TAG, vdec, { goto VDEC_FAIL; });
+        esp_gmf_video_dec_cfg_t *dec_cfg = (esp_gmf_video_dec_cfg_t *)calloc(1, sizeof(esp_gmf_video_dec_cfg_t));
+        ESP_GMF_MEM_CHECK(TAG, dec_cfg, { esp_gmf_oal_free(vdec); return ESP_GMF_ERR_MEMORY_LACK;});
         *dec_cfg = *cfg;
         esp_gmf_obj_set_config(obj, dec_cfg, sizeof(esp_gmf_video_dec_cfg_t));
     }
 
     esp_gmf_err_t ret = esp_gmf_obj_set_tag(obj, "vid_dec");
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto VDEC_FAIL, "Failed set OBJ tag");
+    /* Before esp_gmf_video_el_init the element has no lock, so obj_delete would run
+     * vdec_el_destroy -> esp_gmf_video_el_deinit -> esp_gmf_oal_mutex_lock(NULL) */
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, goto VDEC_FAIL_EARLY, "Failed set OBJ tag");
 
     uint8_t align = esp_gmf_oal_get_spiram_cache_align();
     esp_gmf_element_cfg_t el_cfg = {
@@ -695,6 +714,18 @@ esp_gmf_err_t esp_gmf_video_dec_init(esp_gmf_video_dec_cfg_t *cfg, esp_gmf_eleme
     *handle = (esp_gmf_element_handle_t) obj;
     ESP_LOGD(TAG, "Create %s-%p", OBJ_GET_TAG(obj), obj);
     return ESP_GMF_ERR_OK;
+
+VDEC_FAIL_EARLY:
+    if (obj->tag) {
+        esp_gmf_oal_free((void *)obj->tag);
+        obj->tag = NULL;
+    }
+    if (obj->cfg) {
+        esp_gmf_oal_free(obj->cfg);
+        obj->cfg = NULL;
+    }
+    esp_gmf_oal_free(vdec);
+    return ret;
 
 VDEC_FAIL:
     esp_gmf_obj_delete(obj);
@@ -766,6 +797,10 @@ esp_gmf_err_t esp_gmf_video_dec_set_out_pool(esp_gmf_element_handle_t handle, in
             if (ret != ESP_GMF_ERR_OK) {
                 vdec_destroy_frame_info_q(vdec);
             }
+        }
+        if (ret != ESP_GMF_ERR_OK) {
+            /* Fall back to legacy path so process never runs pool mode without queue or port */
+            vdec->out_pool_count = 0;
         }
     } else {
         vdec_destroy_frame_info_q(vdec);

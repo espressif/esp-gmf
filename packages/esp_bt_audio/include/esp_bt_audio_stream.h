@@ -104,6 +104,28 @@ typedef esp_err_t (*esp_bt_audio_stream_acquire_write_t)(esp_bt_audio_stream_han
 typedef esp_err_t (*esp_bt_audio_stream_release_write_t)(esp_bt_audio_stream_handle_t handle, esp_bt_audio_stream_packet_t *packet, uint32_t wait_ms);
 
 /**
+ * @brief  Type definition for retaining a stream reference
+ *
+ * @param[in]  handle  Valid borrowed or owned stream handle
+ *
+ * @return
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_STATE  If the stream has no live references
+ */
+typedef esp_err_t (*esp_bt_audio_stream_retain_t)(esp_bt_audio_stream_handle_t handle);
+
+/**
+ * @brief  Type definition for releasing a stream reference
+ *
+ * @param[in]  handle  Stream handle for an owned reference
+ *
+ * @return
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_STATE  If the stream has no owned references
+ */
+typedef esp_err_t (*esp_bt_audio_stream_release_t)(esp_bt_audio_stream_handle_t handle);
+
+/**
  * @brief  Structure for Bluetooth stream operations
  */
 typedef struct {
@@ -111,6 +133,8 @@ typedef struct {
     esp_bt_audio_stream_release_read_t   release_read;   /*!< Function to release a read packet */
     esp_bt_audio_stream_acquire_write_t  acquire_write;  /*!< Function to acquire a packet for writing */
     esp_bt_audio_stream_release_write_t  release_write;  /*!< Function to release a write packet */
+    esp_bt_audio_stream_retain_t         retain;         /*!< Function to retain a stream reference */
+    esp_bt_audio_stream_release_t        release;        /*!< Function to release a stream reference */
 } esp_bt_audio_stream_ops_t;
 
 /**
@@ -153,6 +177,42 @@ typedef struct {
     esp_bt_audio_stream_codec_info_t  codec_info;  /*!< Codec information */
     esp_bt_audio_stream_ops_t         ops;         /*!< Stream operations */
 } esp_bt_audio_stream_base_t;
+
+/**
+ * @brief  Retain a Bluetooth audio stream reference
+ *
+ * @note  Stream handles carried by events are borrowed and are valid only while the event callback runs.
+ *        Call this function during that callback to keep the stream after the callback returns. A caller
+ *        that already owns a reference may also retain it. Calling this function through a raw pointer
+ *        after its borrowed-valid window or owned-reference lifetime has ended is invalid.
+ *
+ * @note  This function is thread-safe and non-blocking. It is not ISR-safe. Each successful call must be
+ *        paired with one call to esp_bt_audio_stream_release().
+ *
+ * @param[in]  handle  Valid borrowed or owned stream handle
+ *
+ * @return
+ *       - ESP_OK                 On success; the caller owns one additional reference
+ *       - ESP_ERR_INVALID_ARG    If handle is NULL
+ *       - ESP_ERR_INVALID_STATE  If the stream cannot be retained
+ */
+esp_err_t esp_bt_audio_stream_retain(esp_bt_audio_stream_handle_t handle);
+
+/**
+ * @brief  Release an owned Bluetooth audio stream reference
+ *
+ * @note  The handle becomes invalid for the caller after this function returns. The final release frees
+ *        the stream and its queued packets. This function is thread-safe and non-blocking, and is not
+ *        ISR-safe. Do not call it for a borrowed reference unless that reference was first retained.
+ *
+ * @param[in]  handle  Stream handle for a reference owned by the caller
+ *
+ * @return
+ *       - ESP_OK                 On success; the reference was released
+ *       - ESP_ERR_INVALID_ARG    If handle is NULL
+ *       - ESP_ERR_INVALID_STATE  If the reference is invalid or release is unsupported
+ */
+esp_err_t esp_bt_audio_stream_release(esp_bt_audio_stream_handle_t handle);
 
 /**
  * @brief  Get codec information for a stream
@@ -224,9 +284,11 @@ esp_err_t esp_bt_audio_stream_get_local_data(esp_bt_audio_stream_handle_t handle
  * @param[in]  local_data  Pointer to local data
  *
  * @return
- *       - Pointer  to previous local data or NULL
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    Invalid argument
+ *       - ESP_ERR_INVALID_STATE  Invalid stream state
  */
-void *esp_bt_audio_stream_set_local_data(esp_bt_audio_stream_handle_t handle, void *local_data);
+esp_err_t esp_bt_audio_stream_set_local_data(esp_bt_audio_stream_handle_t handle, void *local_data);
 
 /**
  * @brief  Acquire a packet buffer from the stream for writing
@@ -251,7 +313,9 @@ esp_err_t esp_bt_audio_stream_acquire_write(esp_bt_audio_stream_handle_t handle,
  *
  * @param[in]  handle   Stream handle
  * @param[in]  packet   Pointer to the packet to release
- * @param[in]  wait_ms  Wait time in milliseconds
+ * @param[in]  wait_ms  Wait time in milliseconds. For an LE source stream the wait per call is additionally
+ *                      bounded to one ISO interval plus a poll step, and to one SDU interval once the stream is
+ *                      congested after a timeout, after which the packet is dropped
  *
  * @return
  *       - ESP_OK                 On success

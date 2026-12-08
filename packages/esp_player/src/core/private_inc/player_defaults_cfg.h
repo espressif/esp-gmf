@@ -58,15 +58,16 @@ extern "C" {
 /**
  * @brief  Built-in buffer defaults (override per handle via esp_player_set_buffer_config())
  */
-#define DEFAULT_EXTRACTOR_AUDIO_POOL_SIZE       (32 * 1024)
-#define DEFAULT_EXTRACTOR_VIDEO_POOL_SIZE       (100 * 1024)
-#define ESP_PLAYER_DEFAULT_HTTP_READ_BUF_SIZE   (81920U)
+#define DEFAULT_EXTRACTOR_AUDIO_POOL_SIZE         (32 * 1024)
+#define DEFAULT_EXTRACTOR_VIDEO_POOL_SIZE         (100 * 1024)
+#define ESP_PLAYER_DEFAULT_AUDIO_RENDER_FRAME_MS  (20U)
+#define ESP_PLAYER_DEFAULT_HTTP_READ_BUF_SIZE     (81920U)
 /* Network buffering gate for http/https/hls; 0 = disabled, non-zero = enabled */
-#define ESP_PLAYER_DEFAULT_NETWORK_BUFFERING    (1)
-#define ESP_PLAYER_DEFAULT_PREBUFFER_RESUME_MS  (400U)
-#define ESP_PLAYER_DEFAULT_REBUFFER_ENTER_MS    (200U)
-#define ESP_PLAYER_DEFAULT_REBUFFER_RESUME_MS   (300U)
-#define ESP_PLAYER_DEFAULT_REBUFFER_GRACE_MS    (50U)
+#define ESP_PLAYER_DEFAULT_NETWORK_BUFFERING      (1)
+#define ESP_PLAYER_DEFAULT_PREBUFFER_RESUME_MS    (400U)
+#define ESP_PLAYER_DEFAULT_REBUFFER_ENTER_MS      (200U)
+#define ESP_PLAYER_DEFAULT_REBUFFER_RESUME_MS     (300U)
+#define ESP_PLAYER_DEFAULT_REBUFFER_GRACE_MS      (50U)
 
 #ifdef __cplusplus
 }

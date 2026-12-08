@@ -45,10 +45,10 @@ static inline void dec_user(msg_q_t *q)
 
 msg_q_handle_t msg_q_create_by_name(const char *name, int msg_number, int msg_size)
 {
-    msg_q_t *q = (msg_q_t *)calloc(1, sizeof(msg_q_t));
     if (msg_size == 0 || msg_number == 0) {
         return NULL;
     }
+    msg_q_t *q = (msg_q_t *)calloc(1, sizeof(msg_q_t));
     if (q == NULL) {
         return NULL;
     }
@@ -66,13 +66,17 @@ msg_q_handle_t msg_q_create_by_name(const char *name, int msg_number, int msg_si
         if (q->data == NULL) {
             break;
         }
-        for (int i = 0; i < msg_number; i++) {
+        q->number = msg_number;
+        int i = 0;
+        for (; i < msg_number; i++) {
             q->data[i] = malloc(msg_size);
             if (q->data[i] == NULL) {
                 break;
             }
         }
-        q->number = msg_number;
+        if (i < msg_number) {
+            break;
+        }
         q->each_size = msg_size;
         return q;
     } while (0);

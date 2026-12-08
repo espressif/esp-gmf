@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.2.0
+
+### Breaking Changes
+
+- Aligned `esp_audio_simple_player_set_pipeline()` declaration in `esp_audio_simple_player_advance.h` with its 5-parameter definition (`out_name`) and rejected replacing an active pipeline
+
+### Changes
+
+- Updated all depended GMF components to v1.2
+- Continued `raw://` playback when `cfg.in` returns partial data (`0 < ret < data_size`), treating only `0` as normal end-of-stream
+
+### Bug Fixes
+
+- Updated state and signaled completion waiters in `_pipeline_event` even when no user event callback is registered
+- Supported switching a reused pipeline between `raw://` callback input and pool-backed URI readers
+- Stopped active playback and destroyed worker/pipeline/pool resources before unregistering default decoders
+
 ## v1.1.0
 
 ### Changes

@@ -212,7 +212,7 @@ static esp_gmf_job_err_t esp_gmf_mixer_process(esp_gmf_element_handle_t self, vo
     int read_len = 0;
     esp_gmf_err_io_t ret = ESP_GMF_IO_OK;
     int status_end = 0;
-    ESP_GMF_RET_ON_NOT_OK(TAG, ret, { return ESP_GMF_JOB_ERR_FAIL;}, "Failed to apply mixer setting");
+    ESP_GMF_RET_ON_NOT_OK(TAG, ret, {return ESP_GMF_JOB_ERR_FAIL;}, "Failed to apply mixer setting");
     esp_gmf_port_handle_t in = ESP_GMF_ELEMENT_GET(self)->in;
     esp_gmf_port_handle_t in_port = in;
     esp_gmf_port_handle_t out_port = ESP_GMF_ELEMENT_GET(self)->out;
@@ -225,18 +225,18 @@ static esp_gmf_job_err_t esp_gmf_mixer_process(esp_gmf_element_handle_t self, vo
     uint64_t end = 0;
     uint64_t acquire_in_time = 0;
     uint32_t frame_time = mixer->frame_time;
-#endif
+#endif  /* MIXER_DEBUG */
     while (in_port != NULL) {
 #ifdef MIXER_DEBUG
         start = esp_timer_get_time();
-#endif
+#endif  /* MIXER_DEBUG */
         int wait_ticks = ((in_port->wait_ticks < (mixer->frame_time / index)) ? (mixer->frame_time / index) : (in_port->wait_ticks));
         ret = esp_gmf_port_acquire_in(in_port, &(mixer->in_load[i]), mixer->process_num, wait_ticks);
 #ifdef MIXER_DEBUG
         end = esp_timer_get_time();
         acquire_in_time += ((end - start) / 1000);
         ESP_LOGD(TAG, "Port %d acquire in time: %lld ms, wait ticks: %d", i, (end - start) / 1000, wait_ticks);
-#endif
+#endif  /* MIXER_DEBUG */
         if (ret == ESP_GMF_IO_FAIL || mixer->in_load[i]->buf == NULL) {
             ESP_LOGE(TAG, "Acquire in failed, idx:%d, ret: %d", i, ret);
             out_len = ESP_GMF_JOB_ERR_FAIL;
@@ -260,9 +260,9 @@ static esp_gmf_job_err_t esp_gmf_mixer_process(esp_gmf_element_handle_t self, vo
     if (acquire_in_time > frame_time) {
         ESP_LOGW(TAG, "Total acquire in time: %lld ms, frame time: %ld ms", acquire_in_time, frame_time);
     }
-#endif
+#endif  /* MIXER_DEBUG */
     ret = esp_gmf_port_acquire_out(out_port, &mixer->out_load, mixer->process_num, ESP_GMF_MAX_DELAY);
-    ESP_GMF_PORT_ACQUIRE_OUT_CHECK(TAG, ret, out_len, { goto __mixer_release;});
+    ESP_GMF_PORT_ACQUIRE_OUT_CHECK(TAG, ret, out_len, {goto __mixer_release;});
     // Down-mixer never stop in gmf, only user can set to stop
     if (status_end == index) {
         memset(mixer->out_load->buf, 0, mixer->process_num);
@@ -275,7 +275,8 @@ static esp_gmf_job_err_t esp_gmf_mixer_process(esp_gmf_element_handle_t self, vo
     esp_gmf_oal_mutex_unlock(ESP_GMF_ELEMENT_GET(self)->lock);
     if (porc_ret != ESP_AE_ERR_OK) {
         ESP_LOGE(TAG, "Mix process error %d.", porc_ret);
-        return ESP_GMF_JOB_ERR_FAIL;
+        out_len = ESP_GMF_JOB_ERR_FAIL;
+        goto __mixer_release;
     }
     ESP_LOGV(TAG, "OUT: load: %p, buf: %p, valid size: %d, buf length: %d",
              mixer->out_load, mixer->out_load->buf, mixer->out_load->valid_size, mixer->out_load->buf_length);

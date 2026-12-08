@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.2.0
+
+### Changes
+
+- Updated all depended GMF components to v1.2
+
+### Bug Fixes
+
+- Fixed `copier` element process IO user timeout not applied
+- Correct the comment for configuration
+- Fixed `esp_gmf_copier_process` return aligned error code as other element
+
 ## v1.1.0
 
 ### Changes

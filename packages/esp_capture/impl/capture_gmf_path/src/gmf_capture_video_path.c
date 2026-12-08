@@ -460,7 +460,8 @@ esp_capture_err_t gmf_video_path_enable_overlay(esp_capture_video_path_mngr_if_t
 esp_capture_err_t gmf_video_path_start(esp_capture_path_mngr_if_t *p)
 {
     gmf_video_path_t *video_path = (gmf_video_path_t *)p;
-    return gmf_capture_path_mngr_start(&video_path->mngr, video_path_prepare_all, video_path_prepare);
+    return gmf_capture_path_mngr_start(&video_path->mngr, video_path_prepare_all, video_path_prepare,
+                                       video_path_stop, video_path_release);
 }
 
 esp_capture_err_t gmf_video_path_set(esp_capture_path_mngr_if_t *p, uint8_t path,
@@ -509,7 +510,8 @@ esp_capture_err_t gmf_video_path_set(esp_capture_path_mngr_if_t *p, uint8_t path
 esp_capture_err_t gmf_video_path_get(esp_capture_path_mngr_if_t *p, uint8_t path, esp_capture_path_get_type_t type, void *cfg, int cfg_size)
 {
     gmf_video_path_t *video_path = (gmf_video_path_t *)p;
-    if (p == NULL || path >= video_path->mngr.path_num) {
+    // Path is a sink id, not an index, so check that it was added
+    if (p == NULL || gmf_capture_path_mngr_get_path(&video_path->mngr, path) == NULL) {
         return ESP_CAPTURE_ERR_INVALID_ARG;
     }
     esp_capture_err_t ret = ESP_CAPTURE_ERR_NOT_SUPPORTED;

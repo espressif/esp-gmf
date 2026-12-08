@@ -11,7 +11,6 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
-#include "bt_audio_host_ops.h"
 #include "bt_audio_le_adv_builder.h"
 
 static const char *TAG = "ADV_BUILDER";

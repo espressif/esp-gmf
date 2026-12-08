@@ -36,6 +36,8 @@ esp_gmf_err_t esp_gmf_audio_helper_get_audio_type_by_uri(const char *uri, uint32
         *format_id = ESP_FOURCC_PCM;
     } else if (strncasecmp(ext, "opus", 4) == 0) {
         *format_id = ESP_FOURCC_OPUS;
+    } else if (strcasecmp(ext, "msadpcm") == 0 || strcasecmp(ext, "ms_adpcm") == 0) {
+        *format_id = ESP_FOURCC_MS_ADPCM;
     } else if (strncasecmp(ext, "adpcm", 5) == 0) {
         *format_id = ESP_FOURCC_ADPCM;
     } else if (strncasecmp(ext, "sbc", 3) == 0) {
@@ -56,6 +58,8 @@ esp_gmf_err_t esp_gmf_audio_helper_get_audio_type_by_uri(const char *uri, uint32
         *format_id = ESP_FOURCC_OGG;
     } else if (strncasecmp(ext, "g722", 4) == 0) {
         *format_id = ESP_FOURCC_G722;
+    } else if (strncasecmp(ext, "g726", 4) == 0) {
+        *format_id = ESP_FOURCC_G726;
     } else {
         *format_id = 0;
         ESP_LOGE(TAG, "Not support audio codec type, %s", uri);

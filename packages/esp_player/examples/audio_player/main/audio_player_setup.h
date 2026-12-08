@@ -18,13 +18,13 @@ extern "C" {
  * @brief  Example playback configuration
  *
  * @note  `AUDIO_PLAYER_STREAM_NUM` is the number of concurrent ESP Player instances
- *        mixed into one DAC (1 .. AUDIO_PLAYER_PLAY_URL_MAX).
+ *        mixed into one DAC (1 .. AUDIO_PLAYER_MAX_STREAM_NUM).
  *        `audio_player_play_urls[]` supplies one URL per stream index.
  *        `AUDIO_PLAYER_OUTPUT_VOLUME` is codec output volume (0-100).
  */
-#define AUDIO_PLAYER_STREAM_NUM     1
-#define AUDIO_PLAYER_PLAY_URL_MAX   4
-#define AUDIO_PLAYER_OUTPUT_VOLUME  60
+#define AUDIO_PLAYER_STREAM_NUM      1
+#define AUDIO_PLAYER_MAX_STREAM_NUM  4
+#define AUDIO_PLAYER_OUTPUT_VOLUME   60
 
 /**
  * @brief  Shared codec output format for esp_audio_render in this example.
@@ -41,16 +41,16 @@ typedef struct {
     .out_channels        = 2,               \
 }
 
-static const char *const audio_player_play_urls[AUDIO_PLAYER_PLAY_URL_MAX] = {
+static const char *const audio_player_play_urls[AUDIO_PLAYER_MAX_STREAM_NUM] = {
     "/sdcard/test.mp3",
     "/sdcard/test.aac",
     "/sdcard/test.mp3",
     "/sdcard/test.aac",
 };
 
-#if (AUDIO_PLAYER_STREAM_NUM < 1) || (AUDIO_PLAYER_STREAM_NUM > AUDIO_PLAYER_PLAY_URL_MAX)
-#error "AUDIO_PLAYER_STREAM_NUM must be in [1, AUDIO_PLAYER_PLAY_URL_MAX]"
-#endif  /* (AUDIO_PLAYER_STREAM_NUM < 1) || (AUDIO_PLAYER_STREAM_NUM > AUDIO_PLAYER_PLAY_URL_MAX) */
+#if (AUDIO_PLAYER_STREAM_NUM < 1) || (AUDIO_PLAYER_STREAM_NUM > AUDIO_PLAYER_MAX_STREAM_NUM)
+#error "AUDIO_PLAYER_STREAM_NUM must be in [1, AUDIO_PLAYER_MAX_STREAM_NUM]"
+#endif  /* (AUDIO_PLAYER_STREAM_NUM < 1) || (AUDIO_PLAYER_STREAM_NUM > AUDIO_PLAYER_MAX_STREAM_NUM) */
 
 /**
  * @brief  Register media defaults and bring up shared audio render (call once).

@@ -160,6 +160,9 @@ int merge_compose_dirty_rect(video_render_compose_t *compose,
  * @param[out]  dirty_area      Dirty area array
  * @param[in]   already_filled  Number of already filled areas
  * @param[in]   limited         Maximum number of dirty areas
+ * @param[in]   overlay_region  True when `first_compose` is an overlay region chain.
+ *                              A cached opaque region then covers the screen, so a
+ *                              non-opaque piece does not ask for a screen background fill
  *
  * @return
  *       - Number  of dirty areas calculated
@@ -168,7 +171,8 @@ int video_compose_calc_dirty_area(video_render_compose_t *first_compose,
                                   video_render_next_compose_cb get_next,
                                   esp_video_render_dirty_rect_t *dirty_area,
                                   uint8_t already_filled,
-                                  uint8_t limited);
+                                  uint8_t limited,
+                                  bool overlay_region);
 #ifdef __cplusplus
 }
 #endif  /* __cplusplus */

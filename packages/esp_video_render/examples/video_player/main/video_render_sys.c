@@ -134,6 +134,7 @@ int video_render_sys_create(uint8_t fps)
         esp_board_manager_get_device_handle(ESP_BOARD_DEVICE_NAME_DISPLAY_LCD, (void **)&lcd_handle);
         if (lcd_handle == NULL) {
             ESP_LOGE(TAG, "No display found");
+            ret = -1;
             break;
         }
         // Register decode to decode image, if render raw frame no need to call it
@@ -177,7 +178,9 @@ int video_render_sys_create(uint8_t fps)
                 backend_cfg.fb_num = lcd_cfg->sub_cfg.dsi.dpi_config.num_fbs;
 #endif  /* CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUB_DSI_SUPPORT */
             } else {
-                BREAK_ON_FAIL(-1);
+                ESP_LOGE(TAG, "Unsupported LCD bus type: %s", lcd_cfg->sub_type);
+                ret = -1;
+                break;
             }
             backend_cfg_wrapper.ops = esp_video_render_get_lcd_backend();
             backend_cfg_wrapper.cfg = &backend_cfg;

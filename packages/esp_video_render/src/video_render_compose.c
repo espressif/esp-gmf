@@ -113,7 +113,8 @@ int video_compose_calc_dirty_area(video_render_compose_t *first_compose,
                                   video_render_next_compose_cb get_next,
                                   esp_video_render_dirty_rect_t *dirty_area,
                                   uint8_t filled,
-                                  uint8_t limit_count)
+                                  uint8_t limit_count,
+                                  bool overlay_region)
 {
     for (video_render_compose_t *cur = first_compose; cur; cur = get_next(cur)) {
         video_render_printf(ESP_VIDEO_RENDER_LOG_LEVEL_DEBUG, "    visible %d alpha %d fresh %d\n",
@@ -163,6 +164,13 @@ int video_compose_calc_dirty_area(video_render_compose_t *first_compose,
             esp_video_render_rect_t *rect = &cur->dirty_area[i].rect;
             video_render_printf(ESP_VIDEO_RENDER_LOG_LEVEL_DEBUG, "  %d cur: %d-%d %dx%d\n", i, rect->x, rect->y, rect->width, rect->height);
             bool opaque = cur->dirty_area[i].opaque && (cur->alpha == 255);
+            if (overlay_region) {
+                // If a overlay region is opaque, all rects in it is opaque
+                esp_vui_overlay_rgn_t *rgn = (esp_vui_overlay_rgn_t *)cur;
+                if (rgn->frame.data != NULL && cur->alpha == 255 && cur->is_trans_color == false) {
+                    opaque = true;
+                }
+            }
             filled = merge_dirty_rect(dirty_area, filled, limit_count, &cur->dirty_area[i].rect, opaque);
         }
     }

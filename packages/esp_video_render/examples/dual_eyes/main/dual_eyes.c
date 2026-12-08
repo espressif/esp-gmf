@@ -167,6 +167,7 @@ int dual_eyes_on_one_display(char *left_mjpeg, char *right_mjpeg, int fps, bool 
         esp_video_render_dual_stream_cfg_t cfg = {
             .render = {render, render},
             .frame_count = 3,
+            .max_frame_size = MAX_FRAME_SIZE,
             .fps = fps,
         };
         render = get_video_render(1);
@@ -266,7 +267,19 @@ int dual_eyes_on_dual_display(char *left_mjpeg, char *right_mjpeg, int fps, bool
     esp_video_render_dual_stream_handle_t eye = NULL;
     eyes_info_t eye_info[2] = {};
     do {
-        // Open files
+        int ret = 0;
+        esp_video_render_dual_stream_cfg_t cfg = {
+            .frame_count = 3,
+            .max_frame_size = MAX_FRAME_SIZE,
+            .fps = fps,  // Set fps will limit decode speed <= such fps
+            .render_async = true,
+        };
+        // Create render, it also initializes the dual display which mounts the SD card
+        video_render_use_lvgl(use_lvgl);
+        ret = create_video_render(fps);
+        BREAK_ON_FAIL(ret);
+
+        // Open files after the SD card is mounted
         for (int i = 0; i < 2; i++) {
             eye_info[i].idx = i;
             eye_info[i].fp = fopen(i ? RIGHT_FILE : LEFT_FILE, "rb");
@@ -284,16 +297,6 @@ int dual_eyes_on_dual_display(char *left_mjpeg, char *right_mjpeg, int fps, bool
             ESP_LOGW(TAG, "File can not open skip test");
             break;
         }
-        int ret = 0;
-        esp_video_render_dual_stream_cfg_t cfg = {
-            .frame_count = 3,
-            .fps = fps,  // Set fps will limit decode speed <= such fps
-            .render_async = true,
-        };
-        // Create render
-        video_render_use_lvgl(use_lvgl);
-        ret = create_video_render(fps);
-        BREAK_ON_FAIL(ret);
 
         for (int i = 0; i < 2; i++) {
             cfg.render[i] = get_video_render(i);
@@ -304,6 +307,7 @@ int dual_eyes_on_dual_display(char *left_mjpeg, char *right_mjpeg, int fps, bool
             // Set background color
             esp_video_render_clr_t bg_color = {.r = 0x40, .g = 0x40, .b = 0x40};
             esp_video_render_set_bg_color(cfg.render[i], &bg_color);
+            cfg.task_cfg[i].core_id = i;
         }
         BREAK_ON_FAIL(ret);
 
@@ -330,6 +334,8 @@ int dual_eyes_on_dual_display(char *left_mjpeg, char *right_mjpeg, int fps, bool
             ret = esp_video_render_dual_stream_set_display_rect(eye, i, &rect);
             BREAK_ON_FAIL(ret);
         }
+        // Breaks inside the loop above only leave the loop, stop here on any failure
+        BREAK_ON_FAIL(ret);
         monitor_enable(true);
         // Loop read frames and render it out
         int loop_count = play_repeat_count;

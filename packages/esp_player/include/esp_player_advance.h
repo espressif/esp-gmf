@@ -27,6 +27,12 @@
 extern "C" {
 #endif  /* __cplusplus */
 
+/** @brief Minimum explicit `esp_player_buffer_config_t::audio_render_frame_ms` value (ms) */
+#define ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MIN  (5U)
+
+/** @brief Maximum explicit `esp_player_buffer_config_t::audio_render_frame_ms` value (ms) */
+#define ESP_PLAYER_AUDIO_RENDER_FRAME_MS_MAX  (200U)
+
 /**
  * @brief  Submitted frame type (video GOP or BT/audio packet classification)
  *
@@ -55,7 +61,7 @@ typedef struct {
 } esp_player_frame_t;
 
 /**
- * @brief  Per-handle GMF task configuration (optional; unset = built-in defaults in player_defaults_cfg.h)
+ * @brief  Per-handle GMF task configuration (optional; unset = built-in defaults)
  */
 typedef struct {
     esp_gmf_task_config_t  extractor;
@@ -66,17 +72,22 @@ typedef struct {
 } esp_player_task_config_t;
 
 /**
- * @brief  Per-handle buffer tuning (optional; unset = built-in defaults in player_defaults_cfg.h)
+ * @brief  Per-handle buffer tuning (optional; unset = built-in defaults)
  *
  * @note  Buffer config mainly contain 2 part
  *
  *        Common:
  *
- *         Applies to all sources (`file://`, `http://`, `https://`, `hls://`):
+ *         Applies to all sources (`file://`, `http://`, `https://`, `hls://`, `fill://`, `block://`):
  *
  *        - `extractor_pool_size` — demux output pool (bytes). Non-zero: same size for audio and
  *          video; 0: built-in per-track default (audio and video may differ). Caps compressed
  *          frame data held before the fixed-depth extractor-to-decoder queue.
+ *        - `audio_render_frame_ms` — audio render chunk duration in `[5, 200]` ms; `0` selects
+ *          the built-in default (`20` ms). Controls how many milliseconds of decoded PCM are
+ *          accumulated before each write to `esp_audio_render` (and how often the audio render
+ *          PTS updates). Shorter values lower first-audio latency and jitter sensitivity for
+ *          real-time streams; longer values reduce render task wakeups for local playback.
  *
  *        Network:
  *
@@ -87,7 +98,7 @@ typedef struct {
  *           buffering gate thresholds (ms); 0 = built-in default per field
  *
  *        Gate is on for network URLs when `ESP_PLAYER_DEFAULT_NETWORK_BUFFERING` is non-zero
- *        and `disable_network_buffering` is false. Set the flag in IDLE, STOPPED, or FINISHED
+ *        and `disable_network_buffering` is false. Set the flag in IDLE, STOPPED, FINISHED, or ERROR
  *        before the next run to skip the gate for that playback (for example a live stream)
  *        while leaving HTTP read-ahead and demux pool sizes unchanged. Duration is the
  *        master-clock PTS span (newest queued − newest consumed; AUDIO by default). A full
@@ -109,7 +120,8 @@ typedef struct {
  */
 typedef struct {
     /* Common — all URL schemes */
-    uint32_t  extractor_pool_size;  /*!< Demux pool (bytes); non-zero: shared A/V; 0 = built-in default */
+    uint32_t  extractor_pool_size;    /*!< Demux pool (bytes); non-zero: shared A/V; 0 = built-in default */
+    uint32_t  audio_render_frame_ms;  /*!< Audio render chunk duration in [5, 200] ms; 0 = built-in default (20 ms) */
 
     /* Network — http/https/hls only (ignored for file://) */
     uint32_t  http_read_buf_size;  /*!< HTTP/HLS read-ahead (bytes); 0 = built-in default */
@@ -119,7 +131,7 @@ typedef struct {
     uint32_t  rebuffer_enter_ms;          /*!< Runtime: enter when effective <= threshold (ms); 0 = built-in default */
     uint32_t  rebuffer_resume_ms;         /*!< Runtime: resume when effective >= threshold (ms); 0 = built-in default */
     uint32_t  rebuffer_grace_ms;          /*!< Runtime: low-buffer duration before enter (ms); 0 = built-in default */
-    bool      disable_network_buffering;  /*!< true: skip the network buffering gate for the next run; false: built-in default */
+    bool      disable_network_buffering;  /*!< True: skip the network buffering gate for the next run; false: built-in default */
 } esp_player_buffer_config_t;
 
 /**
@@ -293,23 +305,23 @@ esp_player_err_t esp_player_set_track_info(esp_player_handle_t handle,
  *        FILL and BLOCK support audio-only, video-only, and MASK_AV.
  *
  * @param[in]  handle      Player handle
- * @param[in]  frame       Frame payload; frame->data must not be NULL
+ * @param[in]  frame       Frame payload; frame->data must not be NULL unless frame->eos is true and frame->data_len is 0
  * @param[in]  timeout_ms  FILL: max wait to enqueue (ms). BLOCK: ignored
  *
  * @return
  *       - ESP_PLAYER_ERR_OK             Frame accepted (FILL: enqueued; BLOCK: decoded)
  *       - ESP_PLAYER_ERR_INVALID_ARG    Invalid parameters, track_type routing, or wrong av_mask
  *       - ESP_PLAYER_ERR_NOT_SUPPORT    Not a fill/block URL
- *       - ESP_PLAYER_ERR_INVALID_STATE  Not PREPARING or PLAYING
- *       - ESP_PLAYER_ERR_TIMEOUT        FILL: queue full or enqueue timed out
- *       - ESP_PLAYER_ERR_FAIL           Queue error
+ *       - ESP_PLAYER_ERR_INVALID_STATE  Not PREPARING or PLAYING, or frame queue is uninitialized/aborted
+ *       - ESP_PLAYER_ERR_TIMEOUT        FILL: queue full and enqueue timed out
+ *       - ESP_PLAYER_ERR_FAIL           Queue error or frame exceeds FILL queue capacity
  */
 esp_player_err_t esp_player_submit_frame(esp_player_handle_t handle, esp_player_frame_t *frame, uint32_t timeout_ms);
 
 /**
  * @brief  Override GMF task parameters for one player instance
  *
- * @note  Advanced / multi-player tuning. Allowed in IDLE, STOPPED, or FINISHED.
+ * @note  Advanced / multi-player tuning. Allowed in IDLE, STOPPED, FINISHED, or ERROR.
  *        Pass NULL to restore built-in defaults. Takes effect when pipeline tasks
  *        are created on the `esp_player_run()` (after `esp_player_set_url()` /
  *        `esp_player_set_data_src()` as usual).
@@ -328,10 +340,11 @@ esp_player_err_t esp_player_set_task_config(esp_player_handle_t handle, const es
 /**
  * @brief  Override buffer / queue parameters for one player instance
  *
- * @note  Advanced / multi-player tuning. Allowed in IDLE, STOPPED, or FINISHED.
+ * @note  Advanced / multi-player tuning. Allowed in IDLE, STOPPED, FINISHED, or ERROR.
  *        Pass NULL to restore built-in defaults. See esp_player_buffer_config_t for the
  *        Common and Network field groups and the buffering gate data path.
  *        `extractor_pool_size` applies when pipelines are (re)created;
+ *        `audio_render_frame_ms` applies on the next `esp_player_run()`;
  *        `http_read_buf_size` applies when network IO is opened.
  *
  * @param[in]  handle  Player handle
@@ -339,7 +352,7 @@ esp_player_err_t esp_player_set_task_config(esp_player_handle_t handle, const es
  *
  * @return
  *       - ESP_PLAYER_ERR_OK           Success
- *       - ESP_PLAYER_ERR_INVALID_ARG  Invalid handle
+ *       - ESP_PLAYER_ERR_INVALID_ARG  Invalid handle or out-of-range field (e.g. audio_render_frame_ms)
  *       - ESP_PLAYER_ERR_NOT_SUPPORT  Not allowed in current player state
  *       - ESP_PLAYER_ERR_NO_MEM       Allocation failed
  */
@@ -349,7 +362,7 @@ esp_player_err_t esp_player_set_buffer_config(esp_player_handle_t handle, const 
  * @brief  Enable or disable ID3 tag parsing for MP3 sources
  *
  * @note  Disabled by default (saves memory). Only affects bare `.mp3` sources and
- *        must be called in IDLE / STOPPED / FINISHED. When enabled, the player opens
+ *        must be called in IDLE / STOPPED / FINISHED / ERROR. When enabled, the player opens
  *        an ID3 parser on the next run; parsed tags stay in that parser handle until
  *        the source changes, ID3 parsing is disabled, or the player is deinited.
  *        Toggling this setting clears any previously parsed tags for the current source.

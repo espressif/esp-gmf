@@ -34,6 +34,70 @@ typedef enum {
 } esp_bt_audio_tech_t;
 
 /**
+ * @brief  Microphone mute state reported by the local MICP Microphone Device
+ */
+typedef enum {
+    ESP_BT_AUDIO_MIC_UNMUTED  = 0,  /*!< Microphone is unmuted */
+    ESP_BT_AUDIO_MIC_MUTED    = 1,  /*!< Microphone is muted */
+    ESP_BT_AUDIO_MIC_DISABLED = 2,  /*!< Mute control is disabled */
+} esp_bt_audio_mic_mute_state_t;
+
+/**
+ * @brief  Classic Bluetooth profile connection states
+ */
+typedef enum {
+    ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_DISCONNECTED,   /*!< Profile is disconnected */
+    ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_CONNECTING,     /*!< Profile connection is in progress */
+    ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_CONNECTED,      /*!< Profile service-level connection is ready */
+    ESP_BT_AUDIO_CLASSIC_PROFILE_STATE_DISCONNECTING,  /*!< Profile disconnection is in progress */
+} esp_bt_audio_classic_profile_state_t;
+
+/**
+ * @brief  LE peer lifecycle states
+ */
+typedef enum {
+    ESP_BT_AUDIO_LE_PEER_STATE_CONNECTING,     /*!< ACL connection attempt is in progress */
+    ESP_BT_AUDIO_LE_PEER_STATE_ACL_CONNECTED,  /*!< ACL connection is established */
+    ESP_BT_AUDIO_LE_PEER_STATE_SECURED,        /*!< Link security is established */
+    ESP_BT_AUDIO_LE_PEER_STATE_DISCONNECTED,   /*!< ACL connection is disconnected */
+    ESP_BT_AUDIO_LE_PEER_STATE_FAILED,         /*!< Connection or security establishment failed */
+} esp_bt_audio_le_peer_state_t;
+
+/**
+ * @brief  LE service discovery states
+ */
+typedef enum {
+    ESP_BT_AUDIO_LE_SERVICE_DISCOVERY_IDLE,         /*!< Service discovery has not started */
+    ESP_BT_AUDIO_LE_SERVICE_DISCOVERY_DISCOVERING,  /*!< GATT services are being resolved */
+    ESP_BT_AUDIO_LE_SERVICE_DISCOVERY_RESOLVED,     /*!< GATT service resolution completed */
+    ESP_BT_AUDIO_LE_SERVICE_DISCOVERY_FAILED,       /*!< Service discovery could not complete and is not retried until the ACL reconnects */
+} esp_bt_audio_le_service_discovery_state_t;
+
+/**
+ * @brief  Capabilities exposed by a remote LE Audio peer
+ */
+typedef enum {
+    ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_TMAP               = 0x0001,  /*!< Remote TMAP roles */
+    ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_CAP_ACCEPTOR       = 0x0002,  /*!< Remote CAS/CAP Acceptor */
+    ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_BAP_UNICAST_SERVER = 0x0004,  /*!< Remote PACS/ASCS Unicast Server */
+    ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_CSIS_SET_MEMBER    = 0x0008,  /*!< Remote CSIS Set Member */
+    ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_VCS_SERVER         = 0x0010,  /*!< Remote Volume Control Service */
+    ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_MCS_SERVER         = 0x0020,  /*!< Remote Media Control Service */
+    ESP_BT_AUDIO_LE_REMOTE_CAPABILITY_TBS_SERVER         = 0x0040,  /*!< Remote Telephone Bearer Service */
+} esp_bt_audio_le_remote_capability_t;
+
+/**
+ * @brief  LE Audio capability discovery states
+ */
+typedef enum {
+    ESP_BT_AUDIO_LE_CAPABILITY_STATE_DISCOVERING,  /*!< Capability discovery is in progress */
+    ESP_BT_AUDIO_LE_CAPABILITY_STATE_AVAILABLE,    /*!< Capability is available */
+    ESP_BT_AUDIO_LE_CAPABILITY_STATE_UNAVAILABLE,  /*!< Optional capability is not available */
+    ESP_BT_AUDIO_LE_CAPABILITY_STATE_FAILED,       /*!< Capability discovery failed */
+    ESP_BT_AUDIO_LE_CAPABILITY_STATE_SKIPPED,      /*!< Capability discovery was not attempted because a required capability or TMAP role was missing on the peer */
+} esp_bt_audio_le_capability_state_t;
+
+/**
  * @brief  Enumeration for Bluetooth media control commands
  */
 typedef enum {
@@ -47,12 +111,16 @@ typedef enum {
 
 /**
  * @brief  Enumeration for Classic Bluetooth roles
+ *
+ *         Values are bitmask flags. Compatible roles may be combined with
+ *         bitwise OR. A2DP Source and A2DP Sink are mutually exclusive, as
+ *         are HFP HF and HFP AG.
  */
 typedef enum {
-    ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SRC = 0x0001,  /*!< A2DP Source role */
-    ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SNK = 0x0002,  /*!< A2DP Sink role */
-    ESP_BT_AUDIO_CLASSIC_ROLE_HFP_HF   = 0x0004,  /*!< HFP Hands-Free role */
-    ESP_BT_AUDIO_CLASSIC_ROLE_HFP_AG   = 0x0008,  /*!< HFP Audio Gateway role */
+    ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SRC = 0x0001,  /*!< A2DP Source role. Mutually exclusive with A2DP Sink */
+    ESP_BT_AUDIO_CLASSIC_ROLE_A2DP_SNK = 0x0002,  /*!< A2DP Sink role. Mutually exclusive with A2DP Source */
+    ESP_BT_AUDIO_CLASSIC_ROLE_HFP_HF   = 0x0004,  /*!< HFP Hands-Free role. Mutually exclusive with HFP AG */
+    ESP_BT_AUDIO_CLASSIC_ROLE_HFP_AG   = 0x0008,  /*!< HFP Audio Gateway role. Mutually exclusive with HFP HF */
     ESP_BT_AUDIO_CLASSIC_ROLE_AVRC_CT  = 0x0010,  /*!< AVRCP Controller role */
     ESP_BT_AUDIO_CLASSIC_ROLE_AVRC_TG  = 0x0020,  /*!< AVRCP Target role */
     ESP_BT_AUDIO_CLASSIC_ROLE_PBAP_PCE = 0x0040,  /*!< Phone book client equipment role */
@@ -60,12 +128,12 @@ typedef enum {
 
 /**
  * @brief  Structure for Classic Bluetooth configuration
+ *
+ *         `roles` is a bitmask of compatible roles. A2DP Source and A2DP Sink
+ *         are mutually exclusive, as are HFP HF and HFP AG.
  */
 typedef struct {
-    uint32_t  roles;                          /*!< Enabled classic profiles/roles. Bitwise OR of esp_bt_audio_role_t */
-    uint8_t   a2dp_src_send_task_core_id;     /*!< A2DP source send task core ID (0 or 1). If invalid, defaults to 0 */
-    uint8_t   a2dp_src_send_task_prio;        /*!< A2DP source send task priority. If 0, defaults to 10 */
-    uint32_t  a2dp_src_send_task_stack_size;  /*!< A2DP source send task stack size in bytes. If 0, defaults to 4096 */
+    uint32_t  roles;  /*!< Compatible role bitmask. A2DP SRC/SNK and HFP HF/AG are each exclusive */
 } esp_bt_audio_classic_cfg_t;
 
 /**
@@ -166,7 +234,7 @@ typedef enum {
  * @brief  Structure for LE Audio Broadcast Source configuration
  */
 typedef struct {
-    uint8_t                            broadcast_code[16];                                 /*!< Broadcast code string bytes, zero-padded */
+    uint8_t                            broadcast_code[16];                                 /*!< 16-octet Broadcast Code. Any non-zero byte encrypts the BIG; all zeros leave it unencrypted */
     uint8_t                            broadcast_name[32];                                 /*!< Broadcast name */
     uint8_t                            stream_num;                                         /*!< Number of BIS streams in one BIG, from 1 to CONFIG_BT_BAP_BROADCAST_SRC_STREAM_COUNT. 0 is rejected */
     uint32_t                           stream_locations[ESP_BT_AUDIO_LE_BSRC_STREAM_MAX];  /*!< Unique single location for the first ESP_BT_AUDIO_LE_BSRC_STREAM_MAX BIS (ESP_BT_AUDIO_AUDIO_LOC_*). 0, and any extra BIS, use mono */
@@ -177,13 +245,10 @@ typedef struct {
  * @brief  Structure for LE Audio configuration
  */
 typedef struct {
-    uint32_t                        roles;                     /*!< LE roles for the selected user case, e.g. ESP_BLE_AUDIO_TMAP_ROLE_* for TMAP */
+    uint32_t                               roles;                     /*!< LE roles for the selected use case, e.g. ESP_BLE_AUDIO_TMAP_ROLE_* for TMAP */
     uint32_t                        user_case;                 /*!< LE Audio use case, e.g. esp_bt_audio_le_user_case_t */
     uint8_t                         snk_cnt;                   /*!< Number of sink ASEs to register as unicast server */
     uint8_t                         src_cnt;                   /*!< Number of source ASEs to register as unicast server */
-    uint8_t                         src_send_task_core_id;     /*!< Source send task core ID */
-    uint8_t                         src_send_task_prio;        /*!< LE source send task priority. Must be less than 24 */
-    uint32_t                        src_send_task_stack_size;  /*!< LE source send task stack size in bytes. Must be greater than 0 */
     uint8_t                         max_unicast_members;       /*!< Unicast member slots; 0 means 2, >2 is clamped */
     esp_bt_audio_le_pacs_cfg_t      pacs;                      /*!< PACS configuration */
     esp_bt_audio_le_csip_set_member_cfg_t  csip_set_member;    /*!< CSIP set member configuration */

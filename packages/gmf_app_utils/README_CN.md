@@ -41,6 +41,8 @@ GMF 应用工具包（gmf_app_utils）是一个为方便 ESP GMF 开发应用程
     - 显示内部内存和 PSRAM 的空闲大小
     - 显示历史最小空闲内存记录
   - `tasks`：显示任务运行信息和 CPU 使用情况
+    - 仅在 menuconfig 中开启 `CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS` 时注册该命令
+    - 输出统计信息还需开启 `CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID` 和 `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS`
   - `log`：设置模块日志级别
     - 用法：log <标签> <级别 0-5>
     - 级别说明：关闭（0）、错误（1）、警告（2）、信息（3）、调试（4）、详细（5）

@@ -226,7 +226,7 @@ To adapt the example:
 
 ### Sink setup fails / static assert
 
-- Reduce sinks in `CAPTURE_SINKS_SETTINGS`, or increase `CONFIG_ESP_CAPTURE_MAX_SINK_NUM`
+- Increase `CONFIG_ESP_CAPTURE_MAX_SINK_NUM`
 - Confirm requested formats are supported by the board encoders / PPA path
 
 ### Bad frame checks (`bad` count increases)

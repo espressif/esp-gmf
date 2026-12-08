@@ -94,6 +94,15 @@ static inline void _set_pipe_linked_el_state(esp_gmf_pipeline_handle_t pipeline,
     }
 }
 
+static inline void _pipeline_notify_state_changed(esp_gmf_pipeline_handle_t pipeline, esp_gmf_event_pkt_t *evt, void *from)
+{
+    pipeline->state = evt->sub;
+    if (pipeline->user_cb) {
+        evt->from = from;
+        pipeline->user_cb(evt, pipeline->user_ctx);
+    }
+}
+
 static esp_gmf_err_t esp_gmf_task_evt(esp_gmf_event_pkt_t *evt, void *ctx)
 {
     esp_gmf_pipeline_handle_t pipeline = (esp_gmf_pipeline_handle_t)ctx;
@@ -127,20 +136,9 @@ static esp_gmf_err_t esp_gmf_task_evt(esp_gmf_event_pkt_t *evt, void *ctx)
             case ESP_GMF_EVENT_STATE_ERROR:
             case ESP_GMF_EVENT_STATE_STOPPED:
             case ESP_GMF_EVENT_STATE_FINISHED:
-                _set_pipe_linked_el_state(pipeline, evt->sub);
-                if (pipeline->user_cb) {
-                    evt->from = pipeline;
-                    pipeline->user_cb(evt, pipeline->user_ctx);
-                }
-                pipeline->state = evt->sub;
-                break;
             case ESP_GMF_EVENT_STATE_PAUSED:
                 _set_pipe_linked_el_state(pipeline, evt->sub);
-                if (pipeline->user_cb) {
-                    evt->from = pipeline;
-                    pipeline->user_cb(evt, pipeline->user_ctx);
-                }
-                pipeline->state = evt->sub;
+                _pipeline_notify_state_changed(pipeline, evt, pipeline);
                 break;
             case ESP_GMF_EVENT_STATE_RUNNING: {
                 esp_gmf_event_state_t st = 0;
@@ -162,12 +160,8 @@ static esp_gmf_err_t esp_gmf_task_evt(esp_gmf_event_pkt_t *evt, void *ctx)
                         }
                     }
                 }
-                evt->from = pipeline;
                 _set_pipe_linked_el_state(pipeline, evt->sub);
-                if (pipeline->user_cb) {
-                    pipeline->user_cb(evt, pipeline->user_ctx);
-                }
-                pipeline->state = evt->sub;
+                _pipeline_notify_state_changed(pipeline, evt, pipeline);
                 break;
             }
             default:
@@ -265,8 +259,14 @@ static esp_gmf_err_t pipeline_element_events(esp_gmf_event_pkt_t *evt, void *ctx
         ESP_LOGD(TAG, "ESP_GMF_EVT_TYPE_REPORT_INFO, [p:%p, el:%s-%p]", pipeline, OBJ_GET_TAG(el), el);
     } else if (evt->type == ESP_GMF_EVT_TYPE_CHANGE_STATE) {
         // Notify the ESP_GMF_EVENT_STATE_RUNNING event to user
-        if (el == pipeline->last_el && pipeline->user_cb) {
-            pipeline->user_cb(evt, pipeline->user_ctx);
+        if (el == pipeline->last_el) {
+            if (evt->sub == ESP_GMF_EVENT_STATE_RUNNING) {
+                pipeline->state = evt->sub;
+            }
+            if (pipeline->user_cb) {
+                evt->from = el;
+                pipeline->user_cb(evt, pipeline->user_ctx);
+            }
         }
     } else {
         ESP_LOGE(TAG, "Not supported event type(%d), [p:%p, el:%s-%p]", evt->type, pipeline, OBJ_GET_TAG(el), el);
@@ -278,12 +278,14 @@ static esp_gmf_err_t pipeline_element_events(esp_gmf_event_pkt_t *evt, void *ctx
 esp_gmf_err_t esp_gmf_pipeline_create(esp_gmf_pipeline_handle_t *pipeline)
 {
     ESP_GMF_NULL_CHECK(TAG, pipeline, return ESP_GMF_ERR_INVALID_ARG);
-    *pipeline = esp_gmf_oal_calloc(1, sizeof(esp_gmf_pipeline_t));
-    ESP_GMF_MEM_CHECK(TAG, *pipeline, return ESP_GMF_ERR_MEMORY_LACK);
-    (*pipeline)->lock = esp_gmf_oal_mutex_create();
-    ESP_GMF_MEM_CHECK(TAG, (*pipeline)->lock, {esp_gmf_oal_free(*pipeline); return ESP_GMF_ERR_MEMORY_LACK;});
-    (*pipeline)->evt_acceptor = pipeline_element_events;
-    (*pipeline)->state = ESP_GMF_EVENT_STATE_NONE;
+    *pipeline = NULL;
+    esp_gmf_pipeline_t *new_pipeline = esp_gmf_oal_calloc(1, sizeof(esp_gmf_pipeline_t));
+    ESP_GMF_MEM_CHECK(TAG, new_pipeline, return ESP_GMF_ERR_MEMORY_LACK);
+    new_pipeline->lock = esp_gmf_oal_mutex_create();
+    ESP_GMF_MEM_CHECK(TAG, new_pipeline->lock, {esp_gmf_oal_free(new_pipeline); return ESP_GMF_ERR_MEMORY_LACK;});
+    new_pipeline->evt_acceptor = pipeline_element_events;
+    new_pipeline->state = ESP_GMF_EVENT_STATE_NONE;
+    *pipeline = new_pipeline;
     return ESP_GMF_ERR_OK;
 }
 
@@ -564,7 +566,9 @@ esp_gmf_err_t esp_gmf_pipeline_reset(esp_gmf_pipeline_handle_t pipeline)
     ESP_GMF_NULL_CHECK(TAG, pipeline, return ESP_GMF_ERR_INVALID_ARG);
     int ret = ESP_GMF_ERR_OK;
     pipeline->state = ESP_GMF_EVENT_STATE_NONE;
-    ret = esp_gmf_task_reset(pipeline->thread);
+    if (pipeline->thread) {
+        ret = esp_gmf_task_reset(pipeline->thread);
+    }
     if (pipeline->in) {
         esp_gmf_io_reset(pipeline->in);
     }
@@ -656,8 +660,8 @@ esp_gmf_err_t esp_gmf_pipeline_replace_out(esp_gmf_pipeline_handle_t pipeline, e
 {
     ESP_GMF_NULL_CHECK(TAG, pipeline, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, new, return ESP_GMF_ERR_INVALID_ARG);
-    if ((pipeline->state != ESP_GMF_EVENT_STATE_RUNNING)
-        || (pipeline->state != ESP_GMF_EVENT_STATE_INITIALIZED)) {
+    if ((pipeline->state == ESP_GMF_EVENT_STATE_RUNNING)
+        || (pipeline->state == ESP_GMF_EVENT_STATE_INITIALIZED)) {
         ESP_LOGE(TAG, "Can't replace out port, st:%s, new:%p",
                  esp_gmf_event_get_state_str(pipeline->state), new);
         return ESP_GMF_ERR_INVALID_STATE;

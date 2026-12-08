@@ -138,7 +138,7 @@ esp_player_err_t player_prepare_frame_queues(esp_player_stream_t *stream)
 
 esp_player_err_t player_create_extractor_pipeline(esp_player_stream_t *stream)
 {
-    if (stream->_is_stop) {
+    if (stream->is_stop) {
         return ESP_PLAYER_ERR_OK;
     }
     if (stream->extractor == NULL) {
@@ -206,7 +206,7 @@ esp_player_err_t player_create_extractor_pipeline(esp_player_stream_t *stream)
                 break;
             }
 #endif  /* CONFIG_ESP_PLAYER_ENABLE_VIDEO */
-            int register_order[EXTRACTOR_PORT_NUM];
+            int register_order[EXTRACTOR_PORT_NUM] = {0};
             int register_count = 0;
 #if CONFIG_ESP_PLAYER_ENABLE_AUDIO && CONFIG_ESP_PLAYER_ENABLE_VIDEO
             /* Dual-port: video-only playback needs video at out head; AV uses audio then video (see player_extractor.c). */
@@ -283,7 +283,7 @@ esp_player_err_t player_create_extractor_pipeline(esp_player_stream_t *stream)
 
 esp_player_err_t player_create_decoder_pipeline(esp_player_stream_t *stream, bool is_audio)
 {
-    if (stream->_is_stop) {
+    if (stream->is_stop) {
         return ESP_PLAYER_ERR_OK;
     }
     if (is_audio && stream->audio_side == NULL) {

@@ -1,10 +1,11 @@
-version: "1.1.0"
+version: "1.2.0"
 description: Espressif Audio Render is a module for render PCM audio through output device
 url: https://github.com/espressif/esp-gmf/tree/main/packages/esp_audio_render
 documentation: "https://github.com/espressif/esp-gmf/blob/main/packages/esp_audio_render/README.md"
 issues: "https://github.com/espressif/esp-gmf/issues"
 
 tags:
+   - "gmf"
    - "multimedia"
    - "audio_render"
    - "audio_mixer"
@@ -13,4 +14,4 @@ tags:
 dependencies:
   espressif/gmf_audio:
     require: public
-    version: "~1.1"
+    version: "~1.2"

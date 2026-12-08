@@ -153,6 +153,10 @@ esp_gmf_err_t esp_gmf_afe_vcmd_detection_cancel(esp_gmf_element_handle_t handle)
  * @param  cb      The callback function to handle AFE events
  * @param  ctx     User-defined context to be passed to the callback function
  *
+ * @note  The callback runs in the AFE manager fetch task, the esp_timer task or the
+ *        pipeline task that runs this element (for trigger/keep-awake commands),
+ *        and must not block.
+ *
  * @return
  *       - ESP_GMF_ERR_OK             Success
  *       - ESP_GMF_ERR_INVALID_ARG    Invalid argument

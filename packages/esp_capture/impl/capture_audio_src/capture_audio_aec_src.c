@@ -87,6 +87,8 @@ typedef struct {
     audio_aec_vad_res_t        *vad_res;
 } audio_aec_src_t;
 
+static esp_capture_err_t audio_aec_src_stop(esp_capture_audio_src_if_t *h);
+
 static int open_afe_in_ram(void *arg)
 {
     audio_aec_src_t *src = (audio_aec_src_t *)arg;
@@ -543,6 +545,11 @@ static esp_capture_err_t audio_aec_src_start(esp_capture_audio_src_if_t *h)
 
     capture_thread_handle_t thread = NULL;
     capture_thread_create_from_scheduler(&thread, "buffer_in", audio_aec_src_buffer_in_thread, src);
+    if (thread == NULL) {
+        ESP_LOGE(TAG, "Failed to create buffer in thread");
+        audio_aec_src_stop(h);
+        return ESP_CAPTURE_ERR_NO_RESOURCES;
+    }
     src->start = true;
     src->in_quit = false;
     return ESP_CAPTURE_ERR_OK;
@@ -631,7 +638,7 @@ static esp_capture_err_t audio_aec_src_stop(esp_capture_audio_src_if_t *h)
     if (src->in_quit == false) {
         // fetch once
         if (src->vad_res && src->vad_res->vad_state != VAD_CHECKING_STARTED) {
-        } else {
+        } else if (src->afe_handle && src->afe_data) {
             src->afe_handle->fetch(src->afe_data);
         }
         src->stopping = true;
@@ -665,6 +672,9 @@ esp_capture_audio_src_if_t *esp_capture_new_audio_aec_src(esp_capture_audio_aec_
         return NULL;
     }
     audio_aec_src_t *src = capture_calloc(1, sizeof(audio_aec_src_t));
+    if (src == NULL) {
+        return NULL;
+    }
     src->base.open = audio_aec_src_open;
     src->base.get_support_codecs = audio_aec_src_get_support_codecs;
     src->base.negotiate_caps = audio_aec_src_negotiate_caps;
@@ -681,6 +691,7 @@ esp_capture_audio_src_if_t *esp_capture_new_audio_aec_src(esp_capture_audio_aec_
     } else {
         src->mic_layout = cfg->mic_layout;
     }
+    src->in_quit = true;
     return &src->base;
 }
 

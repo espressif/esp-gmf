@@ -6,7 +6,7 @@
 
 ## 例程简介
 
-本例程通过 `esp_bt_audio` 模块初始化蓝牙音频，并使用 `esp-gmf` 实现蓝牙音频播放/写入；在目标芯片与蓝牙配置支持时，还可演示 LE Audio 单播以及 BIS 广播的发送和接收流程；同时通过串口指令展示蓝牙音频播放、LE 发现/连接与通话控制。当在支持 LCD 与触摸的板子上开启 `CONFIG_EXAMPLE_BT_UI_ENABLE` 时，例程还会额外提供基于 LVGL 的触屏界面，包含媒体播放器、拨号盘与音量条。
+本例程先用 `esp_bt_hub` 初始化共享蓝牙主机，再通过 `esp_bt_audio` 模块初始化蓝牙音频，并使用 `esp-gmf` 实现蓝牙音频播放/写入；在目标芯片与蓝牙配置支持时，还可演示 LE Audio 单播以及 BIS 广播的发送和接收流程；同时通过串口指令展示蓝牙音频播放、LE 发现/连接与通话控制。当在支持 LCD 与触摸的板子上开启 `CONFIG_EXAMPLE_BT_UI_ENABLE` 时，例程还会额外提供基于 LVGL 的触屏界面，包含媒体播放器、拨号盘与音量条。
 
 ### 典型场景
 
@@ -35,7 +35,7 @@
 
 ### 默认 IDF 分支
 
-本例程支持 IDF release/v5.5(>= v5.5.2) 分支。
+本例程支持 IDF release/v5.5(>= v5.5.2) 分支；开启 `CONFIG_EXAMPLE_BT_UI_ENABLE` 需 IDF >= v5.5.5。
 
 ### 软件要求
 
@@ -180,21 +180,21 @@ idf.py -p PORT flash monitor
 
 ### 功能和用法
 
-- **角色与指令**：例程支持通过 menuconfig 选配经典蓝牙角色（A2DP Sink、A2DP Source、HFP HF/AG、AVRCP Controller/Target）与 LE Audio TMAP 预设；编译烧录后，在串口输入 `help` 查看指令列表
+- **主机与角色**：启动时调用 `esp_bt_hub_init()`，开启自动配对并使用 Classic PIN `1234`，打开命名 host client，再调用 `esp_bt_audio_init()`。Classic 的可连接和可发现状态通过 `esp_bt_hub_classic_scan_mode_set()` 投票。角色覆盖经典蓝牙（A2DP Sink、A2DP Source、HFP HF/AG、AVRCP Controller/Target）与 LE Audio TMAP 预设，由 menuconfig 选配；编译烧录后，在串口输入 `help` 查看指令列表
 - **A2DP Sink**：设备等待手机等连接，连接后可通过串口指令控制播放：`play`、`pause`、`stop`、`next`、`prev`，以及 `vol_set <0-100>` 设置音量
-- **A2DP Source**：通过 `start_discovery`、`connect <mac>` 发现并连接蓝牙音响/耳机，使用 `start_media`、`stop_media` 控制推流启停
+- **A2DP Source**：通过 `disc_start`、`classic_connect <mac>` 发现并连接蓝牙音响/耳机，使用 `start_media`、`stop_media` 控制推流启停
 - **HFP HF**：支持来电接听/拒接、拨号，以及通话状态与话务状态上报；通话场景下通过 GMF 管道中的 AEC 元件进行回声消除
-- **HFP AG**：通过 `start_discovery` 与 `ag_connect <mac>` 发现并连接蓝牙 HF 设备（如耳机）；使用 `call_dial`、`call_answer`、`call_reject` 模拟通话状态变化并打开/关闭 HFP 音频流；使用 `ag_disconnect` 断开连接
+- **HFP AG**：通过 `disc_start` 与 `ag_connect <mac>` 发现并连接蓝牙 HF 设备（如耳机）；使用 `call_dial`、`call_answer`、`call_reject` 模拟通话状态变化并打开/关闭 HFP 音频流；使用 `ag_disconnect` 断开连接
 - **PBAP Client**: 通过 `pb_fetch` 指令获取通讯录和通话记录
-- **LE Audio**：使用 `le_scan_start [timeout_ms]` 与 `le_scan_stop` 发现 LE Audio 设备，使用 `le_connect <addr_type> <mac_address> [timeout_ms]` 连接 peer，使用 `le_disconnect` 断开当前 LE ACL 链路。媒体、音量、通话与 stream 事件通过同一套 `esp_bt_audio` 事件路径上报
+- **LE Audio**：使用 `disc_start [-t <timeout_ms>]` 与 `disc_stop` 发现 LE Audio 设备，使用 `le_connect <addr_type> <mac_address> [timeout_ms]` 连接 peer，使用 `le_disconnect` 断开当前 LE ACL 链路。媒体、音量、通话与 stream 事件通过同一套 `esp_bt_audio` 事件路径上报
 - **TMAP UMS / 协调双耳**：使用 `le_connect` 连接 LE Audio sink，再执行 `ums_start` 推流，`ums_stop` 停止。协调双耳可先连接任意一只，CSIP 会发现另一只，立体声按对端上报的声道位置分配。音量命令作用于整个协调集。
-- **BIS Source**：使用 `sdkconfig.defaults.esp32s31.nimble` 或 `sdkconfig.defaults.esp32s31.bluedroid` 等 LE Audio defaults 编译，并开启 `GMF_EXAMPLE_LE_TMAP_ROLE_BMS`。启动后例程会使用 `GMF_EXAMPLE_LE_BSRC_NAME` 广播 BIS；执行 `bms_start` 后才会启动 broadcast source stream，执行 `bms_stop` 可停止该 stream。`GMF_EXAMPLE_LE_BSRC_STREAM_NUM` 用于选择广播拓扑：取 `1` 时广播 1 个 BIG、其中包含 1 路单声道 BIS；取 `2` 时广播 1 个 BIG、其中包含 2 路 BIS。`GMF_EXAMPLE_LE_BSRC_SAMPLE_RATE` 用于选择两种拓扑共用的 LC3 采样率：16 kHz、44.1 kHz 或 48 kHz。使用 2 路 BIS 时，媒体文件只解码一次并由 copier 复制分路，每一路分别提取一个声道（前左或前右），重采样到所选 BIS 采样率后编码为 LC3。单路 BIS 同样会先把解码后的媒体重采样到该采样率，再编码为 LC3。stream 启动期间会将 microSD 卡中的 `media0.mp3`、`media1.mp3`、`media2.mp3` 编码为 LC3 并循环发送。可使用另一块运行 BMR 角色的开发板，或兼容的 LE Audio 广播接收设备同步该广播
+- **BIS Source**：使用 `sdkconfig.defaults.esp32s31.nimble` 或 `sdkconfig.defaults.esp32s31.bluedroid` 等 LE Audio defaults 编译，并开启 `GMF_EXAMPLE_LE_TMAP_ROLE_BMS`。启动后例程会使用 `GMF_EXAMPLE_LE_BSRC_NAME` 广播 BIS；执行 `bms_start` 后才会启动 broadcast source stream，执行 `bms_stop` 可停止该 stream。`GMF_EXAMPLE_LE_BSRC_STREAM_NUM` 用于选择广播拓扑：取 `1` 时广播 1 个 BIG、其中包含 1 路单声道 BIS；取 `2` 时广播 1 个 BIG、其中包含 2 路 BIS。`GMF_EXAMPLE_LE_BSRC_SAMPLE_RATE` 用于选择两种拓扑共用的 LC3 采样率：16 kHz、44.1 kHz 或 48 kHz。媒体文件会在同一条 stereo 时间线上解码并重采样一次；`dual_lc3_enc` 在单 BIS 时把 stereo downmix 成 mono，在双 BIS 时提取前左/前右并编码成两路 mono LC3 输出。stream 启动期间会将 microSD 卡中的 `media0.mp3`、`media1.mp3`、`media2.mp3` 编码为 LC3 并循环发送。可使用另一块运行 BMR 角色的开发板，或兼容的 LE Audio 广播接收设备同步该广播
 - **LVGL 触屏 UI**（需 `CONFIG_EXAMPLE_BT_UI_ENABLE=y`）：本地触屏界面在蓝牙连接前显示启动画面，连接后切换到包含两个标签页的主界面——**媒体播放器**（封面显示、曲目标题/艺术家、播放/暂停/上一曲/下一曲控件、CIS/BIS 流类型指示）与**拨号盘**（数字键盘、拨打/挂断、来电/通话状态显示）。音量变化时弹出自动隐藏的**音量条**
 - **配合设备**：A2DP Sink 需手机或其它 A2DP Source；A2DP Source 需蓝牙耳机或音响；HFP HF 需支持 HFP AG 的手机；HFP AG 需蓝牙耳机或其它 HFP HF 设备；LE Audio 单播需兼容的 LE Audio peer；BIS Source/BMR 需兼容的 LE Audio 广播接收/发送设备
 
 ### 日志输出
 
-以下为运行过程中的关键日志示例（板级与 GMF 初始化、蓝牙与 Pipeline 就绪）：
+以下为运行过程中的关键日志示例（板级与 GMF 初始化、蓝牙与 Pipeline 就绪）。共享 host 启动时会打印 `ESP_BT_HUB: Init 'host': success`，以及 `ESP_BT_HUB_BDROID: Init 'bluedroid': success` 或 `ESP_BT_HUB_NIMBLE: Init 'nimble': success`。
 
 ```c
 I (1398) main_task: Calling app_main()
@@ -273,18 +273,14 @@ I (2051) BTDM_INIT: BT controller compile version [045a658]
 I (2064) BTDM_INIT: Using main XTAL as clock source
 I (2069) BTDM_INIT: Bluetooth MAC: a8:42:e3:66:1f:da
 I (2075) phy_init: phy_version 4863,a3a4459,Oct 28 2025,14:30:06
-I (2564) BT_AUD_HOST: Setting bluedroid discovery operations
+I (2564) ESP_BT_HUB: Init 'host': success
+I (2565) ESP_BT_HUB_BDROID: Init 'bluedroid': success
 I (2566) BT_AUD_AVRC_CT: CT init success
 I (2568) BT_AUD_AVRC_TG: TG init success
 W (2571) BT_BTC: A2DP Enable with AVRC
-I (2576) BT_AUD_HOST: GAP event: 10
-I (2578) BT_AUD_HOST: GAP event: 10
-I (2579) BT_AUD_HOST: GAP event: 10
 I (2581) BT_AUD_A2D_SINK: bt_a2d_event_cb unhandled event: 5
 I (2586) BT_AUD_A2D_SINK: A2DP sink: initialized
-I (2594) BT_AUD_HOST: GAP event: 10
 I (2596) BT_AUD_HFP_HF: HF client init success
-I (2599) BT_AUD_HOST: Setting bluedroid scan mode: connectable true, discoverable true
 I (2606) BT_AUD_AVRC_CT: CT: Register notifications mask 0xff
 
 Type 'help' to get the list of commands.

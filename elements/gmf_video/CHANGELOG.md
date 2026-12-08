@@ -1,5 +1,36 @@
 # Changelog
 
+## v1.2.0
+
+### Break Change
+
+- `video_el_acquire_payload`, `vid_dec`, and overlay now return `ESP_GMF_JOB_ERR_ABORT` when acquire returns `ESP_GMF_IO_ABORT`, instead of `ESP_GMF_JOB_ERR_OK`
+
+### Changes
+
+- Updated all depended GMF components to v1.2
+- Matched README method names to the registered method strings
+
+### Bug Fixes
+
+- Color convert, crop, rotate, and scale apply setter updates under the element lock; all four imgfx elements report new output geometry from `process()` after reconfigure
+- `vid_ppa` keeps user destination width, height, and format across the next open
+- Overlay `set_alpha` now applies to a single window across close
+- Overlay enable, region, and process now share the element lock
+- Overlay region realloc now clears the full new entries
+- Overlay `process` unlocks the config mutex once after snapshot so multi-region mix does not double-unlock
+- Overlay PPA blend probe treats `YUV420` (OUYY background) as supported below IDF 5.5.3; only newer blend modes stay version-gated
+- Overlay mixers reject overlay windows that fall outside the current frame after a mid-stream geometry shrink
+- Imgfx event receivers update `cfg`/`need_recfg` under the element lock; `GMF_VIDEO_UPDATE_CONFIG` accumulates `need_recfg`; setters read `obj->cfg` while reconfigure is pending
+- Video element `init` frees tag/cfg without taking the element mutex when failure happens before `esp_gmf_video_el_init`
+- `vid_fps_cvt` rejects a destination frame rate of 0
+- Encoder QP setter now returns setup errors
+- Decoder `set_out_pool` falls back to the legacy path if pool setup fails
+- Suppressed false error logs in `vid_dec` and `vid_overlay` when ports return `ESP_GMF_IO_ABORT` on stop
+- `vid_ppa` refuses a frame when the live software-bridge size exceeds the scratch allocated at open
+- Shared `esp_gmf_video_handle_events` updates `src_info` through `esp_gmf_video_el_set_src_info`
+- Propagated `decoded_frame.pts` from the video decoder instead of overwriting it with `in_load->pts`, and skipped empty DPB reorder delay frames (`decoded_size == 0`) in `vid_dec`
+
 ## v1.1.1
 
 ### Bug Fixes

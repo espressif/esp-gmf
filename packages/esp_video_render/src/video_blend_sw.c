@@ -46,6 +46,20 @@ static inline bool is_blend_supported_format(esp_video_render_format_t format)
     return false;
 }
 
+static bool rect_in_fb(esp_video_render_fb_t *fb, esp_video_render_rect_t *rect)
+{
+    if (rect == NULL || rect->width == 0 || rect->height == 0) {
+        return false;
+    }
+    if ((uint32_t)rect->x + rect->width > fb->info.width) {
+        return false;
+    }
+    if ((uint32_t)rect->y + rect->height > fb->info.height) {
+        return false;
+    }
+    return true;
+}
+
 static void blend_rgb565_le(esp_video_render_fb_t *dst_fb,
                             esp_video_render_fb_t *src_fb,
                             esp_video_render_rect_t *dst_rect,
@@ -194,7 +208,7 @@ esp_video_render_err_t esp_video_render_blend_sw(esp_video_render_fb_t *dst, esp
                                                  uint8_t global_alpha)
 {
     // Validate input parameters
-    if (!dst || !src || !dst->data || !src->data) {
+    if (!dst || !src || !dst->data || !src->data || !rect_in_fb(dst, dst_rect) || !rect_in_fb(src, src_rect)) {
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
 
@@ -253,7 +267,8 @@ esp_video_render_err_t esp_video_render_blend_transparent_color_sw(esp_video_ren
                                                                    esp_video_render_rect_t *src_rect,
                                                                    esp_video_render_clr_t *trans_color)
 {
-    if (!dst || !src || !dst->data || !src->data || !dst_rect || !src_rect || !trans_color) {
+    if (!dst || !src || !dst->data || !src->data || !trans_color ||
+        !rect_in_fb(dst, dst_rect) || !rect_in_fb(src, src_rect)) {
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
     if (dst->info.format != src->info.format) {
@@ -308,7 +323,7 @@ esp_video_render_err_t esp_video_render_blend_fill_sw(esp_video_render_fb_t *dst
                                                       esp_video_render_clr_t *color)
 {
     // Validate input parameters
-    if (!dst || !dst->data || !dst_rect || !color) {
+    if (!dst || !dst->data || !color || !rect_in_fb(dst, dst_rect)) {
         return ESP_VIDEO_RENDER_ERR_INVALID_ARG;
     }
 

@@ -346,7 +346,7 @@ menu "GMF AI Audio"
 
     config GMF_AI_AUDIO_INIT_DOA
         bool "Initialize GMF AI Audio DOA"
-        depends on (IDF_TARGET="esp32" || IDF_TARGET="esp32s3" || IDF_TARGET="esp32c5" || IDF_TARGET="esp32p4" || IDF_TARGET="esp32s31")
+        depends on (IDF_TARGET="esp32" || IDF_TARGET="esp32s2" || IDF_TARGET="esp32s3" || IDF_TARGET="esp32s31" || IDF_TARGET="esp32c3" || IDF_TARGET="esp32c5" || IDF_TARGET="esp32c6" || IDF_TARGET="esp32p4")
         default n
         help
             Enable initialization of the standalone GMF DOA element and its insertion into the user pool

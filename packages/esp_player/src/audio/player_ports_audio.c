@@ -5,6 +5,8 @@
  * See LICENSE file for details.
  */
 
+#include <inttypes.h>
+
 #include "player_ports.h"
 #include "player_events.h"
 #include "player_submit_frame.h"
@@ -24,7 +26,8 @@ esp_gmf_err_io_t extractor_audio_out_release(void *handle, esp_gmf_payload_t *lo
     if (ret != ESP_GMF_IO_OK) {
         return ret;
     }
-    if (!stream->audio_side || stream->audio_side->frame_queue == NULL) {
+    if (!stream->audio_side || stream->audio_side->frame_queue == NULL
+        || player_ports_is_track_skipped(stream, true)) {
         player_release_extractor_payload(stream, load);
         PLAYER_PORTS_EMPTY_LOAD(load);
         return ESP_GMF_IO_OK;
@@ -41,6 +44,10 @@ esp_gmf_err_io_t extractor_audio_out_release(void *handle, esp_gmf_payload_t *lo
     }
     player_release_extractor_payload(stream, load);
     PLAYER_PORTS_EMPTY_LOAD(load);
+    if (!stream->is_stop && stream->error_source != ESP_PLAYER_ERROR_SOURCE_EXTRACTOR
+        && player_ports_is_track_skipped(stream, true)) {
+        return ESP_GMF_IO_OK;
+    }
     return push_ret;
 }
 
@@ -55,7 +62,7 @@ esp_gmf_err_io_t decoder_audio_in_acquire(void *handle, esp_gmf_payload_t *load,
         recv_wait_ms = 10;
     }
 _rec_dec_audio_in_frame:
-    if (stream->_is_stop || stream->error_source == ESP_PLAYER_ERROR_SOURCE_EXTRACTOR || stream->error_source == ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER) {
+    if (stream->is_stop || stream->error_source == ESP_PLAYER_ERROR_SOURCE_EXTRACTOR || stream->error_source == ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER) {
         ESP_LOGD(TAG, "Audio queue receive abort, line: %d", __LINE__);
         PLAYER_PORTS_EMPTY_LOAD(load);
         return ESP_GMF_IO_ABORT;
@@ -65,26 +72,40 @@ _rec_dec_audio_in_frame:
     }
     if (player_frame_queue_acquire(stream->audio_side->frame_queue, &stream->audio_side->read_node,
                                    load, recv_wait_ms) == ESP_GMF_IO_OK) {
-        if (stream->_is_stop) {
+        if (stream->is_stop) {
             player_frame_queue_release(stream, stream->audio_side->frame_queue,
                                        &stream->audio_side->read_node);
             PLAYER_PORTS_EMPTY_LOAD(load);
             return ESP_GMF_IO_ABORT;
         }
-        if (stream->is_seeking
-            && load->pts >= player_sync_get_seek_target(stream->sync_handle)) {
-            player_set_events(stream, _CTRL_PLAYER_DECODER_AUDIO_SEEK_DONE);
-        }
-        if (load->is_done == true) {
-            esp_gmf_db_handle_t aud_db = player_audio_db(stream);
-            if (aud_db) {
-                esp_gmf_db_done_write(aud_db);
-            }
-        }
         if (load->valid_size == 0) {
+            if (load->is_done == true) {
+                esp_gmf_db_handle_t aud_db = player_audio_db(stream);
+                if (aud_db) {
+                    esp_gmf_db_done_write(aud_db);
+                }
+            }
             player_frame_queue_release(stream, stream->audio_side->frame_queue,
                                        &stream->audio_side->read_node);
             return ESP_GMF_IO_OK;
+        }
+        if (stream->is_seeking) {
+            uint64_t seek_target = player_sync_get_seek_target(stream->sync_handle);
+            if (load->pts >= seek_target) {
+                player_set_events(stream, _CTRL_PLAYER_DECODER_AUDIO_SEEK_DONE);
+            } else if (load->is_done == false) {
+                /* Compressed frames before the seek target must not be decoded.
+                 * Their PCM would land in the render bus and pull the audio clock backwards. */
+                ESP_LOGD(TAG, "Drop pre-seek audio frame: pts=%" PRIu64 " target=%" PRIu64,
+                         load->pts, seek_target);
+                player_ports_buffer_note_consumed(stream, true, load->pts);
+                if (player_frame_queue_release(stream, stream->audio_side->frame_queue,
+                                               &stream->audio_side->read_node) != ESP_GMF_IO_OK) {
+                    return ESP_GMF_IO_FAIL;
+                }
+                PLAYER_PORTS_EMPTY_LOAD(load);
+                goto _rec_dec_audio_in_frame;
+            }
         }
         /* Count as consumed even if the frame is dropped below. */
         player_ports_buffer_note_consumed(stream, true, load->pts);
@@ -94,8 +115,6 @@ _rec_dec_audio_in_frame:
                                                &stream->audio_side->read_node) != ESP_GMF_IO_OK) {
                     return ESP_GMF_IO_FAIL;
                 }
-                load->pts = 0;
-                load->meta_flag = 0;
                 PLAYER_PORTS_EMPTY_LOAD(load);
                 goto _rec_dec_audio_in_frame;
             }

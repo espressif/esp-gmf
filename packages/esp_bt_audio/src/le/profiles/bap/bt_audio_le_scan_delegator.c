@@ -110,7 +110,16 @@ esp_err_t bt_audio_le_scan_delegator_init(bt_audio_le_adv_builder_t adv_builder)
 {
     ESP_RETURN_ON_FALSE(!s_initialized, ESP_ERR_INVALID_STATE, TAG, "Scan delegator already initialized");
     if (adv_builder) {
-        bt_audio_le_adv_builder_add_service_uuid16(adv_builder, ESP_BLE_AUDIO_UUID_BASS_VAL);
+        uint8_t bass_solicitation[] = {
+            (uint8_t)(ESP_BLE_AUDIO_UUID_BASS_VAL & 0xFF),
+            (uint8_t)((ESP_BLE_AUDIO_UUID_BASS_VAL >> 8) & 0xFF),
+        };
+
+        ESP_RETURN_ON_ERROR(bt_audio_le_adv_builder_add_service_uuid16(adv_builder, ESP_BLE_AUDIO_UUID_BASS_VAL),
+                            TAG, "Failed to add BASS UUID");
+        ESP_RETURN_ON_ERROR(bt_audio_le_adv_builder_add_service_data(adv_builder, bass_solicitation,
+                                                                     sizeof(bass_solicitation)),
+                            TAG, "Failed to add BASS solicitation");
     }
     ESP_RETURN_ON_ERROR(esp_ble_audio_bap_scan_delegator_register(
                             (esp_ble_audio_bap_scan_delegator_cb_t *)&s_scan_delegator_cbs), TAG,

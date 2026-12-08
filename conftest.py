@@ -357,9 +357,90 @@ def _patch_esptool_progress_bar() -> None:
         _esptool_cmds.print_overwrite = _throttled_print_overwrite
 
 
+_FLASH_RETRY_SIGNATURES = (
+    'result was C000',
+    'result was C100',
+    'result was C200',
+    'result was C700',
+    'result was C800',
+    'result was C900',
+    'Bad data length',
+    'Bad data checksum',
+    'Bad blocksize',
+    'Checksum error',
+    'Inflate error',
+    'Not enough data',
+    'Too much data',
+    'Failed to leave compressed flash mode',
+    'Serial data stream stopped',
+    'Packet content transfer stopped',
+    'Invalid head of packet',
+    'Timed out waiting for packet',
+    'StopIteration',
+)
+
+
+def _exception_text(exc: BaseException) -> str:
+    parts = []
+    seen = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(f'{type(current).__name__}: {current}')
+        current = current.__cause__ or current.__context__
+    return '\n'.join(parts)
+
+
+def _patch_esptool_flash_retry() -> None:
+    """Retry transient serial corruption or stream drops during esptool flash."""
+    try:
+        import time
+        from pytest_embedded_idf.serial import IdfSerial
+    except ImportError:
+        return
+
+    if getattr(IdfSerial, '_gmf_flash_patched', False):
+        return
+
+    orig_flash = IdfSerial.flash
+
+    def _flash_with_retry(self, *args, **kwargs):
+        saved_settings = self.proc.get_settings()
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return orig_flash(self, *args, **kwargs)
+            except Exception as exc:
+                err_text = _exception_text(exc)
+                if attempt >= max_attempts or not any(sig in err_text for sig in _FLASH_RETRY_SIGNATURES):
+                    if isinstance(exc, StopIteration):
+                        raise RuntimeError('esptool serial stream terminated unexpectedly (StopIteration)') from exc
+                    raise
+                logging.warning(
+                    'Flash attempt %d/%d failed (%s: %s); retrying...',
+                    attempt,
+                    max_attempts,
+                    type(exc).__name__,
+                    exc,
+                )
+                try:
+                    if not self.proc.is_open:
+                        self.proc.open()
+                    self.proc.apply_settings(saved_settings)
+                    self.proc.reset_input_buffer()
+                    self.proc.reset_output_buffer()
+                except Exception:
+                    pass
+                time.sleep(2)
+
+    IdfSerial.flash = _flash_with_retry
+    IdfSerial._gmf_flash_patched = True
+
+
 _patch_pytest_embedded_serial_redirect()
 _patch_pytest_embedded_unity_menu_parser()
 _patch_esptool_progress_bar()
+_patch_esptool_flash_retry()
 
 
 SUPPORTED_TARGETS = ['esp32', 'esp32s2', 'esp32c3', 'esp32s3', 'esp32c2', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s31']
@@ -644,7 +725,10 @@ class IdfPytestEmbedded:
                 return _item.callspec.params.get('config', DEFAULT_SDKCONFIG)  # type: ignore
             return DEFAULT_SDKCONFIG
 
-        items.sort(key=lambda x: (os.path.dirname(x.path), _get_param_config(x)))
+        # Reverse alphabetical order keeps configs of the same app adjacent while
+        # placing `gmf_*` packages alongside `esp_player` in shard 1 (~27m) and
+        # the remaining `esp_*` packages in shard 2 (~33m), avoiding a 51m vs 9m split.
+        items.sort(key=lambda x: (os.path.dirname(x.path), _get_param_config(x)), reverse=True)
 
         # set default timeout 10 minutes for each case
         for item in items:

@@ -152,12 +152,24 @@ if(BUILD_TESTING AND EMU_BUILD_TESTS)
   target_link_libraries(emu_test_widgets_image PRIVATE video_render_emu)
   add_test(NAME emu_widgets_image COMMAND emu_test_widgets_image)
 
+  add_executable(emu_test_cache_vacate
+    tests/test_cache_vacate.c
+  )
+  target_link_libraries(emu_test_cache_vacate PRIVATE video_render_emu pthread)
+  add_test(NAME emu_cache_vacate COMMAND emu_test_cache_vacate)
+
+  add_executable(emu_test_dual_container_cache
+    tests/test_dual_container_cache.c
+  )
+  target_link_libraries(emu_test_dual_container_cache PRIVATE video_render_emu pthread)
+  add_test(NAME emu_dual_container_cache COMMAND emu_test_dual_container_cache)
+
   add_executable(emu_test_dual_eyes
     tests/test_dual_eyes.c
   )
   target_link_libraries(emu_test_dual_eyes PRIVATE video_render_emu)
   add_test(NAME emu_dual_eyes COMMAND emu_test_dual_eyes)
-  set_tests_properties(emu_dual_eyes PROPERTIES SKIP_RETURN_CODE 0)
+  set_tests_properties(emu_dual_eyes PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(emu_test_xiaozhi_panel
     tests/test_xiaozhi_panel.c
@@ -186,15 +198,16 @@ if(BUILD_TESTING AND EMU_BUILD_TESTS)
   target_link_libraries(emu_test_video_compose PRIVATE video_render_emu)
   add_test(NAME emu_video_compose COMMAND emu_test_video_compose)
 
-  add_executable(emu_test_esp_video_render_proc
-    tests/test_esp_video_render_proc.c
-    ../test_apps/main/video_proc_test.c
-  )
-  target_link_libraries(emu_test_esp_video_render_proc PRIVATE video_render_emu)
-  target_compile_definitions(emu_test_esp_video_render_proc PRIVATE __EMU__=1)
-  add_test(NAME emu_esp_video_render_proc COMMAND emu_test_esp_video_render_proc)
-
   if(EMU_WITH_GSTREAMER)
+    # Needs MJPEG decode, which the pass-through proc_emulation.c cannot provide
+    add_executable(emu_test_esp_video_render_proc
+      tests/test_esp_video_render_proc.c
+      ../test_apps/main/video_proc_test.c
+    )
+    target_link_libraries(emu_test_esp_video_render_proc PRIVATE video_render_emu)
+    target_compile_definitions(emu_test_esp_video_render_proc PRIVATE __EMU__=1)
+    add_test(NAME emu_esp_video_render_proc COMMAND emu_test_esp_video_render_proc)
+
     add_executable(emu_test_proc_matrix
       tests/test_proc_matrix.c
     )

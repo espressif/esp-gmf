@@ -74,7 +74,6 @@ typedef struct {
     bool                                          retire_only;                         /*!< Release walk skips grants that still match */
     bool                                          set_locked;                          /*!< A connected member is still locked */
     bool                                          initialized;                         /*!< True after init */
-    bool                                          cb_registered;                       /*!< Callbacks registered */
     bool                                          op_in_progress;                      /*!< Lock/release running */
     bool                                          lock_cb_armed;                       /*!< Accept the next lock_set callback */
     bool                                          release_cb_armed;                    /*!< Accept the next release_set callback */
@@ -718,15 +717,15 @@ esp_err_t bt_audio_le_csip_coordinator_init(void)
     esp_err_t ret = esp_timer_create(&timer_args, &s_csip.lock_timer);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "Failed to create lock timer");
 
-    if (!s_csip.cb_registered) {
-        ret = esp_ble_audio_csip_set_coordinator_register_cb(&s_csip_cbs);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to register CSIP coordinator CBs: %s", esp_err_to_name(ret));
-            esp_timer_delete(s_csip.lock_timer);
-            s_csip.lock_timer = NULL;
-            return ret;
-        }
-        s_csip.cb_registered = true;
+    /* No coordinator unregister API: IDF v6.2 and older reject re-registering the armed table, v6.3+ (esp-idf cfb01c4951e) clear the list, so tolerate the rejection. */
+    ret = esp_ble_audio_csip_set_coordinator_register_cb(&s_csip_cbs);
+    if (ret == ESP_FAIL) {
+        ESP_LOGW(TAG, "CSIP coordinator callbacks stay registered from the previous init");
+    } else if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to register CSIP coordinator CBs: %s", esp_err_to_name(ret));
+        esp_timer_delete(s_csip.lock_timer);
+        s_csip.lock_timer = NULL;
+        return ret;
     }
     s_csip.initialized = true;
     ESP_LOGI(TAG, "Initialized");

@@ -145,8 +145,9 @@ static esp_gmf_err_t _dec_caps_iter_fun(uint32_t attr_index, esp_gmf_cap_attr_t 
         case 0: {
             const static uint32_t support_dec_type[] = {ESP_FOURCC_MP3, ESP_FOURCC_AAC, ESP_FOURCC_OPUS, ESP_FOURCC_FLAC, ESP_FOURCC_AMRNB, ESP_FOURCC_AMRWB, ESP_FOURCC_ALAC,
                                                         ESP_FOURCC_M4A, ESP_FOURCC_ALAW, ESP_FOURCC_ULAW, ESP_FOURCC_LC3, ESP_FOURCC_SBC, ESP_FOURCC_PCM,
-                                                        ESP_FOURCC_VORBIS, ESP_FOURCC_OGG, ESP_FOURCC_G722};
-            ESP_GMF_CAP_ATTR_SET_DISCRETE(attr, ESP_FOURCC_TO_INT('T', 'Y', 'P', 'E'),  (uint32_t *) &support_dec_type,
+                                                        ESP_FOURCC_VORBIS, ESP_FOURCC_OGG, ESP_FOURCC_G722,
+                                                        ESP_FOURCC_G726, ESP_FOURCC_MS_ADPCM};
+            ESP_GMF_CAP_ATTR_SET_DISCRETE(attr, ESP_FOURCC_TO_INT('T', 'Y', 'P', 'E'), (uint32_t *)&support_dec_type,
                                           sizeof(support_dec_type) / sizeof(uint32_t), sizeof(uint32_t));
             break;
         }
@@ -322,6 +323,41 @@ static esp_gmf_err_t audio_dec_reconfig_dec_by_sound_info(esp_gmf_element_handle
             g722_cfg->sample_rate = info->sample_rates > 0 ? info->sample_rates : g722_cfg->sample_rate;
             if (info->bitrate > 0) {
                 g722_cfg->bitrate = info->bitrate;
+            }
+            break;
+        case ESP_AUDIO_SIMPLE_DEC_TYPE_G726:
+            if (dec_cfg->dec_cfg == NULL) {
+                esp_g726_dec_cfg_t g726_cfg = {
+                    .sample_rate = 8000,
+                    .bitrate = 32000,
+                    .packed = true,
+                };
+                ret = audio_dec_set_subcfg(dec_cfg, &g726_cfg, sizeof(esp_g726_dec_cfg_t));
+                ESP_GMF_RET_ON_NOT_OK(TAG, ret, return ret, "Failed to set G726 decoder configuration");
+            }
+            esp_g726_dec_cfg_t *g726_cfg = (esp_g726_dec_cfg_t *)dec_cfg->dec_cfg;
+            g726_cfg->sample_rate = info->sample_rates > 0 ? info->sample_rates : g726_cfg->sample_rate;
+            if (info->bitrate > 0) {
+                g726_cfg->bitrate = info->bitrate;
+            }
+            break;
+        case ESP_AUDIO_SIMPLE_DEC_TYPE_MS_ADPCM:
+            if (dec_cfg->dec_cfg == NULL) {
+                esp_ms_adpcm_dec_cfg_t ms_adpcm_cfg = {
+                    .sample_rate = 16000,
+                    .channel = ESP_AUDIO_MONO,
+                    .bits_per_sample = 4,
+                    .block_size = 256,
+                };
+                ret = audio_dec_set_subcfg(dec_cfg, &ms_adpcm_cfg, sizeof(esp_ms_adpcm_dec_cfg_t));
+                ESP_GMF_RET_ON_NOT_OK(TAG, ret, return ret, "Failed to set MS-ADPCM decoder configuration");
+            }
+            esp_ms_adpcm_dec_cfg_t *ms_adpcm_cfg = (esp_ms_adpcm_dec_cfg_t *)dec_cfg->dec_cfg;
+            if (info->sample_rates > 0) {
+                ms_adpcm_cfg->sample_rate = info->sample_rates;
+            }
+            if (info->channels > 0) {
+                ms_adpcm_cfg->channel = info->channels;
             }
             break;
         default:

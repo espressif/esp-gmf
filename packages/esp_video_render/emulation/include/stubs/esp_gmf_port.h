@@ -14,6 +14,7 @@ typedef struct {
     uint8_t  *buf;
     uint32_t  buf_length;
     uint32_t  valid_size;
+    uint64_t  pts;
 } esp_gmf_payload_t;
 
 typedef esp_gmf_err_io_t (*port_acquire)(void *handle, esp_gmf_payload_t *load, uint32_t wanted_size, int wait_ticks);

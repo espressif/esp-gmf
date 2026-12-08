@@ -35,7 +35,6 @@ void app_main(void)
     esp_audio_simple_dec_register_default();
     esp_video_dec_register_default();
 
-    esp_gmf_app_setup_codec_dev(NULL);
     esp_gmf_app_setup_sdcard(&sdcard_handle);
 #ifdef CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
     video_render_reconfig_lcd();

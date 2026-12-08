@@ -413,7 +413,7 @@ TEST_CASE("Xiaozhi panel without cache", "[esp_video_render]")
 #endif  /* FULL_TEST */
 }
 
-static bool run_end = false;
+static volatile bool run_end = false;
 
 void dual_run(void *arg)
 {
@@ -427,12 +427,17 @@ TEST_CASE("Dual eyes single display", "[esp_video_render]")
 {
     if (mount_success) {
         run_end = false;
-        esp_gmf_oal_thread_create(NULL, "DUAL", dual_run, NULL, 32 * 1024, 10, true, 0);
+        TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_oal_thread_create(NULL, "DUAL", dual_run, NULL, 32 * 1024, 10, true, 0));
         int n = 30;
         while (run_end == false && n-- > 0) {
             vTaskDelay(1000 / portTICK_PERIOD_MS);
         }
-        TEST_ESP_OK(run_end ? ESP_OK : ESP_FAIL);
+        bool in_time = run_end;
+        while (run_end == false) {
+            ESP_LOGW(TAG, "Waiting for dual eyes demo to exit");
+            vTaskDelay(1000 / portTICK_PERIOD_MS);
+        }
+        TEST_ESP_OK(in_time ? ESP_OK : ESP_FAIL);
     }
 }
 

@@ -196,16 +196,21 @@ esp_capture_err_t gmf_capture_path_mngr_enable_path(gmf_capture_path_mngr_t *mng
 /**
  * @brief  Start the path manager
  *
+ * @note  If a path fails to start, its tasks and path resources are released with `stop_cb` and `release_cb`
+ *
  * @param[in]  mngr         Path manager instance
  * @param[in]  prepare_all  Callback for preparing all paths
  * @param[in]  prepare_cb   Callback for preparing individual paths
+ * @param[in]  stop_cb      Callback for stopping a path that failed to start
+ * @param[in]  release_cb   Callback for releasing a path that failed to start
  *
  * @return
  *       - ESP_CAPTURE_ERR_OK  On success
  *       - Others              Failed to start manager
  */
 esp_capture_err_t gmf_capture_path_mngr_start(gmf_capture_path_mngr_t *mngr, gmf_capture_prepare_all_path_cb prepare_all,
-                                              gmf_capture_prepare_path_cb prepare_cb);
+                                              gmf_capture_prepare_path_cb prepare_cb, gmf_capture_stop_path_cb stop_cb,
+                                              gmf_capture_release_path_cb release_cb);
 
 /**
  * @brief  Handle frame reached event for a path

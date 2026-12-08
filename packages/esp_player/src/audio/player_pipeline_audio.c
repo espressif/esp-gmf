@@ -10,39 +10,51 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "player_pipeline.h"
-#include "player_internal.h"
-
 #include "esp_gmf_audio_dec.h"
 #include "esp_gmf_cap.h"
 #include "esp_gmf_caps_def.h"
 #include "esp_gmf_element.h"
 #include "esp_gmf_obj.h"
 
+#include "player_pipeline.h"
+#include "player_internal.h"
 #include "player_audio_render.h"
 #include "player_data_bus.h"
 #include "player_ports.h"
 #include "player_pipe_events.h"
 #include "player_submit_frame.h"
 
+#define AUDIO_RB_FLAC_MAX_SIZE     (40 * 1024)
+#define AUDIO_RINGBUF_SIZE_MIN     (2048)
+#define AUDIO_RINGBUF_SIZE_MAX     (8192)
+#define AUDIO_EST_FALLBACK_SR      (48000U)
+#define AUDIO_EST_FALLBACK_CH      (2U)
+#define AUDIO_EST_FALLBACK_BYTES   (2U)
+#define AUDIO_RB_MIN_FRAME_FACTOR  (2U)
+
 static const char *TAG = "ESP_PLAYER_PIPELINE";
 
-#define AUDIO_RB_FLAC_MAX_SIZE  (40 * 1024)
-#define AUDIO_RINGBUF_SIZE_MIN  (2048)
-#define AUDIO_RINGBUF_SIZE_MAX  (8192)
-
-static inline uint32_t player_audio_ringbuf_size(uint32_t sample_rate, uint8_t channels,
-                                                 uint8_t bits_per_sample, esp_player_format_t fmt)
+static inline uint32_t player_audio_ringbuf_size(const esp_player_stream_t *stream)
 {
-    uint32_t sz = (uint32_t)((uint64_t)sample_rate * channels * (bits_per_sample / 8U)
-                             * ESP_PLAYER_AUDIO_RB_TIME_MS / 1000ULL);
+    const esp_player_audio_stream_info_t *ai = &stream->audio_side->track_info.audio_info;
+    uint32_t eff_sr = (ai->sample_rate > 0) ? ai->sample_rate : AUDIO_EST_FALLBACK_SR;
+    uint32_t eff_ch = (ai->channels > 0) ? ai->channels : AUDIO_EST_FALLBACK_CH;
+    uint32_t sample_bytes = ai->bits_per_sample / 8U;
+    uint32_t eff_bytes = (sample_bytes > 0) ? sample_bytes : AUDIO_EST_FALLBACK_BYTES;
+    uint32_t frame_ms = player_cfg_audio_render_frame_ms(stream);
+    uint32_t sz = (uint32_t)((uint64_t)eff_sr * eff_ch * eff_bytes * ESP_PLAYER_AUDIO_RB_TIME_MS / 1000ULL);
     if (sz < AUDIO_RINGBUF_SIZE_MIN) {
         sz = AUDIO_RINGBUF_SIZE_MIN;
     }
     if (sz > AUDIO_RINGBUF_SIZE_MAX) {
         sz = AUDIO_RINGBUF_SIZE_MAX;
     }
-    if (fmt == ESP_FOURCC_FLAC && sz < AUDIO_RB_FLAC_MAX_SIZE) {
+    uint64_t render_frame_sz = ((uint64_t)eff_sr * frame_ms / 1000ULL) * eff_ch * eff_bytes;
+    uint64_t min_for_frame = render_frame_sz * AUDIO_RB_MIN_FRAME_FACTOR;
+    if (min_for_frame > sz && min_for_frame <= UINT32_MAX) {
+        sz = (uint32_t)min_for_frame;
+    }
+    if (ai->format == ESP_FOURCC_FLAC && sz < AUDIO_RB_FLAC_MAX_SIZE) {
         sz = AUDIO_RB_FLAC_MAX_SIZE;
     }
     return sz;
@@ -242,6 +254,7 @@ esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
 
         esp_gmf_db_handle_t aud_db = NULL;
         bool db_owned_locally = false;
+        bool ports_handed_to_config = false;
         ret = ESP_PLAYER_ERR_OK;
         do {
             decoder_inport = NEW_ESP_GMF_PORT_IN_BLOCK(decoder_audio_in_acquire, decoder_audio_in_release, NULL, stream, 0, ESP_GMF_MAX_DELAY);
@@ -250,11 +263,7 @@ esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
                 ret = ESP_PLAYER_ERR_NO_MEM;
                 break;
             }
-            uint32_t aud_rb_size = player_audio_ringbuf_size(
-                stream->audio_side->track_info.audio_info.sample_rate,
-                stream->audio_side->track_info.audio_info.channels,
-                stream->audio_side->track_info.audio_info.bits_per_sample,
-                stream->audio_side->track_info.audio_info.format);
+            uint32_t aud_rb_size = player_audio_ringbuf_size(stream);
             if (esp_gmf_db_new_ringbuf(aud_rb_size, 1, &aud_db) != ESP_GMF_ERR_OK) {
                 player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER, "db_new_ringbuf");
                 ret = ESP_PLAYER_ERR_NO_MEM;
@@ -286,6 +295,7 @@ esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
                 }
             }
             esp_gmf_task_handle_t task_hd = NULL;
+            ports_handed_to_config = true;
             ret = player_config_decoder_pipeline(stream, true, &stream->audio_side->decoder, decoder_inport, decoder_outport,
                                                  _audio_decoder_pipe_event_handler, &cfg, &task_hd);
             if (ret != ESP_PLAYER_ERR_OK) {
@@ -298,6 +308,14 @@ esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
         xSemaphoreGive(stream->lock_resource);
 
         if (ret != ESP_PLAYER_ERR_OK) {
+            if (!ports_handed_to_config) {
+                if (decoder_inport) {
+                    esp_gmf_port_deinit(decoder_inport);
+                }
+                if (decoder_outport) {
+                    esp_gmf_port_deinit(decoder_outport);
+                }
+            }
             if (db_owned_locally && aud_db) {
                 esp_gmf_db_deinit(aud_db);
             }
@@ -316,6 +334,14 @@ esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
                 return ESP_PLAYER_ERR_FAIL;
             }
         }
+        if (stream->audio_side->data_bus != NULL) {
+            esp_gmf_err_t rb_ret = player_data_bus_ensure_ringbuf(stream->audio_side->data_bus,
+                                                                  player_audio_ringbuf_size(stream));
+            if (rb_ret != ESP_GMF_ERR_OK && rb_ret != ESP_GMF_ERR_INVALID_STATE) {
+                player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER, "resize audio ringbuf");
+                return ESP_PLAYER_ERR_NO_MEM;
+            }
+        }
         esp_gmf_pipeline_reset(stream->audio_side->decoder);
     }
     esp_gmf_task_handle_t aud_dec_task = player_pipeline_task(stream->audio_side->decoder);
@@ -329,7 +355,7 @@ esp_player_err_t player_pl_run_create_audio_decoder(esp_player_stream_t *stream)
 
 esp_player_err_t player_pl_create_audio_render(esp_player_stream_t *stream)
 {
-    if (stream->_is_stop) {
+    if (stream->is_stop) {
         return ESP_PLAYER_ERR_OK;
     }
     if (stream->audio_side == NULL) {
@@ -345,6 +371,8 @@ esp_player_err_t player_pl_create_audio_render(esp_player_stream_t *stream)
         esp_player_err_t ret = ESP_PLAYER_ERR_OK;
         esp_gmf_port_handle_t in_port = NULL;
         bool in_port_registered = false;
+        uint32_t frame_ms = player_cfg_audio_render_frame_ms(stream);
+        uint32_t aud_port_size = player_audio_ringbuf_size(stream);
         do {
             if (esp_gmf_pipeline_create(&stream->audio_side->render) != ESP_GMF_ERR_OK) {
                 player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER, "pipeline_create");
@@ -363,17 +391,12 @@ esp_player_err_t player_pl_create_audio_render(esp_player_stream_t *stream)
                 ret = ESP_PLAYER_ERR_FAIL;
                 break;
             }
-            if (player_audio_render_set_frame_duration(audio_render_el, ESP_PLAYER_AUDIO_RENDER_FRAME_MS) != ESP_GMF_ERR_OK) {
+            if (player_audio_render_set_frame_duration(audio_render_el, frame_ms) != ESP_GMF_ERR_OK) {
                 player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER, "render_set_frame_duration");
                 ret = ESP_PLAYER_ERR_FAIL;
                 break;
             }
             esp_gmf_pipeline_register_el(stream->audio_side->render, audio_render_el);
-            uint32_t aud_port_size = player_audio_ringbuf_size(
-                stream->audio_side->track_info.audio_info.sample_rate,
-                stream->audio_side->track_info.audio_info.channels,
-                stream->audio_side->track_info.audio_info.bits_per_sample,
-                stream->audio_side->track_info.audio_info.format);
             if (stream->audio_side->data_bus) {
                 in_port = NEW_ESP_GMF_PORT_IN_BYTE(player_data_bus_acquire_read, player_data_bus_release_read, NULL,
                                                    (void *)stream->audio_side->data_bus, aud_port_size, ESP_GMF_MAX_DELAY);
@@ -429,7 +452,8 @@ esp_player_err_t player_pl_create_audio_render(esp_player_stream_t *stream)
             .channel = stream->audio_side->track_info.audio_info.channels,
         };
         if (player_audio_render_set_sample_info(audio_render_el, &sample_info) != ESP_GMF_ERR_OK
-            || player_audio_render_set_frame_duration(audio_render_el, ESP_PLAYER_AUDIO_RENDER_FRAME_MS) != ESP_GMF_ERR_OK) {
+            || player_audio_render_set_frame_duration(audio_render_el,
+                                                      player_cfg_audio_render_frame_ms(stream)) != ESP_GMF_ERR_OK) {
             player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER, "refresh sample_info");
             return ESP_PLAYER_ERR_FAIL;
         }
