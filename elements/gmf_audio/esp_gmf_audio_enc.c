@@ -182,6 +182,16 @@ static inline void audio_enc_change_audio_info(esp_audio_enc_config_t *enc_cfg, 
             SET_ENC_BASIC_INFO(g722_enc_cfg, info);
             break;
         }
+        case ESP_AUDIO_TYPE_G726: {
+            esp_g726_enc_config_t *g726_enc_cfg = (esp_g726_enc_config_t *)enc_cfg->cfg;
+            SET_ENC_BASIC_INFO(g726_enc_cfg, info);
+            break;
+        }
+        case ESP_AUDIO_TYPE_MS_ADPCM: {
+            esp_ms_adpcm_enc_config_t *ms_adpcm_enc_cfg = (esp_ms_adpcm_enc_config_t *)enc_cfg->cfg;
+            SET_ENC_BASIC_INFO(ms_adpcm_enc_cfg, info);
+            break;
+        }
         default:
             break;
     }
@@ -249,9 +259,9 @@ static inline esp_gmf_err_t audio_enc_set_bitrate_to_cfg(esp_audio_enc_config_t 
             uint32_t sample_rate = sbc_enc_cfg->sample_rate;
             if ((channel_mode == ESP_SBC_CH_MODE_JOINT_STEREO) || (channel_mode == ESP_SBC_CH_MODE_STEREO)) {
                 bitpool = (int)((bitrate * num_subbands) / sample_rate)
-                    - ((32 + 4 * num_subbands * num_channels + ((channel_mode - 2) * num_subbands)) / num_blocks);
+                          - ((32 + 4 * num_subbands * num_channels + ((channel_mode - 2) * num_subbands)) / num_blocks);
                 int frame_len = 4 + (4 * num_subbands * num_channels) / 8
-                    + (((channel_mode - 2) * num_subbands) + num_blocks * bitpool) / 8;
+                                + (((channel_mode - 2) * num_subbands) + num_blocks * bitpool) / 8;
                 int actual_bitrate = (int)((8 * frame_len * sample_rate) / (num_subbands * num_blocks));
                 if (actual_bitrate > (int)bitrate) {
                     bitpool--;
@@ -267,7 +277,7 @@ static inline esp_gmf_err_t audio_enc_set_bitrate_to_cfg(esp_audio_enc_config_t 
                 }
             } else {
                 bitpool = (int)((num_subbands * bitrate) / (sample_rate * num_channels))
-                    - (((32 / num_channels) + (4 * num_subbands)) / num_blocks);
+                          - (((32 / num_channels) + (4 * num_subbands)) / num_blocks);
                 int max_bitpool = 16 * num_subbands;
                 if (bitpool > max_bitpool) {
                     bitpool = max_bitpool;
@@ -282,6 +292,11 @@ static inline esp_gmf_err_t audio_enc_set_bitrate_to_cfg(esp_audio_enc_config_t 
         case ESP_AUDIO_TYPE_G722: {
             esp_g722_enc_config_t *g722_enc_cfg = (esp_g722_enc_config_t *)enc_cfg->cfg;
             g722_enc_cfg->bitrate = bitrate;
+            break;
+        }
+        case ESP_AUDIO_TYPE_G726: {
+            esp_g726_enc_config_t *g726_enc_cfg = (esp_g726_enc_config_t *)enc_cfg->cfg;
+            g726_enc_cfg->bitrate = bitrate;
             break;
         }
         default:
@@ -349,6 +364,11 @@ static inline esp_gmf_err_t audio_enc_get_bitrate_from_cfg(esp_audio_enc_config_
         case ESP_AUDIO_TYPE_G722: {
             esp_g722_enc_config_t *g722_enc_cfg = (esp_g722_enc_config_t *)enc_cfg->cfg;
             *bitrate = g722_enc_cfg->bitrate;
+            break;
+        }
+        case ESP_AUDIO_TYPE_G726: {
+            esp_g726_enc_config_t *g726_enc_cfg = (esp_g726_enc_config_t *)enc_cfg->cfg;
+            *bitrate = g726_enc_cfg->bitrate;
             break;
         }
         default: {
@@ -464,6 +484,19 @@ static esp_gmf_err_t audio_enc_reconfig_enc_by_sound_info(esp_gmf_element_handle
             SET_ENC_BASIC_INFO(&g722_enc_cfg, info);
             g722_enc_cfg.bitrate = (info->bitrate == 0) ? 64000 : info->bitrate;
             ret = audio_enc_set_subcfg(cfg, &g722_enc_cfg, sizeof(esp_g722_enc_config_t));
+            break;
+        }
+        case ESP_AUDIO_TYPE_G726: {
+            esp_g726_enc_config_t g726_enc_cfg = ESP_G726_ENC_CONFIG_DEFAULT();
+            SET_ENC_BASIC_INFO(&g726_enc_cfg, info);
+            g726_enc_cfg.bitrate = (info->bitrate == 0) ? 32000 : info->bitrate;
+            ret = audio_enc_set_subcfg(cfg, &g726_enc_cfg, sizeof(esp_g726_enc_config_t));
+            break;
+        }
+        case ESP_AUDIO_TYPE_MS_ADPCM: {
+            esp_ms_adpcm_enc_config_t ms_adpcm_enc_cfg = ESP_MS_ADPCM_ENC_CONFIG_DEFAULT();
+            SET_ENC_BASIC_INFO(&ms_adpcm_enc_cfg, info);
+            ret = audio_enc_set_subcfg(cfg, &ms_adpcm_enc_cfg, sizeof(esp_ms_adpcm_enc_config_t));
             break;
         }
         default:

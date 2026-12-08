@@ -190,6 +190,28 @@ static esp_gmf_err_t gmf_loader_setup_default_enc(esp_gmf_pool_handle_t pool)
     g722_enc_cfg.frame_duration = CONFIG_GMF_AUDIO_CODEC_ENC_G722_FRAME_DURATION;
     enc_cfg.cfg                 = &g722_enc_cfg;
     enc_cfg.cfg_sz              = sizeof(esp_g722_enc_config_t);
+#elif defined(CONFIG_GMF_AUDIO_CODEC_ENCODER_TYPE_G726)
+    enc_cfg.type = ESP_AUDIO_TYPE_G726;
+    esp_g726_enc_config_t g726_enc_cfg = ESP_G726_ENC_CONFIG_DEFAULT();
+    g726_enc_cfg.sample_rate = CONFIG_GMF_AUDIO_CODEC_ENC_G726_SAMPLE_RATE;
+    g726_enc_cfg.channel     = ESP_AUDIO_MONO;
+    g726_enc_cfg.bitrate     = CONFIG_GMF_AUDIO_CODEC_ENC_G726_BITRATE;
+#ifdef CONFIG_GMF_AUDIO_CODEC_ENC_G726_PACKED
+    g726_enc_cfg.packed = true;
+#else
+    g726_enc_cfg.packed = false;
+#endif  /* CONFIG_GMF_AUDIO_CODEC_ENC_G726_PACKED */
+    g726_enc_cfg.frame_duration = CONFIG_GMF_AUDIO_CODEC_ENC_G726_FRAME_DURATION;
+    enc_cfg.cfg                 = &g726_enc_cfg;
+    enc_cfg.cfg_sz              = sizeof(esp_g726_enc_config_t);
+#elif defined(CONFIG_GMF_AUDIO_CODEC_ENCODER_TYPE_MS_ADPCM)
+    enc_cfg.type = ESP_AUDIO_TYPE_MS_ADPCM;
+    esp_ms_adpcm_enc_config_t ms_adpcm_enc_cfg = ESP_MS_ADPCM_ENC_CONFIG_DEFAULT();
+    ms_adpcm_enc_cfg.sample_rate = CONFIG_GMF_AUDIO_CODEC_ENC_MS_ADPCM_SAMPLE_RATE;
+    ms_adpcm_enc_cfg.channel     = CONFIG_GMF_AUDIO_CODEC_ENC_MS_ADPCM_CHANNEL;
+    ms_adpcm_enc_cfg.block_size  = CONFIG_GMF_AUDIO_CODEC_ENC_MS_ADPCM_BLOCK_SIZE;
+    enc_cfg.cfg                  = &ms_adpcm_enc_cfg;
+    enc_cfg.cfg_sz               = sizeof(esp_ms_adpcm_enc_config_t);
 #else
     enc_cfg.type   = ESP_AUDIO_TYPE_UNSUPPORT;
     enc_cfg.cfg    = NULL;
@@ -346,6 +368,29 @@ static esp_gmf_err_t gmf_loader_setup_default_dec(esp_gmf_pool_handle_t pool)
     };
     dec_cfg.dec_cfg  = &g722_dec_cfg;
     dec_cfg.cfg_size = sizeof(esp_g722_dec_cfg_t);
+#elif defined(CONFIG_GMF_AUDIO_CODEC_DECODER_TYPE_G726)
+    dec_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_G726;
+    esp_g726_dec_cfg_t g726_dec_cfg = {
+        .sample_rate = CONFIG_GMF_AUDIO_CODEC_DEC_G726_SAMPLE_RATE,
+        .bitrate     = CONFIG_GMF_AUDIO_CODEC_DEC_G726_BITRATE,
+#ifdef CONFIG_GMF_AUDIO_CODEC_DEC_G726_PACKED
+        .packed = true,
+#else
+        .packed = false,
+#endif  /* CONFIG_GMF_AUDIO_CODEC_DEC_G726_PACKED */
+    };
+    dec_cfg.dec_cfg  = &g726_dec_cfg;
+    dec_cfg.cfg_size = sizeof(esp_g726_dec_cfg_t);
+#elif defined(CONFIG_GMF_AUDIO_CODEC_DECODER_TYPE_MS_ADPCM)
+    dec_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MS_ADPCM;
+    esp_ms_adpcm_dec_cfg_t ms_adpcm_dec_cfg = {
+        .sample_rate     = CONFIG_GMF_AUDIO_CODEC_DEC_MS_ADPCM_SAMPLE_RATE,
+        .channel         = CONFIG_GMF_AUDIO_CODEC_DEC_MS_ADPCM_CHANNEL,
+        .bits_per_sample = 4,
+        .block_size      = CONFIG_GMF_AUDIO_CODEC_DEC_MS_ADPCM_BLOCK_SIZE,
+    };
+    dec_cfg.dec_cfg  = &ms_adpcm_dec_cfg;
+    dec_cfg.cfg_size = sizeof(esp_ms_adpcm_dec_cfg_t);
 #else
     dec_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
     dec_cfg.dec_cfg  = NULL;

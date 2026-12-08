@@ -8,8 +8,8 @@ gmf_audio is the audio processing component of ESP-GMF, providing 17 elements ac
 Feature List
 ------------
 
-- aud_dec: multi-format audio decoding, supporting MP3, AAC, AMRNB, AMRWB, FLAC, WAV, M4A, TS, OPUS, SBC, LC3, ADPCM, ALAC, G711, VORBIS, OGG, G722; format can be reconfigured without rebuilding the element
-- aud_enc: multi-format audio encoding, supporting AAC, AMRNB, AMRWB, ADPCM, OPUS, PCM, ALAC, SBC, LC3, G711, G722; bitrate can be adjusted at runtime
+- aud_dec: multi-format audio decoding, supporting MP3, AAC, AMRNB, AMRWB, FLAC, WAV, M4A, TS, OPUS, SBC, LC3, ADPCM, ALAC, G711, VORBIS, OGG, G722, G726, MS-ADPCM; format can be reconfigured without rebuilding the element
+- aud_enc: multi-format audio encoding, supporting AAC, AMRNB, AMRWB, ADPCM, OPUS, PCM, ALAC, SBC, LC3, G711, G722, G726, MS-ADPCM; bitrate can be adjusted at runtime
 - aud_rate_cvt: sample rate conversion; the target sample rate can be switched at runtime via ``set_dest_rate``
 - aud_asrc: hardware-assisted sample rate conversion; ``perf_type`` supports AUTO / HW_ONLY / SW_MEMORY / SW_SPEED; ``complexity`` 0-3 controls precision; shares the same runtime method interface as ``aud_rate_cvt``
 - aud_ch_cvt: channel count conversion, supporting mapping and downmixing between mono, stereo, and multi-channel
@@ -149,7 +149,7 @@ aud_dec and aud_enc are the start or end elements of playback and recording pipe
     esp_gmf_info_sound_t info = { .format_id = ESP_FOURCC_AAC, ... };
     esp_gmf_audio_dec_reconfig_by_sound_info(dec, &info);
 
-**aud_enc**: Encodes PCM to a compressed format. :cpp:func:`esp_gmf_audio_enc_init` accepts ``esp_audio_enc_config_t``; ``type`` specifies the output format (AAC, OPUS, SBC, LC3, G722, etc.). At runtime, call :cpp:func:`esp_gmf_audio_enc_set_bitrate` to change the bitrate; :cpp:func:`esp_gmf_audio_enc_reconfig` / ``..._by_sound_info`` switches format or parameters when the element is in ``NONE`` or ``INITIALIZED`` state.
+**aud_enc**: Encodes PCM to a compressed format. :cpp:func:`esp_gmf_audio_enc_init` accepts ``esp_audio_enc_config_t``; ``type`` specifies the output format (AAC, OPUS, SBC, LC3, G722, G726, MS-ADPCM, etc.). At runtime, call :cpp:func:`esp_gmf_audio_enc_set_bitrate` to change the bitrate; :cpp:func:`esp_gmf_audio_enc_reconfig` / ``..._by_sound_info`` switches format or parameters when the element is in ``NONE`` or ``INITIALIZED`` state.
 
 aud_enc internally uses a byte cache to handle the case where input data is not necessarily aligned to a full frame; it cooperates with job return codes and task scheduling:
 

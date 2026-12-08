@@ -513,6 +513,8 @@ void encoder_config_callback(esp_gmf_element_handle_t el, void *ctx)
         set_bitrate = res->is_first_open == true ? 12650 : 14250;
     } else if (res->in_inst[0].src_info.format_id == ESP_AUDIO_TYPE_G722) {
         set_bitrate = res->is_first_open == true ? 56000 : 64000;
+    } else if (res->in_inst[0].src_info.format_id == ESP_AUDIO_TYPE_G726) {
+        set_bitrate = res->is_first_open == true ? 24000 : 40000;
     }
     if (event_state < ESP_GMF_EVENT_STATE_OPENING) {
         if (res->is_first_open == true) {
@@ -529,6 +531,7 @@ void encoder_config_callback(esp_gmf_element_handle_t el, void *ctx)
             if (get_cfg->type == ESP_AUDIO_TYPE_AAC || get_cfg->type == ESP_AUDIO_TYPE_LC3 ||
                 get_cfg->type == ESP_AUDIO_TYPE_OPUS || get_cfg->type == ESP_AUDIO_TYPE_AMRNB ||
                 get_cfg->type == ESP_AUDIO_TYPE_G722 ||
+                get_cfg->type == ESP_AUDIO_TYPE_G726 ||
                 get_cfg->type == ESP_AUDIO_TYPE_AMRWB) {
                 TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, audio_el_test_set_encoder_bitrate(el, set_bitrate));
                 TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, audio_el_test_get_encoder_bitrate(el, &bitrate_read));
@@ -544,6 +547,7 @@ void encoder_config_callback(esp_gmf_element_handle_t el, void *ctx)
                 if (get_cfg->type == ESP_AUDIO_TYPE_AAC || get_cfg->type == ESP_AUDIO_TYPE_LC3 ||
                     get_cfg->type == ESP_AUDIO_TYPE_OPUS || get_cfg->type == ESP_AUDIO_TYPE_AMRNB ||
                     get_cfg->type == ESP_AUDIO_TYPE_G722 ||
+                    get_cfg->type == ESP_AUDIO_TYPE_G726 ||
                     get_cfg->type == ESP_AUDIO_TYPE_AMRWB) {
                     uint32_t diff = (set_bitrate > bitrate_read) ? (set_bitrate - bitrate_read) : (bitrate_read - set_bitrate);
                     TEST_ASSERT_LESS_THAN(1000, diff);
@@ -559,6 +563,7 @@ void encoder_config_callback(esp_gmf_element_handle_t el, void *ctx)
                 if (get_cfg->type == ESP_AUDIO_TYPE_AAC || get_cfg->type == ESP_AUDIO_TYPE_LC3 ||
                     get_cfg->type == ESP_AUDIO_TYPE_OPUS || get_cfg->type == ESP_AUDIO_TYPE_AMRNB ||
                     get_cfg->type == ESP_AUDIO_TYPE_G722 ||
+                    get_cfg->type == ESP_AUDIO_TYPE_G726 ||
                     get_cfg->type == ESP_AUDIO_TYPE_AMRWB) {
                     uint32_t diff = (set_bitrate > bitrate_read) ? (set_bitrate - bitrate_read) : (bitrate_read - set_bitrate);
                     TEST_ASSERT_LESS_THAN(1000, diff);
@@ -580,7 +585,8 @@ void encoder_config_callback(esp_gmf_element_handle_t el, void *ctx)
             }
             if (get_cfg->type == ESP_AUDIO_TYPE_AAC || get_cfg->type == ESP_AUDIO_TYPE_LC3 ||
                 get_cfg->type == ESP_AUDIO_TYPE_OPUS || get_cfg->type == ESP_AUDIO_TYPE_AMRNB ||
-                get_cfg->type == ESP_AUDIO_TYPE_G722 || get_cfg->type == ESP_AUDIO_TYPE_AMRWB) {
+                get_cfg->type == ESP_AUDIO_TYPE_G722 ||
+                get_cfg->type == ESP_AUDIO_TYPE_G726 || get_cfg->type == ESP_AUDIO_TYPE_AMRWB) {
                 if (audio_el_test_set_encoder_bitrate(el, set_bitrate) == ESP_GMF_ERR_OK &&
                     audio_el_test_get_encoder_bitrate(el, &bitrate_read) == ESP_GMF_ERR_OK) {
                     uint32_t diff = (set_bitrate > bitrate_read) ? (set_bitrate - bitrate_read) : (bitrate_read - set_bitrate);

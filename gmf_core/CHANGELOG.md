@@ -4,6 +4,7 @@
 
 ### Features
 
+- Added `ESP_FOURCC_G726` and `ESP_FOURCC_MS_ADPCM`
 - Supported stopping a GMF task directly from `PAUSED` state without triggering a transient resume
 
 ### Bug Fixes

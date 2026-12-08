@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Features
+
+- Added default G726 and MS-ADPCM encoder and decoder setup
+
+### Changes
+
+- Updated `esp_audio_codec` dependency to `~2.7`
+
 ### Bug Fixes
 
 - Fixed the AAC encoder bitrate maximum (320000 bps) and the Opus encoder bitrate minimum (6000 bps)

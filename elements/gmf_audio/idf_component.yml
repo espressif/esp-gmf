@@ -10,7 +10,7 @@ tags:
 dependencies:
   espressif/esp_audio_codec:
     require: public
-    version: "~2.6"
+    version: "~2.7"
   espressif/esp_audio_effects:
     require: public
     version: "~1.4"

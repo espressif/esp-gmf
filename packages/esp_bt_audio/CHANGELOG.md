@@ -25,6 +25,11 @@ v1.3.0 is not source-compatible with v1.2.0.
 - Added the media player name (`ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYER_NAME`) and ID3-embedded cover art to the LE Audio media control client
 - `esp_bt_audio_call_dial()` with a NULL or empty number redials the last call on LE Audio
 
+### Changes
+
+- Updated `esp_audio_codec` dependency to `~2.7`
+
+
 ### Bug Fixes
 
 - Reported `ESP_BT_AUDIO_EVENT_BIG_SYNC_LOST` when BIG synchronization is lost while PA stays synced
