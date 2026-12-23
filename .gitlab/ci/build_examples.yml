@@ -98,7 +98,7 @@ build_examples_esp32p4_function_ev:
     - .matrix_template_v6_1_2shard
   variables:
     IDF_TARGET: esp32p4
-    AUDIO_BOARD: esp32_p4_function_ev_board
+    AUDIO_BOARD: esp32_p4x_function_ev_board
 
 build_examples_esp32s31:
   extends:

@@ -29,7 +29,7 @@ dependencies:
   espressif/media_lib_sal:
     version: "~1.0"
   espressif/esp_board_manager:
-    version: "~0.7"
+    version: "~1.0.0-beta1"
   espressif/esp_hosted:
     matches:
       - if: "idf_version <5.4.0"

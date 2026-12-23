@@ -29,7 +29,7 @@ targets:
   - chip: esp32s31
     board: esp32_s31_korvo1
   # - chip: esp32p4
-  #   board: esp32_p4_function_ev
+  #   board: esp32_p4x_function_ev_board
 
 # Directory name segments used to locate projects (exact path component match).
 # Use [] to skip a group entirely (do NOT just comment out the key).

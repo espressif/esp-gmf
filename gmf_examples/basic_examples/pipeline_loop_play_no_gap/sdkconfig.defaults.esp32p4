@@ -1,7 +1,7 @@
 #
 # System Settings
 #
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
 
 #
 # SPI RAM config

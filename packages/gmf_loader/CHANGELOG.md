@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.0~1
+
+### Changes
+
+- Updated `esp_board_manager` dependency to `~1.0.0-beta1`
+
 ## v1.2.0
 
 ### Features
