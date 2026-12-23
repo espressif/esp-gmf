@@ -15,4 +15,4 @@ dependencies:
     version: "~1.2"
     override_path: ../../../../esp_capture
   espressif/esp_board_manager:
-    version: "~0.7"
+    version: "~1.0.0-beta1"

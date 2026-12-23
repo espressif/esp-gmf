@@ -19,7 +19,7 @@ dependencies:
     override_path: "../../../../../elements/gmf_ai_audio"
   espressif/esp_board_manager:
     require: "public"
-    version: "~0.7"
+    version: "~1.0.0-beta1"
   espressif/esp_bt_audio:
     version: "~1.3"
     override_path: "../../../../esp_bt_audio"

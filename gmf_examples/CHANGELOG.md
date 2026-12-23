@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.2.0~1
+
+### Changes
+
+- Updated `basic_examples` `esp_board_manager` dependencies to `~1.0.0-beta1`
+- Updated `sdkconfig.defaults.esp32p4` CPU frequency defaults to 400 MHz for ESP32-P4X
+
+### Bug Fixes
+
+- Fixed the ESP32-P4X chip revision check in `pipeline_record_sdcard` to use `CONFIG_ESP32P4_REV_MIN_FULL >= 300`
+
 ## v1.2.0
 
 ### Changes

@@ -21,7 +21,7 @@ dependencies:
     version: "~1.2"
     override_path: ../../../../esp_audio_simple_player
   espressif/esp_board_manager:
-    version: "~0.7"
+    version: "~1.0.0-beta1"
   espressif/esp_hosted:
     matches:
       - if: "idf_version <5.4.0"

@@ -22,4 +22,4 @@ dependencies:
   espressif/esp_video_codec:
     version: "~0.5"
   espressif/esp_board_manager:
-    version: "~0.7"
+    version: "~1.0.0-beta1"

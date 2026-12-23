@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.3.0~1
+
+### Changes
+
+- Updated `bt_audio` example `esp_board_manager` dependency to `~1.0.0-beta1`
+- Removed deprecated `CONFIG_ESP_BOARD_DEV_LCD_TOUCH_I2C_SUPPORT` from `examples/bt_audio/sdkconfig.defaults.esp32s31.bluedroid`
+
 ## v1.3.0
 
 ### Breaking Changes

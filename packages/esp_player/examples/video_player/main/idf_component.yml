@@ -3,7 +3,7 @@ dependencies:
     version: "~1.2"
     override_path: "../../../"
   espressif/esp_board_manager:
-    version: "~0.7"
+    version: "~1.0.0-beta1"
   espressif/esp_audio_render:
     version: "~1.2"
     override_path: "../../../../esp_audio_render"
