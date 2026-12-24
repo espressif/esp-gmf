@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.1
+
+### Bug Fixes
+
+- Synchronize async `esp_gmf_io_seek()` worker start with `prev_close` to avoid racing connection replacement
+
 ## v1.2.0
 
 ### Features

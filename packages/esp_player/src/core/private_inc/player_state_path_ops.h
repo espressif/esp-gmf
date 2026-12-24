@@ -43,10 +43,7 @@ typedef struct {
     esp_player_err_t (*seek_resume_or_create_decoder)(esp_player_stream_t *stream);
     esp_player_err_t (*seek_create_render_if_expected)(esp_player_stream_t *stream);
     uint32_t (*seek_done_bit)(esp_player_stream_t *stream);
-    bool (*seek_wait_decoder_done)(esp_player_stream_t *stream, uint32_t seek_done_bits);
-    bool (*decoder_expected_running)(esp_player_stream_t *stream);
-    void (*seek_paused_disable_flush)(esp_player_stream_t *stream, esp_gmf_element_handle_t render_el);
-    void (*seek_playing_disable_flush)(esp_player_stream_t *stream, esp_gmf_element_handle_t render_el);
+    void (*seek_disable_flush)(esp_gmf_element_handle_t render_el);
 } player_st_path_ops_t;
 
 const player_st_path_ops_t *player_st_get_audio_ops(void);

@@ -254,7 +254,7 @@ void player_abort_all_queues(esp_player_stream_t *stream)
     if (stream->video_side && stream->video_side->frame_queue) {
         player_frame_queue_abort(stream->video_side->frame_queue);
     }
-    player_set_events(stream, _CTRL_DECODER_AUDIO_FRAME_DONE | _CTRL_DECODER_VIDEO_FRAME_DONE);
+    player_wait_submit_idle(stream);
 }
 
 void player_send_event(esp_player_stream_t *stream, esp_player_event_msg_t *event_msg)
@@ -525,29 +525,14 @@ void player_raise_error_source(esp_player_stream_t *stream,
                                esp_player_error_source_t error_source,
                                const char *reason)
 {
-    if (stream->error_source != ESP_PLAYER_ERROR_SOURCE_NONE && stream->error_source != error_source) {
-        ESP_LOGW(ESP_PLAYER_TAG, "Error source overwrite: %d -> %d (%s)",
-                 stream->error_source, error_source, reason ? reason : "");
-    } else {
+    esp_player_error_source_t expected = ESP_PLAYER_ERROR_SOURCE_NONE;
+    if (atomic_compare_exchange_strong(&stream->error_source, &expected, error_source)) {
         ESP_LOGE(ESP_PLAYER_TAG, "Error source raised: %d (%s)", error_source, reason ? reason : "");
+        return;
     }
-    stream->error_source = error_source;
-}
-
-bool player_seek_wait_decoder_done(esp_player_stream_t *stream, uint32_t seek_done_bits,
-                                   uint32_t wait_bit, esp_player_error_source_t error_source,
-                                   const char *reason)
-{
-    if ((seek_done_bits & wait_bit) == 0) {
-        return false;
+    if (expected != error_source) {
+        player_report_error(stream, error_source, reason);
     }
-    if (player_wait_events(stream, wait_bit, SEEK_DONE_TIMEOUT_MS) != ESP_PLAYER_ERR_OK) {
-        if (stream->error_source == ESP_PLAYER_ERROR_SOURCE_NONE) {
-            player_raise_error_source(stream, error_source, reason);
-        }
-        return true;
-    }
-    return false;
 }
 
 esp_player_err_t player_run_pipeline_with_timeout(esp_player_stream_t *stream,

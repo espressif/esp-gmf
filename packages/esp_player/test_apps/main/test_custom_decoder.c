@@ -8,10 +8,12 @@
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "freertos/task.h"
 
 #include "esp_audio_dec_default.h"
 #include "esp_gmf_audio_dec.h"
+#include "esp_gmf_element.h"
 #include "esp_gmf_obj.h"
 #include "esp_log.h"
 #include "unity.h"
@@ -19,6 +21,12 @@
 #include "player_test_fixture.h"
 
 #define PLAYBACK_WAIT_MS  5000
+
+#define SEEK_HOLD_ARM       (1u << 16)
+#define SEEK_HOLD_ENTERED   (1u << 17)
+#define SEEK_HOLD_FAIL      (1u << 18)
+#define SEEK_HOLD_RESTORED  (1u << 19)
+#define SEEK_HOLD_WAIT_MS   20
 
 typedef struct {
     int       accept_calls;
@@ -139,6 +147,97 @@ static EventBits_t _run_fill_mode_aac(pt_ctx_t *c, bool expect_submit_ok)
     return bits;
 }
 
+static esp_gmf_job_err_t _hold_process(esp_gmf_element_handle_t handle, void *para)
+{
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+    xEventGroupSetBits(c->event_group, SEEK_HOLD_ENTERED);
+    EventBits_t bits = xEventGroupWaitBits(c->event_group, SEEK_HOLD_FAIL, pdFALSE, pdFALSE,
+                                           pdMS_TO_TICKS(SEEK_HOLD_WAIT_MS));
+    if ((bits & SEEK_HOLD_FAIL) != 0) {
+        return ESP_GMF_JOB_ERR_FAIL;
+    }
+    if ((bits & SEEK_HOLD_ARM) == 0) {
+        ESP_GMF_ELEMENT_GET(handle)->ops.process = c->decoder_process;
+        esp_gmf_job_err_t ret = c->decoder_process(handle, para);
+        if (ret != ESP_GMF_JOB_ERR_FAIL) {
+            xEventGroupSetBits(c->event_group, SEEK_HOLD_RESTORED);
+        }
+        return ret;
+    }
+    return ESP_GMF_JOB_ERR_CONTINUE;
+}
+
+static esp_gmf_job_err_t _hold_reset(esp_gmf_element_handle_t handle, void *para)
+{
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+    esp_gmf_job_err_t ret = c->decoder_reset(handle, para);
+    if ((xEventGroupGetBits(c->event_group) & SEEK_HOLD_ARM) != 0) {
+        ESP_GMF_ELEMENT_GET(handle)->ops.process = _hold_process;
+    } else {
+        ESP_GMF_ELEMENT_GET(handle)->ops.process = c->decoder_process;
+    }
+    return ret;
+}
+
+static esp_player_err_t _hold_aac_factory(void *user_ctx, uint32_t codec_cc,
+                                          const esp_player_audio_stream_info_t *info,
+                                          esp_gmf_element_handle_t *out_element)
+{
+    pt_ctx_t *c = (pt_ctx_t *)user_ctx;
+    if (codec_cc != (uint32_t)ESP_FOURCC_AAC) {
+        return ESP_PLAYER_ERR_NOT_SUPPORT;
+    }
+    if (_make_builtin_aac_element(info, out_element) != ESP_GMF_ERR_OK) {
+        return ESP_PLAYER_ERR_FAIL;
+    }
+    c->decoder_process = ESP_GMF_ELEMENT_GET(*out_element)->ops.process;
+    c->decoder_reset = ESP_GMF_ELEMENT_GET(*out_element)->ops.reset;
+    ESP_GMF_ELEMENT_GET(*out_element)->ops.reset = _hold_reset;
+    return ESP_PLAYER_ERR_OK;
+}
+
+static pt_ctx_t *_seek_hold_start(bool av, uint32_t timeout_ms, char *path)
+{
+    if (!pt_get_first_file(av ? TEST_FILE_AV_PATH : TEST_FILE_AUDIO_PATH, av ? ".mp4" : ".m4a",
+                           path, TEST_PATH_MAX_LEN)) {
+        TEST_IGNORE_MESSAGE(av ? "No .mp4 file found, skip" : "No .m4a file found, skip");
+    }
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK,
+                      pt_fixture_create_with_mask(0, av ? ESP_PLAYER_MASK_AV : ESP_PLAYER_MASK_AUDIO, 44100, 16, 2));
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+    esp_player_custom_elements_t hooks = {.adec_factory = _hold_aac_factory, .user_ctx = c};
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_custom_elements(c->player, &hooks));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_timeout(c->player, timeout_ms));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, path));
+    TEST_ASSERT_TRUE(pt_run_and_wait_played(c));
+    if (c->decoder_reset == NULL) {
+        TEST_IGNORE_MESSAGE("First media file has no AAC audio, skip hold seek test");
+    }
+    pt_clear_bits(c, SEEK_HOLD_ARM | SEEK_HOLD_ENTERED | SEEK_HOLD_FAIL | SEEK_HOLD_RESTORED);
+    xEventGroupSetBits(c->event_group, SEEK_HOLD_ARM);
+    return c;
+}
+
+static void _seek_hold_enter(pt_ctx_t *c, uint64_t seek_ms)
+{
+    pt_clear_bits(c, PT_EVT_SEEK_DONE | PT_EVT_ERROR | SEEK_HOLD_ENTERED);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_seek(c->player, seek_ms));
+    TEST_ASSERT_TRUE(pt_wait_bits(c, SEEK_HOLD_ENTERED, PT_TIMEOUT_SEEK_MS));
+}
+
+static void _seek_hold_expect_timeout(pt_ctx_t *c, esp_player_state_t expect_state)
+{
+    _seek_hold_enter(c, 200);
+    EventBits_t bits = pt_wait_bits_any(c, PT_EVT_SEEK_DONE | PT_EVT_ERROR, 3000);
+    TEST_ASSERT_NOT_EQUAL(0, bits & PT_EVT_ERROR);
+    TEST_ASSERT_EQUAL(0, bits & PT_EVT_SEEK_DONE);
+    TEST_ASSERT_EQUAL_UINT32(1, c->error_count);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT, c->last_error_source);
+    esp_player_state_t st = ESP_PLAYER_STATE_ERROR;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_state(c->player, &st));
+    TEST_ASSERT_EQUAL(expect_state, st);
+}
+
 TEST_CASE("[custom]:test_custom_decoder_hooks_init_deinit", "[player][custom]")
 {
     esp_player_custom_elements_t hooks = {
@@ -247,6 +346,7 @@ TEST_CASE("[custom]:test_custom_decoder_av_partial_error_seek", "[player][custom
 
     TEST_ASSERT_TRUE_MESSAGE(pt_wait_bits(c, PT_EVT_ERROR, PT_TIMEOUT_PLAY_MS),
                              "Expected partial ERROR from bad audio decoder");
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER, c->last_error_source);
     TEST_ASSERT_TRUE_MESSAGE(pt_wait_bits(c, PT_EVT_PLAYED, PT_TIMEOUT_PLAY_MS),
                              "Surviving video stream did not reach PLAYING");
 
@@ -261,6 +361,81 @@ TEST_CASE("[custom]:test_custom_decoder_av_partial_error_seek", "[player][custom
                                   "Surviving stream seek unexpectedly re-entered ERROR");
     }
 
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    pt_fixture_cleanup_slot(0);
+}
+
+TEST_CASE("seek timeout - custom AAC hold: PLAYING/PAUSED keep state", "[player][custom]")
+{
+    char path[TEST_PATH_MAX_LEN] = {0};
+    pt_ctx_t *c = _seek_hold_start(false, 1000, path);
+    _seek_hold_expect_timeout(c, ESP_PLAYER_STATE_PLAYING);
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    pt_fixture_cleanup_slot(0);
+
+    c = _seek_hold_start(false, 1000, path);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_pause(c->player));
+    TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_PAUSED, PT_TIMEOUT_PLAY_MS));
+    _seek_hold_expect_timeout(c, ESP_PLAYER_STATE_PAUSED);
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    pt_fixture_cleanup_slot(0);
+}
+
+TEST_CASE("seek timeout - custom AAC AV MP4: later seek restores audio process", "[player][custom]")
+{
+    char path[TEST_PATH_MAX_LEN] = {0};
+    pt_ctx_t *c = _seek_hold_start(true, 1000, path);
+    _seek_hold_expect_timeout(c, ESP_PLAYER_STATE_PLAYING);
+    xEventGroupClearBits(c->event_group, SEEK_HOLD_ARM);
+    EventBits_t bits = pt_wait_bits_any(c, SEEK_HOLD_RESTORED | PT_EVT_ERROR, PT_TIMEOUT_SEEK_MS);
+    TEST_ASSERT_NOT_EQUAL(0, bits & SEEK_HOLD_RESTORED);
+    TEST_ASSERT_EQUAL(0, bits & PT_EVT_ERROR);
+    pt_clear_bits(c, PT_EVT_SEEK_DONE | PT_EVT_ERROR);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_seek(c->player, 400));
+    bits = pt_wait_bits_any(c, PT_EVT_SEEK_DONE | PT_EVT_ERROR, PT_TIMEOUT_SEEK_MS);
+    TEST_ASSERT_NOT_EQUAL(0, bits & PT_EVT_SEEK_DONE);
+    TEST_ASSERT_EQUAL(0, bits & PT_EVT_ERROR);
+    TEST_ASSERT_EQUAL_UINT32(1, c->error_count);
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    pt_fixture_cleanup_slot(0);
+}
+
+TEST_CASE("seek cancel - custom AAC hold then stop: no fake event", "[player][custom]")
+{
+    char path[TEST_PATH_MAX_LEN] = {0};
+    pt_ctx_t *c = _seek_hold_start(false, 20000, path);
+    pt_clear_bits(c, PT_EVT_STOPPED);
+    _seek_hold_enter(c, 300);
+    TickType_t t0 = xTaskGetTickCount();
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_stop(c->player));
+    TEST_ASSERT_LESS_THAN_UINT32(PT_TIMEOUT_STOP_MS, (xTaskGetTickCount() - t0) * portTICK_PERIOD_MS);
+    EventBits_t bits = pt_wait_bits_any(c, PT_EVT_STOPPED | PT_EVT_ERROR, PT_TIMEOUT_STOP_MS);
+    TEST_ASSERT_NOT_EQUAL(0, bits & PT_EVT_STOPPED);
+    TEST_ASSERT_EQUAL(0, bits & PT_EVT_ERROR);
+    TEST_ASSERT_EQUAL(0, xEventGroupGetBits(c->event_group) & PT_EVT_SEEK_DONE);
+    pt_fixture_cleanup_slot(0);
+}
+
+TEST_CASE("seek fail - custom AAC job FAIL: one AUDIO_DECODER error then recover", "[player][custom]")
+{
+    char path[TEST_PATH_MAX_LEN] = {0};
+    pt_ctx_t *c = _seek_hold_start(false, 5000, path);
+    _seek_hold_enter(c, 250);
+    xEventGroupSetBits(c->event_group, SEEK_HOLD_FAIL);
+    EventBits_t bits = pt_wait_bits_any(c, PT_EVT_SEEK_DONE | PT_EVT_ERROR, PT_TIMEOUT_SEEK_MS);
+    TEST_ASSERT_NOT_EQUAL(0, bits & PT_EVT_ERROR);
+    TEST_ASSERT_EQUAL(0, bits & PT_EVT_SEEK_DONE);
+    TEST_ASSERT_EQUAL_UINT32(1, c->error_count);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER, c->last_error_source);
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_custom_elements(c->player, NULL));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, path));
+    TEST_ASSERT_TRUE(pt_run_and_wait_played(c));
+    pt_clear_bits(c, PT_EVT_SEEK_DONE | PT_EVT_ERROR);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_seek(c->player, 200));
+    bits = pt_wait_bits_any(c, PT_EVT_SEEK_DONE | PT_EVT_ERROR, PT_TIMEOUT_SEEK_MS);
+    TEST_ASSERT_NOT_EQUAL(0, bits & PT_EVT_SEEK_DONE);
+    TEST_ASSERT_EQUAL(0, bits & PT_EVT_ERROR);
     TEST_ASSERT_TRUE(pt_stop_and_wait(c));
     pt_fixture_cleanup_slot(0);
 }

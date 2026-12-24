@@ -89,7 +89,7 @@ _rec_dec_audio_in_frame:
                                        &stream->audio_side->read_node);
             return ESP_GMF_IO_OK;
         }
-        if (stream->is_seeking) {
+        if (player_seek_in_progress(stream)) {
             uint64_t seek_target = player_sync_get_seek_target(stream->sync_handle);
             if (load->pts >= seek_target) {
                 player_set_events(stream, _CTRL_PLAYER_DECODER_AUDIO_SEEK_DONE);
@@ -109,7 +109,7 @@ _rec_dec_audio_in_frame:
         }
         /* Count as consumed even if the frame is dropped below. */
         player_ports_buffer_note_consumed(stream, true, load->pts);
-        if (stream->sync_handle && stream->main_state == ESP_PLAYER_STATE_PLAYING && !stream->is_seeking) {
+        if (stream->sync_handle && stream->main_state == ESP_PLAYER_STATE_PLAYING && !player_seek_in_progress(stream)) {
             if (player_sync_audio_decode_frame(stream->sync_handle, load->pts) == false && load->is_done == false) {
                 if (player_frame_queue_release(stream, stream->audio_side->frame_queue,
                                                &stream->audio_side->read_node) != ESP_GMF_IO_OK) {

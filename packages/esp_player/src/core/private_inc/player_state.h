@@ -53,7 +53,7 @@ typedef struct {
     uint16_t               pipe_gen;        /*!< Sender's pipeline generation snapshot; matched against
                                                  stream->pipe_gen[pipe_id] to drop stale events */
     uint32_t               seek_gen;        /*!< Sender's bookmark generation snapshot; matched against
-                                                 stream->seek_bookmark_gen to drop superseded seeks */
+                                                 stream->seek.bookmark_gen to drop superseded seeks */
 } esp_player_cmd_msg_t;
 
 /**
@@ -72,7 +72,7 @@ esp_player_err_t handle_state_cmd(esp_player_stream_t *stream, esp_player_cmd_ms
 esp_player_err_t player_send_cmd(esp_player_stream_t *stream, esp_player_cmd_msg_t *cmd);
 
 /**
- * @brief  Raise the error source and post ESP_PLAYER_CMD_ERROR to the state machine
+ * @brief  Raise the error source; claim it during seek, otherwise queue CMD_ERROR
  */
 void player_report_error(esp_player_stream_t *stream, esp_player_error_source_t error_source,
                          const char *reason);

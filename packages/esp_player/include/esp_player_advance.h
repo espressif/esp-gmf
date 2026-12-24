@@ -48,6 +48,14 @@ typedef enum {
 } esp_player_frame_type_t;
 
 /**
+ * @brief  Seek accuracy mode for one player instance
+ */
+typedef enum {
+    ESP_PLAYER_SEEK_MODE_ACCURATE = 0,  /*!< Default: wait for every expected track at the target */
+    ESP_PLAYER_SEEK_MODE_FAST     = 1,  /*!< MP4 video: audio from target; H.264 may wait next I-frame */
+} esp_player_seek_mode_t;
+
+/**
  * @brief  Frame payload for esp_player_submit_frame()
  */
 typedef struct {
@@ -284,7 +292,7 @@ esp_player_err_t esp_player_set_track_info(esp_player_handle_t handle,
  *            set_av_mask(AV) → set_url("fill:///" or "block:///")
  *            → set_track_info(AUDIO) → set_track_info(VIDEO)
  *            → set_sync_mode(...) → run()
- *            → preferably two threads: submit_frame(AUDIO) / submit_frame(VIDEO)
+ *            → submit_frame(AUDIO) and submit_frame(VIDEO), optionally in parallel
  *            → eos once on each stream → wait ESP_PLAYER_EVENT_FINISHED
  *
  *        Do not use esp_player_run_to_end() on this path; it blocks before any frame
@@ -296,23 +304,31 @@ esp_player_err_t esp_player_set_track_info(esp_player_handle_t handle,
  *                    is deep-copied; the caller may reuse frame->data immediately.
  *            BLOCK — blocks until the decoder finishes that stream's frame; keep
  *                    frame->data valid until the call returns. timeout_ms is ignored.
- *                    Audio and video use separate done events, so two threads may
- *                    submit concurrently on MASK_AV. After the EOS frame returns,
- *                    still wait for ESP_PLAYER_EVENT_FINISHED so the render pipeline
- *                    can drain.
+ *                    After the EOS frame returns, still wait for
+ *                    ESP_PLAYER_EVENT_FINISHED so the render pipeline can drain.
  *
- *        Callable only in PREPARING or PLAYING.
+ *        Callable only in PREPARING or PLAYING. Once EOS is accepted, that track
+ *        stays closed until the next run; the other track can still receive frames.
  *        FILL and BLOCK support audio-only, video-only, and MASK_AV.
  *
+ * @par Thread safety
+ *        In FILL and BLOCK modes, callers must make at most one call at a time
+ *        per player handle and track.
+ *        Wait for each esp_player_submit_frame() call to return before submitting the next frame
+ *        on that track, including EOS. Successive calls may come from different tasks.
+ *        Audio and video may be submitted concurrently.
+ *
  * @param[in]  handle      Player handle
- * @param[in]  frame       Frame payload; frame->data must not be NULL unless frame->eos is true and frame->data_len is 0
+ * @param[in]  frame       Frame payload; non-EOS data_len must be > 0.
+ *                         frame->data must not be NULL unless frame->eos is true and frame->data_len is 0
  * @param[in]  timeout_ms  FILL: max wait to enqueue (ms). BLOCK: ignored
  *
  * @return
  *       - ESP_PLAYER_ERR_OK             Frame accepted (FILL: enqueued; BLOCK: decoded)
  *       - ESP_PLAYER_ERR_INVALID_ARG    Invalid parameters, track_type routing, or wrong av_mask
  *       - ESP_PLAYER_ERR_NOT_SUPPORT    Not a fill/block URL
- *       - ESP_PLAYER_ERR_INVALID_STATE  Not PREPARING or PLAYING, or frame queue is uninitialized/aborted
+ *       - ESP_PLAYER_ERR_INVALID_STATE  Not PREPARING or PLAYING, frame queue uninitialized/aborted,
+ *                                       or the track has already accepted EOS
  *       - ESP_PLAYER_ERR_TIMEOUT        FILL: queue full and enqueue timed out
  *       - ESP_PLAYER_ERR_FAIL           Queue error or frame exceeds FILL queue capacity
  */
@@ -357,6 +373,54 @@ esp_player_err_t esp_player_set_task_config(esp_player_handle_t handle, const es
  *       - ESP_PLAYER_ERR_NO_MEM       Allocation failed
  */
 esp_player_err_t esp_player_set_buffer_config(esp_player_handle_t handle, const esp_player_buffer_config_t *config);
+
+/**
+ * @brief  Set the decoder seek-done wait budget for one player instance
+ *
+ * @note  Allowed in IDLE, STOPPED, FINISHED, or ERROR. The setting is stored on
+ *        the handle and kept across run cycles and source changes.
+ *        `timeout_ms == 0` restores the built-in default of 5000 ms.
+ *        A non-zero value must be in `[1000, 120000]` ms.
+ *        The budget applies only to the decoder seek-done wait after pause,
+ *        extractor locate, and pipeline rebuild. Those preceding steps are not
+ *        counted. On a pure wait timeout the player emits one asynchronous
+ *        ESP_PLAYER_EVENT_ERROR with payload ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT,
+ *        does not emit SEEK_DONE, does not enter ERROR, and continues from the
+ *        currently available position (PLAYING) or stays PAUSED. Applications
+ *        must not treat that event as a requirement to rebuild or end playback.
+ *        esp_player_stop() cancels the wait without SEEK_DONE or ERROR.
+ *        This call takes the player API lock, is not ISR-safe, and may block
+ *        until the lock is acquired.
+ *
+ * @param[in]  handle      Player handle
+ * @param[in]  timeout_ms  Wait budget in milliseconds; 0 restores 5000 ms
+ *
+ * @return
+ *       - ESP_PLAYER_ERR_OK           Success
+ *       - ESP_PLAYER_ERR_INVALID_ARG  Invalid handle, or timeout_ms is not 0 and outside [1000, 120000]
+ *       - ESP_PLAYER_ERR_NOT_SUPPORT  Not allowed in current player state
+ */
+esp_player_err_t esp_player_set_seek_timeout(esp_player_handle_t handle, uint32_t timeout_ms);
+
+/**
+ * @brief  Set the seek accuracy mode for one player instance
+ *
+ * @note  Allowed in IDLE, STOPPED, FINISHED, or ERROR. Stored on the handle across
+ *        run cycles and source changes. Default is ESP_PLAYER_SEEK_MODE_ACCURATE.
+ *        FAST is applied only for a real MP4 source with a selected video track.
+ *        Other formats, audio-only sources, and unsupported extractor control keep
+ *        the ACCURATE wait. Both modes share one decoder wait budget per seek.
+ *        Takes the player API lock; not ISR-safe.
+ *
+ * @param[in]  handle  Player handle
+ * @param[in]  mode    Seek accuracy mode
+ *
+ * @return
+ *       - ESP_PLAYER_ERR_OK           Success
+ *       - ESP_PLAYER_ERR_INVALID_ARG  If handle is NULL, or mode is not a defined enumerator
+ *       - ESP_PLAYER_ERR_NOT_SUPPORT  If the current player state does not allow this call
+ */
+esp_player_err_t esp_player_set_seek_mode(esp_player_handle_t handle, esp_player_seek_mode_t mode);
 
 /**
  * @brief  Enable or disable ID3 tag parsing for MP3 sources

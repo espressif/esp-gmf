@@ -60,7 +60,6 @@ def _patch_pytest_embedded_serial_redirect() -> None:
     try:
         import queue
         import time
-        import serial as pyserial
         from pytest_embedded_serial import serial as _pes_serial
     except ImportError:
         return
@@ -96,15 +95,6 @@ def _patch_pytest_embedded_serial_redirect() -> None:
                         return
 
                     port = self._s.port
-                    port_config = {
-                        'baudrate': self._s.baudrate,
-                        'bytesize': self._s.bytesize,
-                        'parity': self._s.parity,
-                        'stopbits': self._s.stopbits,
-                        'timeout': self._s.timeout,
-                        'xonxoff': self._s.xonxoff,
-                        'rtscts': self._s.rtscts,
-                    }
                     for attempt in range(1, 4):
                         delay = attempt * 1.5
                         logging.warning(
@@ -113,7 +103,8 @@ def _patch_pytest_embedded_serial_redirect() -> None:
                         time.sleep(delay)
                         try:
                             self._s.close()
-                            self._s = pyserial.serial_for_url(port, **port_config)
+                            # serial.proc write path shares this same pyserial object
+                            self._s.open()
                             logging.info(f'Successfully reconnected to serial port {port}.')
                             break
                         except Exception as ex:

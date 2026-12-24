@@ -46,7 +46,7 @@ esp_gmf_err_io_t extractor_video_out_release(void *handle, esp_gmf_payload_t *lo
         PLAYER_PORTS_DETACH_BUF(load);
         esp_gmf_data_queue_t *aud_q = stream->audio_side ? stream->audio_side->frame_queue : NULL;
         bool aud_queue_idle = aud_q && (player_frame_queue_count(aud_q) == 0);
-        if ((player_audio_track_idx(stream) < 0 || aud_queue_idle) && (!stream->is_seeking)) {
+        if ((player_audio_track_idx(stream) < 0 || aud_queue_idle) && (!player_seek_in_progress(stream))) {
             const uint16_t fps = stream->video_side->track_info.video_info.fps;
             const uint32_t frame_period_ms = (fps > 0) ? (1000U / (uint32_t)fps) : (1000U / PLAYER_VIDEO_YIELD_FPS_FALLBACK);
             uint32_t yield_ms = frame_period_ms * PLAYER_VIDEO_YIELD_NUM / PLAYER_VIDEO_YIELD_DEN;
@@ -114,13 +114,13 @@ _rec_dec_video_in_frame:
                                        &stream->video_side->read_node);
             return ESP_GMF_IO_OK;
         }
-        if (stream->is_seeking
+        if (player_seek_in_progress(stream)
             && load->pts >= player_sync_get_seek_target(stream->sync_handle)) {
             player_set_events(stream, _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE);
         }
         /* Count as consumed even if the frame is dropped below. */
         player_ports_buffer_note_consumed(stream, false, load->pts);
-        if (stream->sync_handle && stream->main_state == ESP_PLAYER_STATE_PLAYING && !stream->is_seeking) {
+        if (stream->sync_handle && stream->main_state == ESP_PLAYER_STATE_PLAYING && !player_seek_in_progress(stream)) {
             if (player_sync_video_decode_frame(stream->sync_handle, load->pts) == false && load->is_done == false) {
                 ESP_LOGD(TAG, "Drop video frame");
                 if (player_frame_queue_release(stream, stream->video_side->frame_queue,

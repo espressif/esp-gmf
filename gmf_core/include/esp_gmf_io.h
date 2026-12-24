@@ -239,14 +239,24 @@ esp_gmf_err_t esp_gmf_io_open(esp_gmf_io_handle_t handle);
  *         beginning of its next iteration. The caller will block and wait for the IO task to complete
  *         the seek operation.
  *
+ * @note  Serialize seek, reset, reload, and close on the same handle.
+ *        UINT64_MAX is reserved in asynchronous mode.
+ *        Synchronous seeks return the driver status. Asynchronous driver failures return ESP_GMF_ERR_FAIL.
+ *        Only an esp_gmf_task_run() failure during async seek blocks seek, reset, and reload until close/open.
+ *
  * @param[in]  handle         GMF I/O handle
  * @param[in]  seek_byte_pos  Byte position to seek to
  *
  * @return
- *       - ESP_GMF_ERR_OK           On success
- *       - ESP_GMF_ERR_INVALID_ARG  Invalid argument
- *       - ESP_GMF_ERR_NOT_SUPPORT  Not support
- *       - Others                   Indicating failure
+ *       - ESP_GMF_ERR_OK             On success
+ *       - ESP_GMF_ERR_INVALID_ARG    Invalid argument
+ *       - ESP_GMF_ERR_NOT_SUPPORT    Seek unsupported
+ *       - ESP_GMF_ERR_OUT_OF_RANGE   Position exceeds size, or UINT64_MAX in asynchronous mode
+ *       - ESP_GMF_ERR_TIMEOUT        Restarting the IO task timed out
+ *       - ESP_GMF_ERR_INVALID_STATE  Missing event group, unavailable IO task, or prior async seek task_run failure
+ *       - ESP_GMF_ERR_MEMORY_LACK    Failed to register the IO process job
+ *       - ESP_GMF_ERR_FAIL           Driver seek failed or the IO task stopped before seek completed
+ *       - Others                     Errors propagated by the synchronous driver or IO task setup
  */
 esp_gmf_err_t esp_gmf_io_seek(esp_gmf_io_handle_t handle, uint64_t seek_byte_pos);
 
@@ -462,11 +472,17 @@ esp_gmf_err_t esp_gmf_io_get_type(esp_gmf_io_handle_t handle, esp_gmf_io_type_t 
 /**
  * @brief  Reset IO will do reset the position and size, call the reset function if it is valid, then reset the task and reload IO process job
  *
+ * @note  Serialize seek, reset, reload, and close on the same handle.
+ *        See esp_gmf_io_seek() for recovery after an asynchronous seek failure.
+ *
  * @param[in]  handle  GMF I/O handle
  *
  * @return
- *       - ESP_GMF_ERR_OK           On success
- *       - ESP_GMF_ERR_INVALID_ARG  Invalid argument
+ *       - ESP_GMF_ERR_OK             On success
+ *       - ESP_GMF_ERR_INVALID_ARG    Invalid argument
+ *       - ESP_GMF_ERR_INVALID_STATE  Prior async seek task_run failure; close and open before reuse
+ *       - ESP_GMF_ERR_FAIL           Driver reset failed
+ *       - Others                     Driver reset error
  */
 esp_gmf_err_t esp_gmf_io_reset(esp_gmf_io_handle_t handle);
 
@@ -477,15 +493,20 @@ esp_gmf_err_t esp_gmf_io_reset(esp_gmf_io_handle_t handle);
  *         If the IO has an io_process task, this function will reset the done_write (EOF) flag of data_bus and rerun the task
  *
  * @note  This function should be called after the current IO operation (e.g., reading the resource) has finished.
+ *        Serialize seek, reset, reload, and close on the same handle.
+ *        See esp_gmf_io_seek() for recovery after an asynchronous seek failure.
  *
  * @param[in]  handle  GMF I/O handle
  * @param[in]  uri     Pointer to the URI string
  *
  * @return
- *       - ESP_GMF_ERR_OK           On success
- *       - ESP_GMF_ERR_INVALID_ARG  Invalid argument
- *       - ESP_GMF_ERR_NOT_SUPPORT  Not support
- *       - Others                   Indicating failure
+ *       - ESP_GMF_ERR_OK             On success
+ *       - ESP_GMF_ERR_INVALID_ARG    Invalid argument
+ *       - ESP_GMF_ERR_NOT_SUPPORT    Reload unsupported
+ *       - ESP_GMF_ERR_INVALID_STATE  IO task unavailable, or close/open required after async seek task_run failure
+ *       - ESP_GMF_ERR_TIMEOUT        Restarting the IO task timed out
+ *       - ESP_GMF_ERR_FAIL           Driver reload failed
+ *       - Others                     Driver reload or IO task run error
  */
 esp_gmf_err_t esp_gmf_io_reload(esp_gmf_io_handle_t handle, const char *uri);
 

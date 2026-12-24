@@ -749,3 +749,52 @@ TEST_CASE("[interface]:test_player_state_api_matrix", "[player][interface]")
     TEST_ASSERT_TRUE(pt_stop_and_wait(c));
     pt_fixture_cleanup_slot(0);
 }
+
+TEST_CASE("set_seek_timeout - NULL and out-of-range rejected, valid values accepted", "[player][interface]")
+{
+    esp_player_handle_t player = NULL;
+    CREATE_TEST_PLAYER(player);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG, esp_player_set_seek_timeout(NULL, 5000));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_timeout(player, 1000));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_timeout(player, 20000));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_timeout(player, 120000));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG, esp_player_set_seek_timeout(player, 999));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG, esp_player_set_seek_timeout(player, 120001));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_timeout(player, 0));
+    DESTROY_TEST_PLAYER(player);
+}
+
+TEST_CASE("set_seek_mode - invalid values rejected", "[player][interface]")
+{
+    esp_player_handle_t player = NULL;
+    CREATE_TEST_PLAYER(player);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG, esp_player_set_seek_mode(NULL, ESP_PLAYER_SEEK_MODE_FAST));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG, esp_player_set_seek_mode(player, (esp_player_seek_mode_t)2));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_mode(player, ESP_PLAYER_SEEK_MODE_FAST));
+    DESTROY_TEST_PLAYER(player);
+}
+
+TEST_CASE("set_seek_timeout/mode - playing and paused reject, stop allows reconfigure", "[player][interface]")
+{
+    char m4a[TEST_PATH_MAX_LEN] = {0};
+    if (!pt_get_first_file(TEST_FILE_AUDIO_PATH, ".m4a", m4a, sizeof(m4a))) {
+        TEST_IGNORE_MESSAGE("No .m4a file found, skip");
+    }
+
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, pt_fixture_create_audio(0, 44100, 16, 2));
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, m4a));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_timeout(c->player, 20000));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_mode(c->player, ESP_PLAYER_SEEK_MODE_FAST));
+    TEST_ASSERT_TRUE(pt_run_and_wait_played(c));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_NOT_SUPPORT, esp_player_set_seek_timeout(c->player, 5000));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_NOT_SUPPORT, esp_player_set_seek_mode(c->player, ESP_PLAYER_SEEK_MODE_ACCURATE));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_pause(c->player));
+    TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_PAUSED, PT_TIMEOUT_PLAY_MS));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_NOT_SUPPORT, esp_player_set_seek_timeout(c->player, 5000));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_NOT_SUPPORT, esp_player_set_seek_mode(c->player, ESP_PLAYER_SEEK_MODE_ACCURATE));
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_timeout(c->player, 5000));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_mode(c->player, ESP_PLAYER_SEEK_MODE_ACCURATE));
+    pt_fixture_cleanup_slot(0);
+}

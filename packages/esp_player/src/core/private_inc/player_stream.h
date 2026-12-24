@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <stdatomic.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/event_groups.h"
@@ -176,6 +178,19 @@ typedef enum {
     ESP_PLAYER_INPUT_OPEN_FAILED,  /*!< Input IO open latched as failed; stops reopen retries within one prepare */
 } esp_player_input_state_t;
 
+/**
+ * @brief  Per-handle seek bookmark, wait budget, mode, and in-flight flags
+ */
+typedef struct {
+    uint64_t                start_pos_ms;    /*!< Next-run start position; cleared at bring-up */
+    uint32_t                bookmark_gen;    /*!< Newest accepted seek generation */
+    uint32_t                timeout_ms;      /*!< Decoder seek-done wait budget in milliseconds */
+    esp_player_seek_mode_t  mode;            /*!< Requested seek accuracy; default ACCURATE */
+    bool                    fast_effective;  /*!< Atomic: FAST ctrl applied on current MP4 video */
+    bool                    in_progress;     /*!< Atomic: seek in flight */
+    portMUX_TYPE            lock;            /*!< Sync seek start/finish with worker error ownership */
+} player_seek_ctx_t;
+
 typedef struct esp_player_stream {
     /* Protect */
     SemaphoreHandle_t   lock;           /*!< API mutex: cmd enqueue & short sections; release before blocking sync wait. */
@@ -199,34 +214,32 @@ typedef struct esp_player_stream {
     esp_gmf_pool_handle_t      io_pool;       /*!< Input IO pool handle */
     esp_gmf_pipeline_handle_t  extractor;     /*!< Extractor pipeline; av_mask == AV */
 #if CONFIG_ESP_PLAYER_ENABLE_AUDIO
-    esp_audio_simple_dec_cfg_t  dec_cfg;             /*!< Decoder cfg; dec_cfg.heap player-owned when set */
-#endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO */
-    esp_player_dec_frame_mode_t  dec_frame_mode;     /*!< Decoder frame mode */
-    char                        *frame_url;          /*!< Active fill/block URL; owned by player */
-    uint64_t                     start_pos_ms;       /*!< Start position of the next run; cleared at bring-up */
-    uint32_t                     seek_bookmark_gen;  /*!< Generation of the newest accepted seek; matched against
-                                                          cmd->seek_gen to discard superseded seeks */
-    int32_t                      loop_count;         /*!< Remaining repeat count (0, N>0, or -1 infinite) */
-    player_audio_side_t         *audio_side;         /*!< Audio track side (lazy alloc) */
-    player_video_side_t         *video_side;         /*!< Video track side (lazy alloc) */
-    player_sync_handle_t         sync_handle;        /*!< PTS / sync logic (reused across runs) */
-    player_buffer_ctrl_t        *buffer_ctrl;        /*!< Optional network rebuffer ctrl */
-    player_id3_ctx_t             id3;                /*!< ID3 parsing state and cached tags (MP3 only) */
+    esp_audio_simple_dec_cfg_t  dec_cfg;          /*!< Decoder cfg; dec_cfg.heap player-owned when set */
+#endif                                            /* CONFIG_ESP_PLAYER_ENABLE_AUDIO */
+    esp_player_dec_frame_mode_t  dec_frame_mode;  /*!< Decoder frame mode */
+    char                        *frame_url;       /*!< Active fill/block URL; owned by player */
+    player_seek_ctx_t            seek;            /*!< Seek bookmark, budget, mode, and in-flight flags */
+    int32_t                      loop_count;      /*!< Remaining repeat count (0, N>0, or -1 infinite) */
+    player_audio_side_t         *audio_side;      /*!< Audio track side (lazy alloc) */
+    player_video_side_t         *video_side;      /*!< Video track side (lazy alloc) */
+    player_sync_handle_t         sync_handle;     /*!< PTS / sync logic (reused across runs) */
+    player_buffer_ctrl_t        *buffer_ctrl;     /*!< Optional network rebuffer ctrl */
+    player_id3_ctx_t             id3;             /*!< ID3 parsing state and cached tags (MP3 only) */
 
     /* Private (pipeline slots & flags) */
     uint8_t                   av_mask;                      /*!< Audio/Video mask */
+    uint8_t                   submit_eos_mask;              /*!< FILL/BLOCK tracks that accepted EOS in this run */
     player_pipe_state_t       pipe_state[PLAYER_PIPE_MAX];  /*!< Per-pipeline lifecycle state */
     uint16_t                  pipe_gen[PLAYER_PIPE_MAX];    /*!< Per-pipeline instance generation; matched against
                                                                  cmd->pipe_gen to discard stale async events */
     bool                      is_stop;                      /*!< Stop requested (internal) */
-    bool                      is_seeking;                   /*!< Seek in flight */
     bool                      run_failed;                   /*!< Latched when a run ends in terminal ERROR (for run_to_end) */
     uint32_t                  submit_inflight;              /*!< Active esp_player_submit_frame calls */
     esp_player_input_state_t  input_state;                  /*!< Input IO open state */
 
     /* Private (FSM) */
-    esp_player_state_t         main_state;    /*!< High-level player state */
-    esp_player_error_source_t  error_source;  /*!< Active fault; cleared on prepare or partial-error survival */
+    esp_player_state_t                  main_state;    /*!< High-level player state */
+    _Atomic  esp_player_error_source_t  error_source;  /*!< Active fault; cleared on prepare or partial-error survival */
 } esp_player_stream_t;
 
 /** @brief  Signature of the pipeline factory accepted by `player_create_pipeline_if_expected`. */
@@ -331,9 +344,7 @@ void player_sync_pipe_state_from_task(esp_player_stream_t *stream,
 void player_raise_error_source(esp_player_stream_t *stream,
                                esp_player_error_source_t error_source,
                                const char *reason);
-bool player_seek_wait_decoder_done(esp_player_stream_t *stream, uint32_t seek_done_bits,
-                                   uint32_t wait_bit, esp_player_error_source_t error_source,
-                                   const char *reason);
+
 esp_player_err_t player_run_pipeline_with_timeout(esp_player_stream_t *stream,
                                                   esp_gmf_task_handle_t task,
                                                   uint32_t timeout_ms,
@@ -343,6 +354,18 @@ esp_player_err_t player_run_pipeline_with_timeout(esp_player_stream_t *stream,
 esp_player_err_t player_create_pipeline_if_expected(esp_player_stream_t *stream,
                                                     player_pipeline_factory_t func,
                                                     player_pipe_id_t pipe_id, bool is_audio);
+
+static inline bool player_seek_in_progress(const esp_player_stream_t *stream)
+{
+    return stream && __atomic_load_n(&stream->seek.in_progress, __ATOMIC_ACQUIRE);
+}
+
+static inline void player_seek_set_in_progress(esp_player_stream_t *stream, bool in_progress)
+{
+    if (stream) {
+        __atomic_store_n(&stream->seek.in_progress, in_progress, __ATOMIC_RELEASE);
+    }
+}
 
 static inline player_pipe_state_t player_pipe_get_state(const esp_player_stream_t *stream, player_pipe_id_t id)
 {

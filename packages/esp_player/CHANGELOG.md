@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.2.1
+
+### Features
+
+- Added `esp_player_set_seek_timeout()` and `esp_player_set_seek_mode()` (`ACCURATE` / `FAST`), with non-terminal `ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT`
+
+### Bug Fixes
+
+- Fixed per-track EOS handling, zero-length frame rejection, and in-flight submit draining in `FILL`/`BLOCK` modes
+- Fixed AUDIO-master PCM rendering on backward/unset PTS and seek-to-EOS extractor handling
+- Fixed seek and resume hangs when playback ends before command handling
+- Reported persistent audio render write failures in invalid state instead of silently dropping PCM
+
 ## v1.2.0~1
 
 ### Changes

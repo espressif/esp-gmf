@@ -121,7 +121,7 @@ esp_player_err_t esp_player_deinit(esp_player_handle_t handle);
  *        in STOPPED, FINISHED, or ERROR to switch mode.
  *        fill:/// and block:/// support ESP_PLAYER_MASK_AV (set frame->track_type per
  *        submit; configure tracks with esp_player_set_track_info() before run).
- *        Prefer one producer thread per stream for AV.
+ *        Serialize submissions on each track as required by esp_player_submit_frame().
  *
  * @param[in]  handle  Player handle
  * @param[in]  mask    ESP_PLAYER_MASK_AUDIO, ESP_PLAYER_MASK_VIDEO, or ESP_PLAYER_MASK_AV
@@ -218,7 +218,8 @@ esp_player_err_t esp_player_set_av_mask(esp_player_handle_t handle, uint8_t mask
  *        Bare fill:/// / block:/// — set track metadata with esp_player_set_track_info()
  *        before run (see esp_player_advance.h). With ESP_PLAYER_MASK_AV, call it once for
  *        AUDIO and once for VIDEO, and set frame->track_type on each esp_player_submit_frame().
- *        BLOCK AV allows concurrent submit_frame from audio and video threads.
+ *        In FILL and BLOCK modes, audio and video may be submitted concurrently.
+ *        Serialize calls to esp_player_submit_frame() on each track.
  *        Codec and query params may also be taken from the URL, or from esp_player_set_dec_cfg().
  *
  *        - fill:///test.pcm?sr=16000&ch=1&bits=16       — FILL, raw 16-bit mono PCM
@@ -420,6 +421,17 @@ esp_player_err_t esp_player_stop(esp_player_handle_t handle);
  * @note  time_ms is target presentation time in milliseconds.
  *        PREPARING/PLAYING/PAUSED: accepts the seek command and repositions active pipelines;
  *        emits ESP_PLAYER_EVENT_SEEK_DONE on completion or ESP_PLAYER_EVENT_ERROR on failure.
+ *        Decoder completion wait uses the per-handle budget from
+ *        esp_player_set_seek_timeout() (default 5000 ms). The budget starts only when
+ *        the player begins waiting for decoder seek-done bits; pause, extractor locate,
+ *        and pipeline rebuild are outside that budget. A pure wait timeout emits
+ *        ESP_PLAYER_EVENT_ERROR with payload ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT,
+ *        does not emit SEEK_DONE, does not enter ERROR, and keeps the pre-seek
+ *        PLAYING or PAUSED state. Applications must not treat that event as a
+ *        requirement to rebuild or end the session. esp_player_stop() cancels an
+ *        in-flight seek wait without SEEK_DONE or ERROR. Pipeline restart or locate
+ *        failure reports ERROR. A single-track decoder or renderer fault may keep
+ *        the surviving track playing instead of ending the session.
  *        IDLE (after a source is set) / STOPPED / FINISHED / ERROR: bookmarks start
  *        position via start_pos / sync PTS and emits ESP_PLAYER_EVENT_SEEK_DONE.
  *        Not supported for fill/block virtual URLs.

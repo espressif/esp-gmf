@@ -376,7 +376,7 @@ void player_ports_buffer_note_source_eos(esp_player_stream_t *stream)
 
 bool player_ports_buffer_gate_wait(esp_player_stream_t *stream, bool is_audio_path)
 {
-    if (stream == NULL || stream->is_seeking || stream->is_stop) {
+    if (stream == NULL || player_seek_in_progress(stream) || stream->is_stop) {
         return true;
     }
     player_ports_buffer_gate_try_enter(stream, is_audio_path);

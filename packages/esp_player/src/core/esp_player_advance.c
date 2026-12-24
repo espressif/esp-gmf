@@ -5,6 +5,7 @@
  * See LICENSE file for details.
  */
 
+#include <inttypes.h>
 #include <stdlib.h>
 
 #include "esp_player_advance.h"
@@ -119,6 +120,10 @@ esp_player_err_t esp_player_submit_frame(esp_player_handle_t handle, esp_player_
         ESP_LOGE(ESP_PLAYER_TAG, "Failed to submit frame. state: %d", stream->main_state);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
+    if (!frame->eos && frame->data_len == 0) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Invalid argument, non-EOS frame has zero length");
+        return ESP_PLAYER_ERR_INVALID_ARG;
+    }
     __atomic_add_fetch(&stream->submit_inflight, 1, __ATOMIC_SEQ_CST);
     if (!player_can_submit_frame(stream)) {
         if (__atomic_sub_fetch(&stream->submit_inflight, 1, __ATOMIC_SEQ_CST) == 0) {
@@ -175,6 +180,52 @@ esp_player_err_t esp_player_set_buffer_config(esp_player_handle_t handle, const 
     esp_player_err_t ret = player_set_buffer_config_impl(stream, config);
     PLAYER_STREAM_UNLOCK(stream);
     return ret;
+}
+
+esp_player_err_t esp_player_set_seek_timeout(esp_player_handle_t handle, uint32_t timeout_ms)
+{
+    if (handle == NULL) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Invalid argument, handle: %p", handle);
+        return ESP_PLAYER_ERR_INVALID_ARG;
+    }
+    if (timeout_ms != 0
+        && (timeout_ms < PLAYER_SEEK_TIMEOUT_MS_MIN || timeout_ms > PLAYER_SEEK_TIMEOUT_MS_MAX)) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Invalid seek timeout: %" PRIu32 " (valid range: [%u, %u] or 0)",
+                 timeout_ms, (unsigned)PLAYER_SEEK_TIMEOUT_MS_MIN, (unsigned)PLAYER_SEEK_TIMEOUT_MS_MAX);
+        return ESP_PLAYER_ERR_INVALID_ARG;
+    }
+    esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
+    if (!is_state_allowed_for_operation(stream)) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Failed to set seek timeout. state: %d", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
+        return ESP_PLAYER_ERR_NOT_SUPPORT;
+    }
+    stream->seek.timeout_ms = (timeout_ms == 0) ? PLAYER_DEFAULT_SEEK_TIMEOUT_MS : timeout_ms;
+    PLAYER_STREAM_UNLOCK(stream);
+    return ESP_PLAYER_ERR_OK;
+}
+
+esp_player_err_t esp_player_set_seek_mode(esp_player_handle_t handle, esp_player_seek_mode_t mode)
+{
+    if (handle == NULL) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Invalid argument, handle: %p", handle);
+        return ESP_PLAYER_ERR_INVALID_ARG;
+    }
+    if (mode != ESP_PLAYER_SEEK_MODE_ACCURATE && mode != ESP_PLAYER_SEEK_MODE_FAST) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Invalid seek mode: %d", (int)mode);
+        return ESP_PLAYER_ERR_INVALID_ARG;
+    }
+    esp_player_stream_t *stream = (esp_player_stream_t *)handle;
+    PLAYER_STREAM_LOCK(stream);
+    if (!is_state_allowed_for_operation(stream)) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Failed to set seek mode. state: %d", stream->main_state);
+        PLAYER_STREAM_UNLOCK(stream);
+        return ESP_PLAYER_ERR_NOT_SUPPORT;
+    }
+    stream->seek.mode = mode;
+    PLAYER_STREAM_UNLOCK(stream);
+    return ESP_PLAYER_ERR_OK;
 }
 
 esp_player_err_t esp_player_enable_id3_parse(esp_player_handle_t handle, bool enable)

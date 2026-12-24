@@ -123,6 +123,8 @@ esp_player_err_t player_prepare_frame_queues(esp_player_stream_t *stream)
     if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_EXTRACTOR) {
         return ESP_PLAYER_ERR_OK;
     }
+    /* Clear the previous run's EOS before either queue is reopened for writes. */
+    __atomic_store_n(&stream->submit_eos_mask, 0, __ATOMIC_SEQ_CST);
     if ((stream->av_mask & ESP_PLAYER_MASK_AUDIO) && stream->audio_side
         && queues_init(stream, ESP_PLAYER_TRACK_TYPE_AUDIO) != ESP_PLAYER_ERR_OK) {
         player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER, "audio frame queue");
@@ -275,8 +277,8 @@ esp_player_err_t player_create_extractor_pipeline(esp_player_stream_t *stream)
         }
         esp_gmf_pipeline_reset(stream->extractor);
     }
-    player_extractor_set_start_pos(player_extractor_el(stream), stream->start_pos_ms);
-    stream->start_pos_ms = 0;
+    player_extractor_set_start_pos(player_extractor_el(stream), stream->seek.start_pos_ms);
+    stream->seek.start_pos_ms = 0;
     esp_gmf_task_handle_t ext_task = player_pipeline_task(stream->extractor);
     return player_run_pipeline_with_timeout(stream, ext_task, TASK_TIMEOUT_MS, stream->extractor, ESP_PLAYER_ERROR_SOURCE_EXTRACTOR);
 }

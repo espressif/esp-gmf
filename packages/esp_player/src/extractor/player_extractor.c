@@ -64,6 +64,7 @@ typedef struct {
     bool                    is_notify_info;         /*!< Is notify info */
     uint8_t                 eos_mask;               /*!< EOS mask */
     uint8_t                 wait_for_output_count;  /*!< Consecutive reads refused by a full output pool */
+    bool                    seek_eos;               /*!< Last seek returned EOS; cursor was not moved */
     uint64_t                last_pts;               /*!< Last PTS (ms) */
     uint32_t                raw_sample_rate;        /*!< RAW PCM sample rate (Hz); 0 = not a raw source */
     uint8_t                 raw_channels;           /*!< RAW PCM channel count */
@@ -106,7 +107,7 @@ static bool player_extractor_should_hold_for_audio(esp_player_extractor_t *extra
         return false;
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)cfg->in_ctx;
-    if (stream->is_seeking || stream->is_stop) {
+    if (player_seek_in_progress(stream) || stream->is_stop) {
         return false;
     }
     if (stream->buffer_ctrl != NULL
@@ -168,6 +169,42 @@ static void player_extractor_reconcile_id3_parser(esp_player_extractor_t *extrac
     }
 }
 
+static esp_gmf_job_err_t player_extractor_apply_fast_seek(esp_player_extractor_t *extractor,
+                                                          esp_gmf_element_handle_t self)
+{
+    esp_extractor_config_t *cfg = (esp_extractor_config_t *)OBJ_GET_CFG(self);
+    if (cfg == NULL || cfg->in_ctx == NULL) {
+        return ESP_GMF_JOB_ERR_OK;
+    }
+    esp_player_stream_t *stream = (esp_player_stream_t *)cfg->in_ctx;
+    if (stream->seek.mode != ESP_PLAYER_SEEK_MODE_FAST || extractor->video_selected_idx < 0) {
+        return ESP_GMF_JOB_ERR_OK;
+    }
+    esp_extractor_type_t extractor_type = ESP_EXTRACTOR_TYPE_NONE;
+    esp_extractor_err_t type_ret = esp_extractor_get_extractor_type(extractor->extractor_handle, &extractor_type);
+    if (type_ret != ESP_EXTRACTOR_ERR_OK) {
+        ESP_LOGE(TAG, "Get extractor type failed, ret: %d", type_ret);
+        return ESP_GMF_JOB_ERR_FAIL;
+    }
+    if (extractor_type != ESP_EXTRACTOR_TYPE_MP4) {
+        return ESP_GMF_JOB_ERR_OK;
+    }
+    bool no_accurate_seek = true;
+    esp_extractor_err_t ctrl_ret = esp_extractor_ctrl(extractor->extractor_handle,
+                                                      ESP_EXTRACTOR_CTRL_TYPE_SET_NO_ACCURATE_SEEK,
+                                                      &no_accurate_seek, sizeof(no_accurate_seek));
+    if (ctrl_ret == ESP_EXTRACTOR_ERR_OK) {
+        __atomic_store_n(&stream->seek.fast_effective, true, __ATOMIC_RELEASE);
+        return ESP_GMF_JOB_ERR_OK;
+    }
+    if (ctrl_ret == ESP_EXTRACTOR_ERR_NOT_SUPPORTED) {
+        ESP_LOGW(TAG, "FAST seek control is not supported, keep accurate seek");
+        return ESP_GMF_JOB_ERR_OK;
+    }
+    ESP_LOGE(TAG, "Set NO_ACCURATE_SEEK failed, ret: %d", ctrl_ret);
+    return ESP_GMF_JOB_ERR_FAIL;
+}
+
 static void player_extractor_finalize_id3(esp_gmf_element_handle_t self)
 {
     esp_extractor_config_t *cfg = (esp_extractor_config_t *)OBJ_GET_CFG(self);
@@ -195,8 +232,12 @@ static esp_gmf_job_err_t player_extractor_open(esp_gmf_element_handle_t self, vo
         return ESP_GMF_JOB_ERR_FAIL;
     }
     extractor->is_parsed = false;
+    extractor->seek_eos = false;
     extractor->audio_current_idx = extractor->audio_selected_idx = -1;
     extractor->video_current_idx = extractor->video_selected_idx = -1;
+    if (cfg != NULL && cfg->in_ctx != NULL) {
+        __atomic_store_n(&((esp_player_stream_t *)cfg->in_ctx)->seek.fast_effective, false, __ATOMIC_RELEASE);
+    }
     bool frame_across_pes = true;
     esp_extractor_err_t ctrl_ret = esp_extractor_ctrl(extractor->extractor_handle,
                                                       ESP_EXTRACTOR_CTRL_TYPE_SET_FRAME_ACROSS_PES,
@@ -322,6 +363,9 @@ static esp_gmf_job_err_t player_extractor_process(esp_gmf_element_handle_t self,
             extractor->video_selected_idx = extractor->video_current_idx = 0;
             extractor->eos_mask |= ESP_EXTRACT_MASK_VIDEO;
         }
+        if (player_extractor_apply_fast_seek(extractor, self) != ESP_GMF_JOB_ERR_OK) {
+            return ESP_GMF_JOB_ERR_FAIL;
+        }
         extractor->is_parsed = true;
         player_extractor_finalize_id3(self);
         uint64_t seek_pos_ms = extractor->seek_pos_ms;
@@ -391,7 +435,11 @@ static esp_gmf_job_err_t player_extractor_process(esp_gmf_element_handle_t self,
 
     // read frame
     esp_extractor_frame_info_t frame_info = {0};
-    extractor_ret = esp_extractor_read_frame(extractor->extractor_handle, &frame_info);
+    if (extractor->seek_eos) {
+        extractor_ret = ESP_EXTRACTOR_ERR_EOS;
+    } else {
+        extractor_ret = esp_extractor_read_frame(extractor->extractor_handle, &frame_info);
+    }
     if (extractor_ret == ESP_EXTRACTOR_ERR_ABORTED) {
         ESP_LOGD(TAG, "Extractor is aborted, line: %d", __LINE__);
         return ESP_GMF_JOB_ERR_ABORT;
@@ -624,6 +672,11 @@ esp_gmf_err_t player_extractor_seek(esp_gmf_element_handle_t handle, uint64_t ti
     /* The live demuxer has taken the decision, accepted or rejected, so there is nothing left
      * for the next open to replay. */
     extractor->seek_pos_ms = 0;
+    /* Out-of-range audio seek returns EOS without moving the demux cursor. */
+    extractor->seek_eos = (extractor_ret == ESP_EXTRACTOR_ERR_EOS);
+    if (extractor->seek_eos) {
+        return ESP_GMF_ERR_OK;
+    }
     if (extractor_ret != ESP_EXTRACTOR_ERR_OK) {
         ESP_LOGE(TAG, "Seek to %" PRIu64 " ms error, ret: %d", time_pos, extractor_ret);
         return ESP_GMF_ERR_FAIL;
