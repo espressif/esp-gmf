@@ -29,6 +29,7 @@ typedef struct msg_q_t {
    int              filled;
    bool             quit;
    bool             reset;
+   bool             aborted;
    volatile int     user;
 } msg_q_t;
 
@@ -40,7 +41,9 @@ static inline void inc_user(msg_q_t *q)
 static inline void dec_user(msg_q_t *q)
 {
     q->user--;
-    pthread_cond_broadcast(&(q->data_cond));
+    if (q->user == 0 && (q->quit || q->reset || q->aborted)) {
+        pthread_cond_broadcast(&(q->data_cond));
+    }
 }
 
 msg_q_handle_t msg_q_create_by_name(const char *name, int msg_number, int msg_size)
@@ -117,13 +120,13 @@ int msg_q_send(msg_q_handle_t q, void *msg, int size)
         return -1;
     }
     pthread_mutex_lock(&(q->data_mutex));
-    while (q->quit == false && q->filled >= q->number && q->reset == false) {
+    while (q->quit == false && q->filled >= q->number && q->reset == false && q->aborted == false) {
         inc_user(q);
         pthread_cond_wait(&(q->data_cond), &(q->data_mutex));
         dec_user(q);
     }
     /* Do not clear reset here; wakeup/reset owns that flag. */
-    if (q->quit == false && q->reset == false) {
+    if (q->quit == false && q->reset == false && q->aborted == false) {
         int idx = (q->cur + q->filled) % q->number;
         memcpy(q->data[idx], msg, size);
         q->filled++;
@@ -144,7 +147,7 @@ int msg_q_recv(msg_q_handle_t q, void *msg, int size, bool no_wait)
         return -1;
     }
     pthread_mutex_lock(&(q->data_mutex));
-    while (q->quit == false && q->filled == 0 && q->reset == false) {
+    while (q->quit == false && q->filled == 0 && q->reset == false && q->aborted == false) {
         if (no_wait) {
             pthread_mutex_unlock(&(q->data_mutex));
             return 1;
@@ -153,7 +156,7 @@ int msg_q_recv(msg_q_handle_t q, void *msg, int size, bool no_wait)
         ret = pthread_cond_wait(&(q->data_cond), &(q->data_mutex));
         dec_user(q);
     }
-    if (q->quit == false && q->reset == false) {
+    if (q->quit == false && q->reset == false && q->aborted == false) {
         memcpy(msg, q->data[q->cur], size);
         q->filled--;
         q->cur++;
@@ -195,16 +198,17 @@ int msg_q_reset(msg_q_handle_t q)
     return 0;
 }
 
-int msg_q_wakeup(msg_q_handle_t q)
+int msg_q_set_abort(msg_q_handle_t q, bool abort)
 {
     VERIFY_Q(q);
     pthread_mutex_lock(&(q->data_mutex));
-    q->reset = true;
-    pthread_cond_broadcast(&(q->data_cond));
-    while (q->user > 0) {
-        pthread_cond_wait(&(q->data_cond), &(q->data_mutex));
+    q->aborted = abort;
+    if (abort) {
+        pthread_cond_broadcast(&(q->data_cond));
+        while (q->user > 0) {
+            pthread_cond_wait(&(q->data_cond), &(q->data_mutex));
+        }
     }
-    q->reset = false;
     pthread_mutex_unlock(&(q->data_mutex));
     return 0;
 }

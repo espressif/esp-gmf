@@ -228,6 +228,31 @@ TEST_CASE("Auto AV capture dynamic enable for dual path", "[esp_capture]")
     TEST_ESP_OK(auto_av_path_dynamic_enable_test(1000, true));
 }
 
+TEST_CASE("Auto AV sync follow audio dynamic enable", "[esp_capture]")
+{
+    TEST_ESP_OK(auto_av_sync_dynamic_enable_test(600, true));
+}
+
+TEST_CASE("Rapid start stop race test", "[esp_capture]")
+{
+    TEST_ESP_OK(rapid_start_stop_race_test(11));
+}
+
+TEST_CASE("msg_q multi consumer livelock test", "[esp_capture]")
+{
+    TEST_ESP_OK(msg_q_multi_consumer_test(1000));
+}
+
+TEST_CASE("Non-PCM fake audio src PTS test", "[esp_capture]")
+{
+    TEST_ESP_OK(non_pcm_fake_aud_pts_test(400));
+}
+
+TEST_CASE("Sink cache pending 500ms no data loss", "[esp_capture]")
+{
+    TEST_ESP_OK(sink_cache_pending_test(500, true));
+}
+
 TEST_CASE("Manual AV capture for one path", "[esp_capture]")
 {
     TEST_ESP_OK(manual_av_path_test(1000, false));
@@ -377,6 +402,8 @@ void app_main(void)
     // Test for av both auto dynamic enable
     CAPTURE_TEST(auto_av_path_dynamic_enable_test, 5000, false);
     CAPTURE_TEST(auto_av_path_dynamic_enable_test, 5000, true);
+    CAPTURE_TEST(auto_av_sync_dynamic_enable_test, 600, true);
+    CAPTURE_TEST(sink_cache_pending_test, 500, true);
 
     // Test for av both manual mode
     CAPTURE_TEST(manual_av_path_test, 5000, false);

@@ -69,6 +69,7 @@ struct capture_path_t {
     struct capture_t            *parent;
     uint8_t                      path_type;
     esp_capture_sink_cfg_t       sink_cfg;
+    esp_capture_sink_cache_cfg_t cache_cfg;
     atomic_ushort                stat;
     // For audio path
     share_q_handle_t             audio_share_q;
@@ -245,6 +246,21 @@ const esp_capture_sink_cfg_t *capture_path_get_sink_cfg(capture_path_handle_t pa
     return &path->sink_cfg;
 }
 
+const esp_capture_sink_cache_cfg_t *capture_path_get_cache_cfg(capture_path_handle_t path)
+{
+    return &path->cache_cfg;
+}
+
+static inline uint32_t get_sink_audio_q_num(const capture_path_t *path)
+{
+    return path->cache_cfg.audio_q_num ? path->cache_cfg.audio_q_num : CAPTURE_STREAM_Q_NUM;
+}
+
+static inline uint32_t get_sink_video_q_num(const capture_path_t *path)
+{
+    return path->cache_cfg.video_q_num ? path->cache_cfg.video_q_num : CAPTURE_STREAM_Q_NUM;
+}
+
 uint8_t capture_path_get_path_type(capture_path_handle_t path)
 {
     return path->path_type;
@@ -278,7 +294,7 @@ static esp_capture_err_t prepare_audio_share_queue(capture_path_t *path)
         // When muxer enable it need share queue port 1, so at least create 2
         share_q_cfg_t cfg = {
             .user_count = muxer_q ? 2 : user_count,
-            .q_count = 5,
+            .q_count = get_sink_audio_q_num(path),
             .item_size = sizeof(esp_capture_stream_frame_t),
             .get_frame_data = audio_sink_get_q_data_ptr,
             .release_frame = audio_sink_release_frame,
@@ -294,14 +310,14 @@ static esp_capture_err_t prepare_audio_share_queue(capture_path_t *path)
     if (path->audio_q) {
         share_q_set_external(path->audio_share_q, CAPTURE_SHARED_BY_USER, path->audio_q);
         bool enable = !IS_AUDIO_STREAM_DISABLED(path->stat) && IS_ENABLED(path->stat);
-        share_q_enable(path->audio_share_q, CAPTURE_SHARED_BY_USER, enable);
+        share_q_enable(path->audio_share_q, CAPTURE_SHARED_BY_USER, enable, true);
     }
     if (muxer_q) {
         bool muxer_enable = capture_muxer_stream_prepared(path->muxer, ESP_CAPTURE_STREAM_TYPE_AUDIO);
         share_q_set_external(path->audio_share_q, CAPTURE_SHARED_BY_MUXER, muxer_q);
         // Muxer queue is shared by audio and video have user release callback
         share_q_set_user_release(path->audio_share_q, CAPTURE_SHARED_BY_MUXER, muxer_sink_release_frame, path);
-        share_q_enable(path->audio_share_q, CAPTURE_SHARED_BY_MUXER, muxer_enable && IS_ENABLED(path->stat));
+        share_q_enable(path->audio_share_q, CAPTURE_SHARED_BY_MUXER, muxer_enable && IS_ENABLED(path->stat), false);
     }
     return ESP_CAPTURE_ERR_OK;
 }
@@ -323,7 +339,7 @@ static esp_capture_err_t prepare_video_share_queue(capture_path_t *path)
         // When muxer enable it need share queue port 1, so at least create 2
         share_q_cfg_t cfg = {
             .user_count = muxer_q ? 2 : user_count,
-            .q_count = 5,
+            .q_count = get_sink_video_q_num(path),
             .item_size = sizeof(esp_capture_stream_frame_t),
             .get_frame_data = video_sink_get_q_data_ptr,
             .release_frame = video_sink_release_frame,
@@ -339,14 +355,14 @@ static esp_capture_err_t prepare_video_share_queue(capture_path_t *path)
     if (path->video_q) {
         share_q_set_external(path->video_share_q, CAPTURE_SHARED_BY_USER, path->video_q);
         bool enable = !IS_VIDEO_STREAM_DISABLED(path->stat) && IS_ENABLED(path->stat);
-        share_q_enable(path->video_share_q, CAPTURE_SHARED_BY_USER, enable);
+        share_q_enable(path->video_share_q, CAPTURE_SHARED_BY_USER, enable, true);
     }
     if (muxer_q) {
         bool muxer_enable = capture_muxer_stream_prepared(path->muxer, ESP_CAPTURE_STREAM_TYPE_VIDEO);
         share_q_set_external(path->video_share_q, CAPTURE_SHARED_BY_MUXER, muxer_q);
         // Muxer queue is shared by audio and video have user release callback
         share_q_set_user_release(path->video_share_q, CAPTURE_SHARED_BY_MUXER, muxer_sink_release_frame, path);
-        share_q_enable(path->video_share_q, CAPTURE_SHARED_BY_MUXER, muxer_enable && IS_ENABLED(path->stat));
+        share_q_enable(path->video_share_q, CAPTURE_SHARED_BY_MUXER, muxer_enable && IS_ENABLED(path->stat), false);
     }
     return ESP_CAPTURE_ERR_OK;
 }
@@ -354,7 +370,7 @@ static esp_capture_err_t prepare_video_share_queue(capture_path_t *path)
 static esp_capture_err_t prepare_audio_path(capture_path_t *path)
 {
     if (!IS_AUDIO_STREAM_DISABLED(path->stat) && path->audio_q == NULL) {
-        path->audio_q = msg_q_create(CAPTURE_STREAM_Q_NUM, sizeof(esp_capture_stream_frame_t));
+        path->audio_q = msg_q_create(get_sink_audio_q_num(path), sizeof(esp_capture_stream_frame_t));
         if (path->audio_q == NULL) {
             ESP_LOGE(TAG, "Failed to create audio q");
             return ESP_CAPTURE_ERR_NO_MEM;
@@ -366,9 +382,9 @@ static esp_capture_err_t prepare_audio_path(capture_path_t *path)
 static esp_capture_err_t prepare_video_path(capture_path_t *path)
 {
     if (!IS_VIDEO_STREAM_DISABLED(path->stat) && path->video_q == NULL) {
-        path->video_q = msg_q_create(CAPTURE_STREAM_Q_NUM, sizeof(esp_capture_stream_frame_t));
+        path->video_q = msg_q_create(get_sink_video_q_num(path), sizeof(esp_capture_stream_frame_t));
         if (path->video_q == NULL) {
-            ESP_LOGE(TAG, "Failed to create audio q");
+            ESP_LOGE(TAG, "Failed to create video q");
             return ESP_CAPTURE_ERR_NO_MEM;
         }
     }
@@ -410,8 +426,14 @@ static void enable_muxer_share_q(capture_path_t *path, esp_capture_stream_type_t
     if (enable) {
         bool prepared = capture_muxer_stream_prepared(path->muxer, stream_type);
         enable = enable && prepared;
+        if (enable) {
+            share_q_set_external(share_q, CAPTURE_SHARED_BY_MUXER, capture_muxer_get_muxer_q(path->muxer));
+        }
     }
-    share_q_enable(share_q, CAPTURE_SHARED_BY_MUXER, enable);
+    share_q_enable(share_q, CAPTURE_SHARED_BY_MUXER, enable, false);
+    if (!enable) {
+        share_q_set_external(share_q, CAPTURE_SHARED_BY_MUXER, NULL);
+    }
 }
 
 static void enable_muxer_input(capture_path_t *path, bool enable)
@@ -468,10 +490,10 @@ static void release_path(capture_path_t *path)
 static esp_capture_err_t stop_path(capture_path_t *path)
 {
     if (path->video_share_q) {
-        share_q_enable(path->video_share_q, CAPTURE_SHARED_BY_USER, false);
+        share_q_enable(path->video_share_q, CAPTURE_SHARED_BY_USER, false, true);
     }
     if (path->audio_share_q) {
-        share_q_enable(path->audio_share_q, CAPTURE_SHARED_BY_USER, false);
+        share_q_enable(path->audio_share_q, CAPTURE_SHARED_BY_USER, false, true);
     }
     return ESP_CAPTURE_ERR_OK;
 }
@@ -1092,6 +1114,60 @@ esp_capture_err_t esp_capture_sink_enable(esp_capture_sink_handle_t h, esp_captu
     return ret;
 }
 
+esp_capture_err_t esp_capture_sink_set_cache(esp_capture_sink_handle_t h, esp_capture_sink_cache_cfg_t *cache_cfg)
+{
+    capture_path_t *path = (capture_path_t *)h;
+    if (path == NULL || path->parent == NULL || cache_cfg == NULL) {
+        return ESP_CAPTURE_ERR_INVALID_ARG;
+    }
+    uint32_t aud_q = cache_cfg->audio_q_num ? cache_cfg->audio_q_num : CAPTURE_STREAM_Q_NUM;
+    uint32_t vid_q = cache_cfg->video_q_num ? cache_cfg->video_q_num : CAPTURE_STREAM_Q_NUM;
+    // share_q tracks ring indices as uint8_t, and a ring of size 1 is always full
+    if (aud_q < 2 || vid_q < 2 || (uint64_t)aud_q + vid_q > UINT8_MAX) {
+        ESP_LOGE(TAG, "Sink queue depth must be 0 (default) or >= 2 with combined depth <= %u", (unsigned)UINT8_MAX);
+        return ESP_CAPTURE_ERR_INVALID_ARG;
+    }
+    capture_t *capture = path->parent;
+    esp_capture_err_t ret = ESP_CAPTURE_ERR_OK;
+    capture_mutex_lock(capture->api_lock, CAPTURE_MAX_LOCK_TIME);
+    do {
+        if (capture->started) {
+            ESP_LOGE(TAG, "Not support set sink cache after started");
+            ret = ESP_CAPTURE_ERR_INVALID_STATE;
+            break;
+        }
+        bool has_audio = (capture->cfg.audio_path && path->sink_cfg.audio_info.format_id != ESP_CAPTURE_FMT_ID_NONE);
+        bool has_video = (capture->cfg.video_path && path->sink_cfg.video_info.format_id != ESP_CAPTURE_FMT_ID_NONE);
+        if (has_audio) {
+            esp_capture_path_mngr_if_t *audio_path = &capture->cfg.audio_path->base;
+            ret = audio_path->set(audio_path, path->path_type, ESP_CAPTURE_PATH_SET_TYPE_CACHE_SIZE,
+                                  &cache_cfg->audio_cache_size, sizeof(uint32_t));
+            if (ret != ESP_CAPTURE_ERR_OK) {
+                break;
+            }
+        }
+        if (has_video) {
+            esp_capture_path_mngr_if_t *video_path = &capture->cfg.video_path->base;
+            ret = video_path->set(video_path, path->path_type, ESP_CAPTURE_PATH_SET_TYPE_CACHE_SIZE,
+                                  &cache_cfg->video_cache_size, sizeof(uint32_t));
+            if (ret != ESP_CAPTURE_ERR_OK) {
+                if (has_audio) {
+                    esp_capture_path_mngr_if_t *audio_path = &capture->cfg.audio_path->base;
+                    audio_path->set(audio_path, path->path_type, ESP_CAPTURE_PATH_SET_TYPE_CACHE_SIZE,
+                                    &path->cache_cfg.audio_cache_size, sizeof(uint32_t));
+                }
+                break;
+            }
+        }
+        path->cache_cfg = *cache_cfg;
+        if (path->muxer) {
+            capture_muxer_reset_cache(path->muxer);
+        }
+    } while (0);
+    capture_mutex_unlock(capture->api_lock);
+    return ret;
+}
+
 esp_capture_err_t esp_capture_sink_disable_stream(esp_capture_sink_handle_t h, esp_capture_stream_type_t stream_type)
 {
     capture_path_t *path = (capture_path_t *)h;
@@ -1177,7 +1253,7 @@ esp_capture_err_t esp_capture_start(esp_capture_handle_t h)
     } else {
         ret = (video_ret != ESP_CAPTURE_ERR_OK) ? video_ret : audio_ret;
     }
-    if (capture->sync_handle) {
+    if (ret == ESP_CAPTURE_ERR_OK && capture->sync_handle) {
         esp_capture_sync_on(capture->sync_handle);
     }
     if (ret == ESP_CAPTURE_ERR_OK && capture->event_cb) {

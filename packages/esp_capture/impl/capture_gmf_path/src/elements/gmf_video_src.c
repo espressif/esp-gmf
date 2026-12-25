@@ -103,6 +103,14 @@ static esp_gmf_job_err_t video_src_el_open(esp_gmf_element_handle_t self, void *
         esp_gmf_info_video_t vid_info = video_src->vid_info;
         esp_gmf_element_notify_vid_info(self, &vid_info);
         video_src->frame_reached = false;
+        // TODO, video start in middle should sync with current time
+        if (video_src->sync_handle && video_src->vid_info.fps) {
+            uint32_t cur_pts = 0;
+            esp_capture_sync_get_current(video_src->sync_handle, &cur_pts);
+            video_src->video_frames = (uint32_t)((uint64_t)(cur_pts) * video_src->vid_info.fps / 1000);
+        } else {
+            video_src->video_frames = 0;
+        }
     } while (0);
     if (job_ret != ESP_GMF_JOB_ERR_OK) {
         video_src_el_close(self, para);

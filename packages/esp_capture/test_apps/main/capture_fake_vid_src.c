@@ -144,7 +144,7 @@ static esp_capture_err_t fake_vid_src_negotiate_caps(esp_capture_video_src_if_t 
         // TODO here just return for yuv422
         *out_caps = *in_cap;
         out_caps->format_id = ESP_CAPTURE_FMT_ID_RGB565;
-        src->vid_info = *in_cap;
+        src->vid_info = *out_caps;
         src->nego_ok = true;
         return ESP_CAPTURE_ERR_OK;
     }

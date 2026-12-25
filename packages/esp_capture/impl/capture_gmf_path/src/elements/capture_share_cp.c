@@ -179,7 +179,7 @@ esp_gmf_err_t capture_share_copy_el_enable(esp_gmf_element_handle_t self, uint8_
     if (cp == NULL || cp->share_q == NULL) {
         return ESP_GMF_ERR_INVALID_ARG;
     }
-    share_q_enable(cp->share_q, port, enable);
+    share_q_enable(cp->share_q, port, enable, true);
     return ESP_GMF_ERR_OK;
 }
 

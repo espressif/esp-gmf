@@ -5,6 +5,7 @@
  * See LICENSE file for details.
  */
 
+#include <stdatomic.h>
 #include <string.h>
 #include "esp_log.h"
 #include "esp_gmf_info.h"
@@ -40,8 +41,8 @@ typedef struct {
     uint32_t                    audio_frames;
     uint32_t                    audio_frame_size;
     capture_event_grp_handle_t  event_group;
-    uint8_t                     aborted;
-    uint8_t                     fetching_audio : 1;
+    atomic_bool                 aborted;
+    atomic_bool                 fetching_audio;
     uint8_t                     is_open        : 1;
     uint8_t                     frame_reached  : 1;
     uint8_t                     sync_read      : 1;
@@ -52,7 +53,7 @@ static esp_gmf_err_io_t audio_src_acquire(void *handle, esp_gmf_payload_t *load,
     audio_src_t *audio_src = (audio_src_t *)handle;
     if (audio_src->audio_info_q) {
         uint8_t *data = NULL;
-        if (audio_src->aborted) {
+        if (atomic_load(&audio_src->aborted)) {
             return ESP_GMF_IO_ABORT;
         }
         int ret = msg_q_recv(audio_src->audio_info_q, &data, sizeof(uint8_t *), wait_ticks == 0);
@@ -98,29 +99,18 @@ static uint32_t calc_audio_pts(audio_src_t *audio_src, uint32_t frames)
 
 static esp_capture_err_t audio_src_fetch_frame(audio_src_t *audio_src)
 {
-    if (audio_src->aborted) {
+    if (atomic_load(&audio_src->aborted)) {
         return ESP_CAPTURE_ERR_INVALID_STATE;
     }
     int frame_size = sizeof(esp_capture_stream_frame_t) + audio_src->audio_frame_size;
     void *data = NULL;
     if (esp_gmf_data_queue_acquire_write(audio_src->audio_src_q, &data, frame_size, ESP_GMF_DATA_QUEUE_WAIT_FOREVER) != 0 ||
         data == NULL) {
-        if (audio_src->aborted) {
+        if (atomic_load(&audio_src->aborted)) {
             return ESP_CAPTURE_ERR_INVALID_STATE;
         }
         ESP_LOGE(TAG, "Failed to get buffer from audio src queue");
         return ESP_CAPTURE_ERR_INTERNAL;
-    }
-    if (audio_src->frame_reached == false) {
-        CAPTURE_PERF_MON(0, "Audio Src Frame Reached", {});
-        if (audio_src->sync_handle) {
-            uint32_t cur_pts = 0;
-            esp_capture_sync_get_current(audio_src->sync_handle, &cur_pts);
-            if (cur_pts > CAPTURE_SYNC_TOLERANCE) {
-                audio_src->base_pts = cur_pts;
-            }
-        }
-        audio_src->frame_reached = true;
     }
     esp_capture_stream_frame_t *frame = (esp_capture_stream_frame_t *)data;
     frame->stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO;
@@ -128,6 +118,23 @@ static esp_capture_err_t audio_src_fetch_frame(audio_src_t *audio_src)
     frame->size = audio_src->audio_frame_size;
     int ret = audio_src->audio_src_if->read_frame(audio_src->audio_src_if, frame);
     if (ret == ESP_CAPTURE_ERR_OK) {
+        if (audio_src->frame_reached == false) {
+            CAPTURE_PERF_MON(0, "Audio Src Frame Reached", {});
+            audio_src->audio_frames = 0;
+            audio_src->base_pts = 0;
+            if (audio_src->sync_handle) {
+                uint32_t cur_pts = 0;
+                esp_capture_sync_get_current(audio_src->sync_handle, &cur_pts);
+                if (cur_pts > CAPTURE_SYNC_TOLERANCE) {
+                    if (audio_src->src_format_id == ESP_CAPTURE_FMT_ID_PCM) {
+                        audio_src->base_pts = cur_pts;
+                    } else if (cur_pts > frame->pts && (cur_pts - frame->pts) > CAPTURE_SYNC_TOLERANCE) {
+                        audio_src->base_pts = cur_pts - frame->pts;
+                    }
+                }
+            }
+            audio_src->frame_reached = true;
+        }
         if (audio_src->src_format_id == ESP_CAPTURE_FMT_ID_PCM) {
             frame->pts = calc_audio_pts(audio_src, audio_src->audio_frames) + audio_src->base_pts;
         } else {
@@ -135,7 +142,7 @@ static esp_capture_err_t audio_src_fetch_frame(audio_src_t *audio_src)
         }
     } else {
         esp_gmf_data_queue_release_write(audio_src->audio_src_q, 0);
-        if (audio_src->aborted) {
+        if (atomic_load(&audio_src->aborted)) {
             return ESP_CAPTURE_ERR_INVALID_STATE;
         }
         if (ret == ESP_CAPTURE_ERR_TIMEOUT) {
@@ -154,11 +161,15 @@ static esp_capture_err_t audio_src_fetch_frame(audio_src_t *audio_src)
             }
         }
     }
+    if (atomic_load(&audio_src->aborted) || (!audio_src->sync_read && !atomic_load(&audio_src->fetching_audio))) {
+        esp_gmf_data_queue_release_write(audio_src->audio_src_q, 0);
+        return ESP_CAPTURE_ERR_INVALID_STATE;
+    }
     esp_gmf_data_queue_release_write(audio_src->audio_src_q, frame_size);
     uint8_t *audio_data_info = (uint8_t *)data;
     ret = msg_q_send(audio_src->audio_info_q, &audio_data_info, sizeof(uint8_t *));
     if (ret != 0) {
-        return ESP_CAPTURE_ERR_INTERNAL;
+        return atomic_load(&audio_src->aborted) ? ESP_CAPTURE_ERR_INVALID_STATE : ESP_CAPTURE_ERR_INTERNAL;
     }
     audio_src->audio_frames++;
     return ESP_CAPTURE_ERR_OK;
@@ -169,13 +180,13 @@ static void audio_src_thread(void *arg)
     audio_src_t *audio_src = (audio_src_t *)arg;
     ESP_LOGI(TAG, "Start to fetch audio src data now");
     bool err_exit = false;
-    while (audio_src->fetching_audio && !audio_src->aborted) {
+    while (atomic_load(&audio_src->fetching_audio) && !atomic_load(&audio_src->aborted)) {
         esp_capture_err_t ret = audio_src_fetch_frame(audio_src);
         if (ret == ESP_CAPTURE_ERR_TIMEOUT) {
             continue;
         }
         if (ret != ESP_CAPTURE_ERR_OK) {
-            if (audio_src->aborted || ret == ESP_CAPTURE_ERR_INVALID_STATE) {
+            if (atomic_load(&audio_src->aborted) || ret == ESP_CAPTURE_ERR_INVALID_STATE) {
                 break;
             }
             err_exit = true;
@@ -185,9 +196,11 @@ static void audio_src_thread(void *arg)
     audio_src->audio_frames = 0;
     if (err_exit) {
         if (audio_src->audio_info_q) {
-            msg_q_wakeup(audio_src->audio_info_q);
+            msg_q_set_abort(audio_src->audio_info_q, true);
         }
-        esp_gmf_data_queue_wakeup(audio_src->audio_src_q);
+        if (audio_src->audio_src_q) {
+            esp_gmf_data_queue_wakeup(audio_src->audio_src_q);
+        }
     }
     ESP_LOGI(TAG, "Audio src thread exited");
     capture_event_group_set_bits(audio_src->event_group, EVENT_GROUP_AUDIO_SRC_EXITED);
@@ -241,6 +254,10 @@ static esp_gmf_job_err_t audio_src_el_open(esp_gmf_audio_element_handle_t self, 
             job_ret = ESP_GMF_JOB_ERR_FAIL;
             break;
         }
+        if (atomic_load(&audio_src->aborted)) {
+            job_ret = ESP_GMF_JOB_ERR_ABORT;
+            break;
+        }
         int ret = 0;
         CAPTURE_PERF_MON(0, "Audio Src Start", {ret = audio_src->audio_src_if->start(audio_src->audio_src_if);
         });
@@ -249,16 +266,21 @@ static esp_gmf_job_err_t audio_src_el_open(esp_gmf_audio_element_handle_t self, 
             job_ret = ESP_GMF_JOB_ERR_FAIL;
             break;
         }
+        if (atomic_load(&audio_src->aborted)) {
+            job_ret = ESP_GMF_JOB_ERR_ABORT;
+            break;
+        }
         audio_src->frame_reached = false;
-        audio_src->aborted = false;
+        audio_src->base_pts = 0;
+        audio_src->audio_frames = 0;
         if (audio_src->sync_read) {
-            audio_src->fetching_audio = false;
+            atomic_store(&audio_src->fetching_audio, false);
         } else {
-            audio_src->fetching_audio = true;
+            atomic_store(&audio_src->fetching_audio, true);
             capture_thread_handle_t handle;
             capture_event_group_create(&audio_src->event_group);
             if (audio_src->event_group == NULL) {
-                audio_src->fetching_audio = false;
+                atomic_store(&audio_src->fetching_audio, false);
                 ESP_LOGE(TAG, "Failed to create audio src event group");
                 job_ret = ESP_GMF_JOB_ERR_FAIL;
                 break;
@@ -266,7 +288,7 @@ static esp_gmf_job_err_t audio_src_el_open(esp_gmf_audio_element_handle_t self, 
             ret = capture_thread_create_from_scheduler(&handle, "AUD_SRC", audio_src_thread, audio_src);
             if (ret != 0) {
                 // The thread never started, so close must not wait for it.
-                audio_src->fetching_audio = false;
+                atomic_store(&audio_src->fetching_audio, false);
                 ESP_LOGE(TAG, "Failed to create audio src thread");
                 job_ret = ESP_GMF_JOB_ERR_FAIL;
                 break;
@@ -290,7 +312,7 @@ static esp_gmf_job_err_t audio_src_el_process(esp_gmf_audio_element_handle_t sel
     esp_gmf_payload_t *out_load = NULL;
 
     if (audio_src->sync_read) {
-        if (audio_src->aborted) {
+        if (atomic_load(&audio_src->aborted)) {
             return ESP_GMF_JOB_ERR_ABORT;
         }
         esp_capture_err_t fetch_ret = audio_src_fetch_frame(audio_src);
@@ -298,13 +320,15 @@ static esp_gmf_job_err_t audio_src_el_process(esp_gmf_audio_element_handle_t sel
             return ESP_GMF_JOB_ERR_CONTINUE;
         }
         if (fetch_ret != ESP_CAPTURE_ERR_OK) {
-            if (audio_src->aborted || fetch_ret == ESP_CAPTURE_ERR_INVALID_STATE) {
+            if (atomic_load(&audio_src->aborted) || fetch_ret == ESP_CAPTURE_ERR_INVALID_STATE) {
                 return ESP_GMF_JOB_ERR_ABORT;
             }
             if (audio_src->audio_info_q) {
-                msg_q_wakeup(audio_src->audio_info_q);
+                msg_q_set_abort(audio_src->audio_info_q, true);
             }
-            esp_gmf_data_queue_wakeup(audio_src->audio_src_q);
+            if (audio_src->audio_src_q) {
+                esp_gmf_data_queue_wakeup(audio_src->audio_src_q);
+            }
             return ESP_GMF_JOB_ERR_FAIL;
         }
     }
@@ -331,23 +355,39 @@ static esp_gmf_job_err_t audio_src_el_process(esp_gmf_audio_element_handle_t sel
     return ret;
 }
 
+static void audio_src_abort(audio_src_t *audio_src)
+{
+    if (!atomic_load(&audio_src->aborted)) {
+        atomic_store(&audio_src->aborted, true);
+        if (audio_src->audio_src_if && audio_src->audio_src_if->abort) {
+            audio_src->audio_src_if->abort(audio_src->audio_src_if);
+        }
+        if (audio_src->audio_info_q) {
+            msg_q_set_abort(audio_src->audio_info_q, true);
+        }
+        if (audio_src->audio_src_q) {
+            esp_gmf_data_queue_wakeup(audio_src->audio_src_q);
+        }
+    }
+}
+
 static esp_gmf_job_err_t audio_src_el_close(esp_gmf_audio_element_handle_t self, void *para)
 {
     audio_src_t *audio_src = (audio_src_t *)self;
     ESP_LOGI(TAG, "Closed, %p", self);
     esp_gmf_element_lock(self);
-    if (audio_src->audio_info_q) {
-        msg_q_wakeup(audio_src->audio_info_q);
-    }
-    if (audio_src->fetching_audio) {
-        audio_src->fetching_audio = false;
-        esp_gmf_data_queue_consume_all(audio_src->audio_src_q);
-        CAPTURE_CHECK_WAIT_EVENT_GROUP(audio_src->event_group, EVENT_GROUP_AUDIO_SRC_EXITED, 1000, "audio source exited");
-        capture_event_group_clr_bits(audio_src->event_group, EVENT_GROUP_AUDIO_SRC_EXITED);
-    } else if (audio_src->sync_read && audio_src->audio_src_q) {
-        esp_gmf_data_queue_consume_all(audio_src->audio_src_q);
+    audio_src_abort(audio_src);
+    if (atomic_load(&audio_src->fetching_audio)) {
+        atomic_store(&audio_src->fetching_audio, false);
+        esp_gmf_element_unlock(self);
+        if (audio_src->event_group) {
+            CAPTURE_CHECK_WAIT_EVENT_GROUP(audio_src->event_group, EVENT_GROUP_AUDIO_SRC_EXITED, 1000, "audio source exited");
+        }
+        esp_gmf_element_lock(self);
     }
     audio_src->audio_frames = 0;
+    audio_src->base_pts = 0;
+    audio_src->frame_reached = false;
     if (audio_src->audio_src_q) {
         esp_gmf_data_queue_t *q = audio_src->audio_src_q;
         audio_src->audio_src_q = NULL;
@@ -367,6 +407,7 @@ static esp_gmf_job_err_t audio_src_el_close(esp_gmf_audio_element_handle_t self,
         audio_src->audio_src_if->close(audio_src->audio_src_if);
         audio_src->is_open = false;
     }
+    atomic_store(&audio_src->aborted, false);
     esp_gmf_element_unlock(self);
     return ESP_GMF_JOB_ERR_OK;
 }
@@ -505,13 +546,7 @@ esp_gmf_err_t capture_audio_src_el_abort(esp_gmf_element_handle_t handle)
         esp_gmf_element_unlock(handle);
         return ESP_GMF_ERR_INVALID_STATE;
     }
-    audio_src->aborted = true;
-    if (audio_src->audio_info_q) {
-        msg_q_wakeup(audio_src->audio_info_q);
-    }
-    if (audio_src->audio_src_if->abort) {
-        audio_src->audio_src_if->abort(audio_src->audio_src_if);
-    }
+    audio_src_abort(audio_src);
     esp_gmf_element_unlock(handle);
     return ESP_GMF_ERR_OK;
 }

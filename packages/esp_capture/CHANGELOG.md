@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.2.1
+
+### Features
+
+- Added `esp_capture_sink_set_cache()` to configure per-sink audio/video queue depths and audio/video/muxer cache sizes before `esp_capture_start()` (muxer queue depth uses `audio_q_num + video_q_num`)
+
+### Bug Fixes
+
+- Fixed an async fast start/stop race and deadlock in `esp_capture_start()` / `esp_capture_stop()`: stopping while the audio source was opening could lose the abort flag, and closing could hold the element lock while waiting for the fetch thread to exit. Preserved abort state across `open()`/`start()`, used persistent `msg_q_set_abort()`, and released the lock while waiting for thread exit
+- Fixed a `msg_q` livelock with multiple blocking consumers: `dec_user()` previously broadcast on every wake-up, causing high-priority consumers to ping-pong and starve `IDLE` (`task_wdt`). Now broadcasts only when the last user leaves during quit/reset/abort
+- Fixed a `share_q` disable/receive race by applying persistent abort state in `share_q_enable()`
+- Fixed A/V sync PTS continuity on dynamic sink enable/disable and stop/restart: cleared stale sync state in `esp_capture_sync_off()`, guarded sync fields with a critical section, fixed timer wraparound math, reset audio `base_pts` on open/close while keeping non-PCM source PTS intact, and initialized video frame count from current sync time on open
+
 ## v1.2.0~1
 
 ### Changes

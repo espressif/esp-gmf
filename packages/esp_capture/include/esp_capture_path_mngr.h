@@ -58,6 +58,7 @@ typedef enum {
     ESP_CAPTURE_PATH_SET_TYPE_REGISTER_ELEMENT    = 6,  /*!< Set for register element into internal pool */
     ESP_CAPTURE_PATH_SET_TYPE_BUILD_PIPELINE      = 7,  /*!< Set for build pipeline */
     ESP_CAPTURE_PATH_SET_TYPE_AUDIO_SRC_SYNC_READ = 8,  /*!< Set audio source to read synchronously in process (no AUD_SRC task) */
+    ESP_CAPTURE_PATH_SET_TYPE_CACHE_SIZE          = 9,  /*!< Set output byte cache size (uint32_t) for audio or video path */
 } esp_capture_path_set_type_t;
 
 /**

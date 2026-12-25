@@ -70,15 +70,18 @@ int msg_q_recv(msg_q_handle_t q, void *msg, int size, bool no_wait);
 int msg_q_number(msg_q_handle_t q);
 
 /**
- * @brief  Wakeup message queue
+ * @brief  Set persistent abort state on a message queue.
+ *         When true, blocked callers wake up and new send/recv calls return immediately.
+ *         When false, normal blocking operations are re-enabled.
  *
- * @param[in]  q  Message queue handle
+ * @param[in]  q      Message queue handle
+ * @param[in]  abort  True to abort and wake waiters, false to clear abort state
  *
  * @return
  *       - 0   On success
  *       - -1  On failure
  */
-int msg_q_wakeup(msg_q_handle_t q);
+int msg_q_set_abort(msg_q_handle_t q, bool abort);
 
 /**
  * @brief  Destroy message queue

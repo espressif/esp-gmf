@@ -44,6 +44,16 @@ int auto_av_path_test(int timeout, bool dual);
 
 int auto_av_path_dynamic_enable_test(int timeout, bool dual);
 
+int auto_av_sync_dynamic_enable_test(int timeout, bool dual);
+
+int rapid_start_stop_race_test(int iterations);
+
+int msg_q_multi_consumer_test(int timeout_ms);
+
+int non_pcm_fake_aud_pts_test(int timeout_ms);
+
+int sink_cache_pending_test(int pending_ms, bool dual);
+
 int manual_av_path_test(int timeout, bool dual);
 
 int advance_av_path_test(int timeout, bool dual);

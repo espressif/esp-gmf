@@ -121,15 +121,17 @@ int share_q_recv_all(share_q_handle_t q, void *frame);
  * @note  Enabling or disabling can happen at any time. When disabled, input frames
  *        will not be inserted into the queue of the specified output index
  *
- * @param[in]  q       Shared queue handle
- * @param[in]  index   Output index
- * @param[in]  enable  Enable or disable
+ * @param[in]  q            Shared queue handle
+ * @param[in]  index        Output index
+ * @param[in]  enable       Enable or disable
+ * @param[in]  allow_abort  If true, persistently abort the output msg_q on disable
+ *                          (set false when the external msg_q is shared with another share_q)
  *
  * @return
  *       - 0   On success
  *       - -1  Invalid input arguments
  */
-int share_q_enable(share_q_handle_t q, uint8_t index, bool enable);
+int share_q_enable(share_q_handle_t q, uint8_t index, bool enable, bool allow_abort);
 
 /**
  * @brief  Enable or disable shared queue output once by index

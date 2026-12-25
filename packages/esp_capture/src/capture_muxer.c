@@ -304,7 +304,9 @@ static esp_capture_err_t prepare_muxer_stream(capture_muxer_path_t *muxer_path)
         ESP_LOGE(TAG, "Fail to open muxer");
         return ret;
     }
-    muxer_path->muxer_cache_size = calc_muxer_cache_size(sink_cfg);
+    const esp_capture_sink_cache_cfg_t *cache_cfg = capture_path_get_cache_cfg(muxer_path->path);
+    muxer_path->muxer_cache_size = (cache_cfg && cache_cfg->muxer_cache_size) ?
+                                   cache_cfg->muxer_cache_size : calc_muxer_cache_size(sink_cfg);
     muxer_path->audio_stream_idx = -1;
     muxer_path->video_stream_idx = -1;
     esp_capture_muxer_mask_t muxer_mask = muxer_path->muxer_cfg.muxer_mask;
@@ -352,7 +354,10 @@ esp_capture_err_t capture_muxer_prepare(capture_muxer_path_handle_t muxer_path)
     }
     // Allocate queue to receive audio and video data
     if (muxer_path->muxer_q == NULL) {
-        muxer_path->muxer_q = msg_q_create(MUXER_DEFAULT_Q_NUM, sizeof(esp_capture_stream_frame_t));
+        const esp_capture_sink_cache_cfg_t *cache_cfg = capture_path_get_cache_cfg(muxer_path->path);
+        uint32_t aud_q = (cache_cfg && cache_cfg->audio_q_num) ? cache_cfg->audio_q_num : (MUXER_DEFAULT_Q_NUM / 2);
+        uint32_t vid_q = (cache_cfg && cache_cfg->video_q_num) ? cache_cfg->video_q_num : (MUXER_DEFAULT_Q_NUM / 2);
+        muxer_path->muxer_q = msg_q_create(aud_q + vid_q, sizeof(esp_capture_stream_frame_t));
         if (muxer_path->muxer_q == NULL) {
             ESP_LOGE(TAG, "Failed to create muxer q");
             return ESP_CAPTURE_ERR_NO_MEM;
@@ -484,7 +489,7 @@ esp_capture_err_t capture_muxer_stop(capture_muxer_path_handle_t muxer_path)
         muxer_flush_msg(muxer_path);
         muxer_path->muxing = false;
     }
-    // Close muxer
+    // Close muxer (keep muxer_q/muxer_data_q until reset_cache or close to avoid UAF during dynamic stop)
     if (muxer_path->muxer) {
         esp_muxer_close(muxer_path->muxer);
         muxer_path->muxer = NULL;
@@ -494,19 +499,26 @@ esp_capture_err_t capture_muxer_stop(capture_muxer_path_handle_t muxer_path)
     return ESP_CAPTURE_ERR_OK;
 }
 
-esp_capture_err_t capture_muxer_close(capture_muxer_path_handle_t muxer_path)
+void capture_muxer_reset_cache(capture_muxer_path_handle_t muxer_path)
 {
-    muxer_path->started = false;
-    capture_muxer_stop(muxer_path);
+    if (muxer_path == NULL) {
+        return;
+    }
     if (muxer_path->muxer_q) {
         msg_q_destroy(muxer_path->muxer_q);
         muxer_path->muxer_q = NULL;
     }
-    // Start to destroy queue
     if (muxer_path->muxer_data_q) {
         esp_gmf_data_queue_destroy(muxer_path->muxer_data_q);
         muxer_path->muxer_data_q = NULL;
     }
+}
+
+esp_capture_err_t capture_muxer_close(capture_muxer_path_handle_t muxer_path)
+{
+    muxer_path->started = false;
+    capture_muxer_stop(muxer_path);
+    capture_muxer_reset_cache(muxer_path);
     if (muxer_path->event_grp) {
         capture_event_group_destroy(muxer_path->event_grp);
         muxer_path->event_grp = NULL;
