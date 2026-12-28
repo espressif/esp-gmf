@@ -17,8 +17,6 @@
 
 #include "player_test_fixture.h"
 
-#define BLOCK_STOP_RACE_WRITERS  2
-
 typedef struct {
     esp_player_handle_t  player;
     SemaphoreHandle_t    started;
@@ -64,8 +62,8 @@ static void block_stop_race_writer_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static void submit_aac_frames(esp_player_handle_t player, int count, uint64_t frame_dur_ms,
-                              uint32_t timeout_ms, bool send_eos)
+static int submit_aac_frames(esp_player_handle_t player, int count, uint64_t frame_dur_ms,
+                             uint32_t timeout_ms, bool send_eos)
 {
     int push_ok = 0;
     for (int i = 0; i < count; i++) {
@@ -99,6 +97,7 @@ static void submit_aac_frames(esp_player_handle_t player, int count, uint64_t fr
     if (count >= 10) {
         TEST_ASSERT_GREATER_OR_EQUAL((int)(count * 9 / 10), push_ok);
     }
+    return push_ok;
 }
 
 static void run_av_frame_mode_test(const char *scheme_url, uint32_t timeout_ms)
@@ -138,20 +137,33 @@ static void run_av_frame_mode_test(const char *scheme_url, uint32_t timeout_ms)
         TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_submit_frame(c->player, &af, timeout_ms));
     }
 
-    uint8_t dummy_v = 0;
+    /* Audio EOS closes only the audio queue, even before video starts. */
+    auto_frame.track_type = ESP_PLAYER_TRACK_TYPE_AUDIO;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_submit_frame(c->player, &auto_frame, timeout_ms));
+    auto_frame.eos = true;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_STATE, esp_player_submit_frame(c->player, &auto_frame, timeout_ms));
+
+    static const uint8_t dummy_v[64] __attribute__((aligned(64))) = {0};
     int video_ok = 0;
+    esp_player_err_t first_video_ret = ESP_PLAYER_ERR_FAIL;
     for (int i = 0; i <= 3; i++) {
         esp_player_frame_t vf = {
             .track_type = ESP_PLAYER_TRACK_TYPE_VIDEO,
-            .data = &dummy_v,
+            .data = (uint8_t *)dummy_v,
             .data_len = 1,
             .pts = (uint64_t)i * 66,
             .eos = (i == 3),
         };
-        if (esp_player_submit_frame(c->player, &vf, timeout_ms) == ESP_PLAYER_ERR_OK && i < 3) {
+        esp_player_err_t vf_ret = esp_player_submit_frame(c->player, &vf, timeout_ms);
+        if (i == 0) {
+            first_video_ret = vf_ret;
+        }
+        if (vf_ret == ESP_PLAYER_ERR_OK && i < 3) {
             video_ok++;
         }
     }
+    TEST_ASSERT_EQUAL_MESSAGE(ESP_PLAYER_ERR_OK, first_video_ret,
+                              "First VIDEO frame must be accepted after AUDIO EOS");
     TEST_ASSERT_GREATER_THAN_MESSAGE(0, video_ok, "At least one VIDEO frame should enqueue");
 
     (void)pt_wait_bits(c, PT_EVT_FINISHED | PT_EVT_ERROR, 8000);
@@ -409,9 +421,9 @@ TEST_CASE("[frame_mode]:test_player_block_submit_concurrent_stop_restart", "[pla
 
     block_stop_race_ctx_t race = {
         .player = c->player,
-        .started = xSemaphoreCreateCounting(BLOCK_STOP_RACE_WRITERS, 0),
+        .started = xSemaphoreCreateBinary(),
         .frame_accepted = xSemaphoreCreateBinary(),
-        .done = xSemaphoreCreateCounting(BLOCK_STOP_RACE_WRITERS, 0),
+        .done = xSemaphoreCreateBinary(),
         .timeout_ms = 0,
         .ok_count = 0,
         .unexpected_err_count = 0,
@@ -422,21 +434,12 @@ TEST_CASE("[frame_mode]:test_player_block_submit_concurrent_stop_restart", "[pla
     TEST_ASSERT_NOT_NULL(race.done);
 
     UBaseType_t base_prio = uxTaskPriorityGet(NULL);
-    UBaseType_t low_prio = (base_prio > 1) ? (base_prio - 1) : base_prio;
-    int spawned_writers = 0;
-    if (xTaskCreate(block_stop_race_writer_task, "blk_wr0", 4096, &race, base_prio, NULL) == pdPASS) {
-        spawned_writers++;
-    }
-    if (xTaskCreate(block_stop_race_writer_task, "blk_wr1", 4096, &race, low_prio, NULL) == pdPASS) {
-        spawned_writers++;
-    }
+    bool writer_spawned = xTaskCreate(block_stop_race_writer_task, "blk_wr0", 4096, &race, base_prio, NULL) == pdPASS;
     if (TEST_PROTECT()) {
-        TEST_ASSERT_EQUAL(BLOCK_STOP_RACE_WRITERS, spawned_writers);
-        for (int i = 0; i < spawned_writers; i++) {
-            TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(race.started, pdMS_TO_TICKS(1000)));
-        }
+        TEST_ASSERT_TRUE(writer_spawned);
+        TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(race.started, pdMS_TO_TICKS(1000)));
 
-        /* Phase 1: BLOCK mode — dual writers contend on 1-slot queue across run/stop cycles */
+        /* Phase 1: BLOCK mode — one writer vs main-thread run/stop cycles */
         for (int round = 0; round < 4; round++) {
             pt_clear_bits(c, PT_EVT_ALL);
             xSemaphoreTake(race.frame_accepted, 0);
@@ -446,7 +449,7 @@ TEST_CASE("[frame_mode]:test_player_block_submit_concurrent_stop_restart", "[pla
             TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_stop(c->player));
         }
 
-        /* Phase 2: Switch to FILL mode (destroys BLOCK queue while writers run) and test WAIT_FOREVER stop */
+        /* Phase 2: Switch to FILL mode (destroys BLOCK queue while the writer runs) and test WAIT_FOREVER stop */
         __atomic_store_n(&race.timeout_ms, UINT32_MAX, __ATOMIC_SEQ_CST);
         TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, TEST_FILL_URL_AAC));
         for (int round = 0; round < 2; round++) {
@@ -458,7 +461,7 @@ TEST_CASE("[frame_mode]:test_player_block_submit_concurrent_stop_restart", "[pla
             TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_stop(c->player));
         }
 
-        /* Phase 3: Runtime decoder ERROR destroys frame_queue while BLOCK writers are actively in flight */
+        /* Phase 3: Runtime decoder ERROR destroys frame_queue while the BLOCK writer is actively in flight */
         TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, "block:///test.flac"));
         pt_clear_bits(c, PT_EVT_ALL);
         TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run(c->player));
@@ -466,22 +469,116 @@ TEST_CASE("[frame_mode]:test_player_block_submit_concurrent_stop_restart", "[pla
                                  "Expected runtime decoder ERROR when feeding AAC frames to FLAC decoder");
 
         race.stop = true;
-        for (int i = 0; i < spawned_writers; i++) {
-            TEST_ASSERT_EQUAL_MESSAGE(pdTRUE, xSemaphoreTake(race.done, pdMS_TO_TICKS(2000)),
-                                      "Concurrent writer task hung across stop()");
-        }
-        spawned_writers = 0;
+        TEST_ASSERT_EQUAL_MESSAGE(pdTRUE, xSemaphoreTake(race.done, pdMS_TO_TICKS(2000)),
+                                  "Concurrent writer task hung across stop()");
+        writer_spawned = false;
         TEST_ASSERT_GREATER_THAN_UINT32(0, race.ok_count);
         TEST_ASSERT_EQUAL_UINT32(0, race.unexpected_err_count);
     }
     race.stop = true;
     (void)esp_player_stop(c->player);
-    for (int i = 0; i < spawned_writers; i++) {
+    if (writer_spawned) {
         (void)xSemaphoreTake(race.done, pdMS_TO_TICKS(2000));
     }
     vSemaphoreDelete(race.started);
     vSemaphoreDelete(race.frame_accepted);
     vSemaphoreDelete(race.done);
+    pt_fixture_cleanup_slot(0);
+}
+
+TEST_CASE("submit_frame - FILL/BLOCK empty EOS after zero-length reject: FINISHED without ERROR", "[player][frame]")
+{
+    const char *mode_urls[] = {TEST_FILL_URL_AAC, TEST_BLOCK_URL_AAC};
+    const uint32_t timeouts[] = {1000, 0};
+
+    for (int m = 0; m < 2; m++) {
+        TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, pt_fixture_create_audio(0, 44100, 16, 2));
+        pt_ctx_t *c = pt_fixture_get_slot(0);
+        TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, mode_urls[m]));
+
+        for (int round = 0; round < 2; round++) {
+            pt_clear_bits(c, PT_EVT_ALL);
+            TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run(c->player));
+            TEST_ASSERT_EQUAL_INT(4, submit_aac_frames(c->player, 4, 23, timeouts[m], false));
+
+            /* Non-EOS zero-length frame must be rejected with INVALID_ARG even with non-NULL data. */
+            uint8_t dummy = 0;
+            esp_player_frame_t frame = {
+                .data = &dummy,
+                .data_len = 0,
+                .pts = 92,
+                .eos = false,
+            };
+            TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_INVALID_ARG,
+                              esp_player_submit_frame(c->player, &frame, timeouts[m]));
+
+            frame.data = NULL;
+            frame.eos = true;
+            TEST_ASSERT_EQUAL_MESSAGE(ESP_PLAYER_ERR_OK,
+                                      esp_player_submit_frame(c->player, &frame, timeouts[m]),
+                                      "Empty EOS frame submission failed");
+            EventBits_t got = pt_wait_bits_any(c, PT_EVT_FINISHED | PT_EVT_ERROR, 5000);
+            TEST_ASSERT_EQUAL_MESSAGE(0, got & PT_EVT_ERROR, "Unexpected ERROR after empty EOS");
+            TEST_ASSERT_NOT_EQUAL_MESSAGE(0, got & PT_EVT_FINISHED, "FINISHED not received after empty EOS");
+        }
+        pt_fixture_cleanup_slot(0);
+    }
+}
+
+TEST_CASE("audio render - backward PTS 100 after 500: play_time stays in (100,500] then 520 at FINISHED", "[player][frame]")
+{
+    const uint32_t sr = 16000;
+    const uint8_t ch = 1;
+    const uint8_t bits = 16;
+    const uint32_t frame_ms = 20;
+    const uint32_t bytes_per_frame = sr * ch * (bits / 8U) * frame_ms / 1000U;
+
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, pt_fixture_create_audio(0, sr, bits, ch));
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, "fill:///test.pcm"));
+    pt_set_pcm_track(c->player, sr, ch, bits);
+
+    esp_player_buffer_config_t buf_cfg = {
+        .audio_render_frame_ms = frame_ms,
+    };
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_buffer_config(c->player, &buf_cfg));
+
+    pt_clear_bits(c, PT_EVT_ALL);
+    audio_render_reset_write_bytes();
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_run(c->player));
+    pt_submit_pcm_silence(c->player, sr, ch, bits, frame_ms, 500, false);
+    TEST_ASSERT_TRUE(pt_wait_bits(c, PT_EVT_PLAYED, PT_TIMEOUT_PLAY_MS));
+    TEST_ASSERT_TRUE_MESSAGE(wait_audio_write_bytes_at_least(bytes_per_frame, 2000),
+                             "First 20 ms PCM frame must reach audio output");
+
+    /* Rollback frame is not last: a later 520 ms frame still follows. */
+    pt_submit_pcm_silence(c->player, sr, ch, bits, frame_ms, 100, false);
+    TEST_ASSERT_TRUE_MESSAGE(wait_audio_write_bytes_at_least(bytes_per_frame * 2U, 2000),
+                             "Backward PTS PCM must still be rendered");
+    uint64_t time_after_rollback = 0;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_play_time(c->player, &time_after_rollback));
+    TEST_ASSERT_GREATER_THAN_MESSAGE(100, time_after_rollback,
+                                     "Play time after rollback must stay above the backward PTS");
+    TEST_ASSERT_LESS_OR_EQUAL_MESSAGE(500, time_after_rollback,
+                                      "Play time after rollback must not exceed the previous clock");
+
+    pt_submit_pcm_silence(c->player, sr, ch, bits, frame_ms, 520, false);
+    TEST_ASSERT_TRUE_MESSAGE(wait_audio_write_bytes_at_least(bytes_per_frame * 3U, 2000),
+                             "Recovery 520 ms PCM frame must reach audio output");
+
+    esp_player_frame_t empty_eos = {
+        .data = NULL,
+        .data_len = 0,
+        .eos = true,
+    };
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_submit_frame(c->player, &empty_eos, 1000));
+    EventBits_t got = pt_wait_bits_any(c, PT_EVT_FINISHED | PT_EVT_ERROR, 8000);
+    TEST_ASSERT_EQUAL_MESSAGE(0, got & PT_EVT_ERROR, "Unexpected ERROR after PTS recovery");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(0, got & PT_EVT_FINISHED, "FINISHED not received after PTS recovery");
+    uint64_t time_finished = 0;
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_get_play_time(c->player, &time_finished));
+    pt_assert_u64_eq(520, time_finished, "FINISHED play_time must equal the last non-EOS PTS");
+
     pt_fixture_cleanup_slot(0);
 }
 

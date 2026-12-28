@@ -38,7 +38,7 @@ esp_gmf_err_t _audio_decoder_pipe_event_handler(esp_gmf_event_pkt_t *event, void
                 break;
             case ESP_GMF_EVENT_STATE_STOPPED:
                 ESP_LOGD(TAG, "Audio decoder stopped");
-                if (stream->is_seeking) {
+                if (player_seek_in_progress(stream)) {
                     ESP_LOGD(TAG, "Audio decoder stopped seeking");
                     player_set_events(stream, _CTRL_PLAYER_DECODER_AUDIO_SEEK_DONE);
                 }
@@ -50,7 +50,7 @@ esp_gmf_err_t _audio_decoder_pipe_event_handler(esp_gmf_event_pkt_t *event, void
                 if (aud_db) {
                     esp_gmf_db_done_write(aud_db);
                 }
-                if (stream->is_seeking) {
+                if (player_seek_in_progress(stream)) {
                     ESP_LOGD(TAG, "Audio decoder finished seeking");
                     player_set_events(stream, _CTRL_PLAYER_DECODER_AUDIO_SEEK_DONE);
                 }

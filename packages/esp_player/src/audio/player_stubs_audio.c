@@ -88,28 +88,8 @@ static esp_player_err_t st_seek_create_render_if_expected(esp_player_stream_t *s
     return ESP_PLAYER_ERR_OK;
 }
 
-static bool st_seek_wait_decoder_done(esp_player_stream_t *stream, uint32_t seek_done_bits)
+static void st_seek_disable_flush(esp_gmf_element_handle_t render_el)
 {
-    (void)stream;
-    (void)seek_done_bits;
-    return false;
-}
-
-static bool st_decoder_expected_running(esp_player_stream_t *stream)
-{
-    (void)stream;
-    return false;
-}
-
-static void st_seek_paused_disable_flush(esp_player_stream_t *stream, esp_gmf_element_handle_t render_el)
-{
-    (void)stream;
-    (void)render_el;
-}
-
-static void st_seek_playing_disable_flush(esp_player_stream_t *stream, esp_gmf_element_handle_t render_el)
-{
-    (void)stream;
     (void)render_el;
 }
 
@@ -181,10 +161,7 @@ const player_st_path_ops_t *player_st_get_audio_ops(void)
         .seek_resume_or_create_decoder = st_seek_resume_or_create_decoder,
         .seek_create_render_if_expected = st_seek_create_render_if_expected,
         .seek_done_bit = st_seek_done_bit,
-        .seek_wait_decoder_done = st_seek_wait_decoder_done,
-        .decoder_expected_running = st_decoder_expected_running,
-        .seek_paused_disable_flush = st_seek_paused_disable_flush,
-        .seek_playing_disable_flush = st_seek_playing_disable_flush,
+        .seek_disable_flush = st_seek_disable_flush,
     };
     return &ops;
 }

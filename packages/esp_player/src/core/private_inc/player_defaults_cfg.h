@@ -68,6 +68,9 @@ extern "C" {
 #define ESP_PLAYER_DEFAULT_REBUFFER_ENTER_MS      (200U)
 #define ESP_PLAYER_DEFAULT_REBUFFER_RESUME_MS     (300U)
 #define ESP_PLAYER_DEFAULT_REBUFFER_GRACE_MS      (50U)
+#define PLAYER_DEFAULT_SEEK_TIMEOUT_MS            (5000U)
+#define PLAYER_SEEK_TIMEOUT_MS_MIN                (1000U)
+#define PLAYER_SEEK_TIMEOUT_MS_MAX                (120000U)
 
 #ifdef __cplusplus
 }

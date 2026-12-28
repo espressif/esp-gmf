@@ -15,7 +15,7 @@
 - **Audio codecs**: AAC, MP3, Vorbis, Opus, FLAC, AMR-NB/WB, G.711 A-law/μ-law, ALAC, ADPCM, SBC, LC3
 - **Video codecs**: H.264, MJPEG
 - **A/V synchronization**: system clock, audio master clock, video master clock, or none (freerun)
-- **Playback control**: play, pause, resume, stop, seek (milliseconds), playback speed
+- **Playback control**: play, pause, resume, stop, seek (milliseconds) with ACCURATE (default) or FAST mode and a per-instance decoder wait budget, playback speed
 - **Track selection**: enable or disable audio/video independently; enumerate and select tracks in multi-track containers
 - **Network buffering**: startup pre-buffering and runtime re-buffering based on queue watermarks
 - **Event notification**: synchronous callback or asynchronous event queue, covering playback state, buffering, errors, track info, and more
@@ -54,7 +54,7 @@ flowchart TB
 |--------|---------|
 | `esp_player.h` | Module init/deinit and core playback control |
 | `esp_player_types.h` | Types (events, error codes, track info, frame structures, etc.) |
-| `esp_player_advance.h` | Advanced: custom decoders, decoder sub-config (`esp_player_set_dec_cfg`), FILL/BLOCK track config (`esp_player_set_track_info`), frame submit, **per-handle GMF task / buffer overrides** (`esp_player_set_task_config` / `esp_player_set_buffer_config`) |
+| `esp_player_advance.h` | Advanced: custom decoders, decoder sub-config (`esp_player_set_dec_cfg`), FILL/BLOCK track config (`esp_player_set_track_info`), frame submit, **per-handle GMF task / buffer overrides** (`esp_player_set_task_config` / `esp_player_set_buffer_config`), seek wait budget (`esp_player_set_seek_timeout`) and seek mode (`esp_player_set_seek_mode`) |
 
 ### Lifecycle APIs
 
@@ -77,6 +77,8 @@ flowchart TB
 | `esp_player_resume(handle)` | Resume from pause |
 | `esp_player_stop(handle)` | Stop |
 | `esp_player_seek(handle, time_ms)` | Seek to a position (milliseconds) |
+| `esp_player_set_seek_timeout(handle, timeout_ms)` | Set the decoder seek-done wait budget; `0` restores 5000 ms; allowed range `[1000, 120000]` ms |
+| `esp_player_set_seek_mode(handle, mode)` | Set `ESP_PLAYER_SEEK_MODE_ACCURATE` (default) or `ESP_PLAYER_SEEK_MODE_FAST` |
 | `esp_player_set_speed(handle, speed)` | Set playback speed |
 | `esp_player_set_loop(handle, loop_count)` | Set repeat count (`0` = none, `N > 0` = repeat N times, `ESP_PLAYER_LOOP_INFINITE` = infinite) |
 
@@ -100,11 +102,11 @@ Register a synchronous callback with `esp_player_set_event_cb()`, or receive asy
 | `ESP_PLAYER_EVENT_PLAYED` | Playback started |
 | `ESP_PLAYER_EVENT_PAUSED` | Paused |
 | `ESP_PLAYER_EVENT_STOPPED` | Stopped |
-| `ESP_PLAYER_EVENT_SEEK_DONE` | Seek completed |
+| `ESP_PLAYER_EVENT_SEEK_DONE` | Seek completed; does not guarantee that the first video picture is already displayed |
 | `ESP_PLAYER_EVENT_FINISHED` | Playback finished |
 | `ESP_PLAYER_EVENT_BUFFERING` | Buffering |
 | `ESP_PLAYER_EVENT_BUFFERED` | Buffering done; playback resumed |
-| `ESP_PLAYER_EVENT_ERROR` | Playback error; `data` carries `esp_player_error_source_t` |
+| `ESP_PLAYER_EVENT_ERROR` | Playback error; `data` carries `esp_player_error_source_t`. `ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT` is non-terminal and does not require rebuilding the player |
 | `ESP_PLAYER_EVENT_TRACK_INFO_PARSED` | Track info parsed |
 | `ESP_PLAYER_EVENT_AUDIO_INFO_PARSED` | Audio info parsed |
 | `ESP_PLAYER_EVENT_VIDEO_INFO_PARSED` | Video info parsed |
@@ -143,6 +145,8 @@ set_av_mask → set_url("fill:///" or "block:///") → set_track_info(AUDIO and/
 - `fill`: deep-copies each frame; `block`: zero-copy (caller keeps buffer until decode completes).
 - `name` has no semantic meaning; the `.codec` extension (or `set_track_info`) selects the decoder.
 - After `esp_player_run()`, push frames via `esp_player_submit_frame()` (see `esp_player_advance.h`).
+- Non-EOS `data_len` must be greater than 0. After EOS that track stays closed until the next run.
+- On the same player instance, each track allows at most one outstanding `esp_player_submit_frame()` call, including EOS. Successive calls on a track need not use a fixed thread. Audio and video may be submitted concurrently.
 - For `ESP_PLAYER_MASK_AV`, set `frame->track_type` to AUDIO or VIDEO on every submit, and send eos once per stream.
 - Decoder-private options (e.g. AAC `no_adts`) can be set with `esp_player_set_dec_cfg()` or URL query.
 
@@ -226,6 +230,23 @@ esp_player_set_event_cb(player, player_event_cb, NULL);
 esp_player_data_src_t src = ESP_PLAYER_DATA_SRC("file:///sdcard/test.mp3", ESP_PLAYER_MASK_AUDIO);
 esp_player_set_data_src(player, &src);
 esp_player_run(player);
+```
+
+### Seek Mode and Wait Budget
+
+- Set `esp_player_set_seek_mode()` and `esp_player_set_seek_timeout()` in IDLE, STOPPED, FINISHED, or ERROR. Both settings stay on the handle across run cycles and source changes.
+- ACCURATE is the default and waits until every expected track has decoder input at the target.
+- FAST applies only to a real MP4 source with a selected video track. An AV seek then waits for audio input at the target; a video-only seek still waits for video input. Other formats keep the normal wait policy.
+- For H.264, the picture may recover only at the next I-frame. `ESP_PLAYER_EVENT_SEEK_DONE` does not mean that picture is already displayed.
+- Tracks of one seek share one decoder-input wait budget. Pause, locate, and pipeline restart are outside that budget. Default is 5000 ms; `0` restores 5000 ms; a non-zero value must be in `[1000, 120000]` ms.
+- A pure wait timeout emits `ESP_PLAYER_EVENT_ERROR` with `ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT`, does not emit `SEEK_DONE`, does not tear down tracks, keeps PLAYING or PAUSED, and does not require rebuilding the player. `esp_player_stop()` cancels an in-flight wait without `SEEK_DONE` or `ERROR`.
+
+```c
+esp_player_set_seek_mode(player, ESP_PLAYER_SEEK_MODE_ACCURATE);
+esp_player_set_seek_timeout(player, 20000);  /* 0 restores 5000 ms */
+esp_player_set_url(player, "file:///sdcard/test.mp4");
+esp_player_run(player);
+/* Seek from the application task after ESP_PLAYER_EVENT_PLAYED. */
 ```
 
 ### Play an Audio/Video File

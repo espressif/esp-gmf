@@ -11,6 +11,9 @@
 
 #include "player_audio_render.h"
 
+#define PLAYER_AUDIO_RENDER_YIELD_TICKS     1
+#define PLAYER_AUDIO_RENDER_WRITE_ATTEMPTS  3
+
 typedef struct {
     esp_gmf_element_t  parent;      /*!< Parent element */
     bool               is_paused;   /*!< Is paused */
@@ -78,18 +81,21 @@ static esp_gmf_job_err_t player_audio_render_process(esp_gmf_element_handle_t se
     player_audio_render_t *audio_render = (player_audio_render_t *)self;
     esp_gmf_err_io_t io_ret = esp_gmf_port_acquire_in(in_port, &in_load, audio_render->frame_size, ESP_GMF_MAX_DELAY);
     if (player_audio_render_abort_during_seek(cfg, io_ret)) {
-        vTaskDelay(1);
+        vTaskDelay(PLAYER_AUDIO_RENDER_YIELD_TICKS);
         return ESP_GMF_JOB_ERR_CONTINUE;
     }
     ESP_GMF_PORT_ACQUIRE_IN_CHECK(TAG, io_ret, job_ret, goto _exit);
     if (audio_render->is_seeking == true) {
         job_ret = ESP_GMF_JOB_ERR_OK;
-        vTaskDelay(1);
+        vTaskDelay(PLAYER_AUDIO_RENDER_YIELD_TICKS);
         goto _exit;
     }
     if (cfg->sync_handle && !in_load->is_done && in_load->valid_size > 0) {
         if (!player_sync_audio_render_frame(cfg->sync_handle, in_load->pts)) {
             ESP_LOGD(TAG, "Drop PCM at render (PTS %llu)", (unsigned long long)in_load->pts);
+            if (player_sync_get_seek_in_progress(cfg->sync_handle)) {
+                vTaskDelay(PLAYER_AUDIO_RENDER_YIELD_TICKS);
+            }
             goto _exit;
         }
     }
@@ -104,10 +110,22 @@ static esp_gmf_job_err_t player_audio_render_process(esp_gmf_element_handle_t se
         ESP_LOGW(TAG, "Skip write: buf NULL, valid_size=%u", (unsigned)in_load->valid_size);
         goto _exit;
     }
-    render_ret = esp_audio_render_stream_write(cfg->stream_handle,
-                                               in_load->buf,
-                                               in_load->valid_size);
-    if (render_ret != ESP_AUDIO_RENDER_ERR_OK && render_ret != ESP_AUDIO_RENDER_ERR_INVALID_STATE) {
+    for (int attempt = 0; attempt < PLAYER_AUDIO_RENDER_WRITE_ATTEMPTS; ++attempt) {
+        if (attempt > 0) {
+            vTaskDelay(PLAYER_AUDIO_RENDER_YIELD_TICKS);
+            if (audio_render->is_seeking || player_sync_is_stopping_or_seeking(cfg->sync_handle)) {
+                goto _exit;
+            }
+        }
+        render_ret = esp_audio_render_stream_write(cfg->stream_handle, in_load->buf, in_load->valid_size);
+        if (render_ret != ESP_AUDIO_RENDER_ERR_INVALID_STATE) {
+            break;
+        }
+        if (audio_render->is_seeking || player_sync_is_stopping_or_seeking(cfg->sync_handle)) {
+            goto _exit;
+        }
+    }
+    if (render_ret != ESP_AUDIO_RENDER_ERR_OK) {
         ESP_LOGE(TAG, "Write audio render stream error, ret: %d", render_ret);
         job_ret = ESP_GMF_JOB_ERR_FAIL;
         goto _exit;
@@ -117,9 +135,9 @@ static esp_gmf_job_err_t player_audio_render_process(esp_gmf_element_handle_t se
 _exit:
     // Release input data
     if (in_load) {
-        if (in_load->is_done && job_ret == ESP_GMF_JOB_ERR_OK) {
+        if (in_load->is_done && job_ret == ESP_GMF_JOB_ERR_OK && render_ret == ESP_AUDIO_RENDER_ERR_OK) {
             if (audio_render->is_seeking || (cfg->sync_handle && player_sync_get_seek_in_progress(cfg->sync_handle))) {
-                vTaskDelay(1);
+                vTaskDelay(PLAYER_AUDIO_RENDER_YIELD_TICKS);
             } else {
                 job_ret = ESP_GMF_JOB_ERR_DONE;
             }

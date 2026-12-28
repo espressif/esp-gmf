@@ -82,6 +82,28 @@ static const pt_step_t k_seq_rgf[] = {
     PT_STEP_WAIT_FINISH(0),
 };
 
+static void test_fast_seek(bool av)
+{
+    char path[TEST_PATH_MAX_LEN] = {0};
+    if (!pt_get_first_file(av ? TEST_FILE_AV_PATH : TEST_FILE_AUDIO_PATH, av ? ".mp4" : ".m4a",
+                           path, sizeof(path))) {
+        TEST_IGNORE_MESSAGE(av ? "No .mp4 file found, skip" : "No .m4a file found, skip");
+    }
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK,
+                      pt_fixture_create_with_mask(0, av ? ESP_PLAYER_MASK_AV : ESP_PLAYER_MASK_AUDIO, 44100, 16, 2));
+    pt_ctx_t *c = pt_fixture_get_slot(0);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_seek_mode(c->player, ESP_PLAYER_SEEK_MODE_FAST));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_set_url(c->player, path));
+    TEST_ASSERT_TRUE(pt_run_and_wait_played(c));
+    pt_clear_bits(c, PT_EVT_SEEK_DONE | PT_EVT_ERROR);
+    TEST_ASSERT_EQUAL(ESP_PLAYER_ERR_OK, esp_player_seek(c->player, 200));
+    EventBits_t bits = pt_wait_bits_any(c, PT_EVT_SEEK_DONE | PT_EVT_ERROR, PT_TIMEOUT_SEEK_MS);
+    TEST_ASSERT_NOT_EQUAL(0, bits & PT_EVT_SEEK_DONE);
+    TEST_ASSERT_EQUAL(0, bits & PT_EVT_ERROR);
+    TEST_ASSERT_TRUE(pt_stop_and_wait(c));
+    pt_fixture_cleanup_slot(0);
+}
+
 /* ============================================================================
  * Audio / Video / AV Directory Playback Matrix
  * ============================================================================ */
@@ -1112,4 +1134,14 @@ TEST_CASE("[scenario]:test_player_set_loop_playback", "[player][scenario]")
     esp_player_set_event_queue(c->player, NULL);
     vQueueDelete(evt_q);
     pt_fixture_cleanup_slot(0);
+}
+
+TEST_CASE("seek FAST - audio-only m4a: SEEK_DONE without ERROR", "[player][scenario]")
+{
+    test_fast_seek(false);
+}
+
+TEST_CASE("seek FAST - AV MP4: SEEK_DONE without ERROR", "[player][scenario]")
+{
+    test_fast_seek(true);
 }

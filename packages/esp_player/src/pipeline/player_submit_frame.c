@@ -51,16 +51,15 @@ struct player_frame_node {
     uint32_t                     data_offset;
 };
 
-static const char *TAG = "ESP_PLAYER_SUBMIT";
+/**
+ * @brief  Resolved FILL/BLOCK submit target for one track.
+ */
+typedef struct {
+    esp_gmf_data_queue_t *queue;  /*!< Track frame queue */
+    uint8_t               mask;   /*!< ESP_PLAYER_MASK_AUDIO or ESP_PLAYER_MASK_VIDEO */
+} player_submit_route_t;
 
-static inline uint32_t player_fill_buf_align(esp_player_track_type_t track_type, uint8_t av_mask)
-{
-    if (track_type == ESP_PLAYER_TRACK_TYPE_VIDEO
-        || (track_type == ESP_PLAYER_TRACK_TYPE_NONE && av_mask == ESP_PLAYER_MASK_VIDEO)) {
-        return PLAYER_FILL_VIDEO_BUF_ALIGN;
-    }
-    return PLAYER_FILL_AUDIO_BUF_ALIGN;
-}
+static const char *TAG = "ESP_PLAYER_SUBMIT";
 
 static inline uint32_t player_frame_record_size(uint32_t data_size, uint32_t align_pad)
 {
@@ -92,9 +91,15 @@ static uint32_t player_block_done_event(esp_player_stream_t *stream, esp_gmf_dat
     return 0;
 }
 
-static esp_player_err_t player_resolve_submit_queue(esp_player_stream_t *stream,
+static uint32_t player_block_done_from_mask(uint8_t mask)
+{
+    return (mask == ESP_PLAYER_MASK_AUDIO) ? _CTRL_DECODER_AUDIO_FRAME_DONE
+                                           : _CTRL_DECODER_VIDEO_FRAME_DONE;
+}
+
+static esp_player_err_t player_resolve_submit_route(esp_player_stream_t *stream,
                                                     esp_player_track_type_t track_type,
-                                                    esp_gmf_data_queue_t **out_queue)
+                                                    player_submit_route_t *route)
 {
     uint8_t want = 0;
     if (track_type == ESP_PLAYER_TRACK_TYPE_NONE) {
@@ -122,24 +127,55 @@ static esp_player_err_t player_resolve_submit_queue(esp_player_stream_t *stream,
     esp_gmf_data_queue_t *q = (want == ESP_PLAYER_MASK_AUDIO)
                                   ? (stream->audio_side ? stream->audio_side->frame_queue : NULL)
                                   : (stream->video_side ? stream->video_side->frame_queue : NULL);
-    if (q == NULL) {
+    if (q == NULL || (__atomic_load_n(&stream->submit_eos_mask, __ATOMIC_SEQ_CST) & want)) {
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
-    *out_queue = q;
+    route->queue = q;
+    route->mask = want;
     return ESP_PLAYER_ERR_OK;
 }
 
-static esp_gmf_err_io_t player_frame_queue_push_copy(esp_gmf_data_queue_t *queue,
+static esp_gmf_err_io_t player_acquire_submit_slot(esp_player_stream_t *stream,
+                                                   const player_submit_route_t *route,
+                                                   uint32_t record_size,
+                                                   uint32_t timeout_ms,
+                                                   uint8_t **raw)
+{
+    int ret = esp_gmf_data_queue_acquire_write(route->queue, (void **)raw, (int)record_size, timeout_ms);
+    if (ret != 0 || *raw == NULL) {
+        return map_queue_err_code(ret);
+    }
+    /* Recheck after acquire: EOS may have been published while this writer waited. */
+    if (__atomic_load_n(&stream->submit_eos_mask, __ATOMIC_SEQ_CST) & route->mask) {
+        esp_gmf_data_queue_release_write(route->queue, 0);
+        return ESP_GMF_IO_ABORT;
+    }
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t player_commit_submit(esp_player_stream_t *stream, const player_submit_route_t *route,
+                                             uint32_t record_size, bool eos)
+{
+    if (eos) {
+        __atomic_fetch_or(&stream->submit_eos_mask, route->mask, __ATOMIC_SEQ_CST);
+    }
+    if (esp_gmf_data_queue_release_write(route->queue, (int)record_size) != 0) {
+        if (eos) {
+            __atomic_fetch_and(&stream->submit_eos_mask, ~route->mask, __ATOMIC_SEQ_CST);
+        }
+        ESP_LOGE(TAG, "Failed to release frame queue write block");
+        return ESP_GMF_IO_FAIL;
+    }
+    return ESP_GMF_IO_OK;
+}
+
+static esp_gmf_err_io_t player_frame_queue_push_copy(esp_player_stream_t *stream,
+                                                     const player_submit_route_t *route,
                                                      const esp_gmf_payload_t *load,
-                                                     uint32_t buf_align,
                                                      uint32_t timeout_ms)
 {
-    if (queue == NULL || load == NULL) {
-        return ESP_GMF_IO_FAIL;
-    }
-    if ((load->valid_size == 0 && !load->is_done) || (load->valid_size > 0 && load->buf == NULL)) {
-        return ESP_GMF_IO_FAIL;
-    }
+    uint32_t buf_align = (route->mask == ESP_PLAYER_MASK_VIDEO) ? PLAYER_FILL_VIDEO_BUF_ALIGN
+                                                                : PLAYER_FILL_AUDIO_BUF_ALIGN;
     uint32_t data_size = load->valid_size;
     uint32_t align_pad = (data_size > 0 && buf_align > 1U) ? (buf_align - 1U) : 0U;
     if (data_size > (uint32_t)(INT_MAX - PLAYER_FRAME_RECORD_OVERHEAD - align_pad)) {
@@ -148,9 +184,9 @@ static esp_gmf_err_io_t player_frame_queue_push_copy(esp_gmf_data_queue_t *queue
 
     uint32_t record_size = player_frame_record_size(data_size, align_pad);
     uint8_t *raw = NULL;
-    int ret = esp_gmf_data_queue_acquire_write(queue, (void **)&raw, (int)record_size, timeout_ms);
-    if (ret != 0 || raw == NULL) {
-        return map_queue_err_code(ret);
+    esp_gmf_err_io_t acquire_ret = player_acquire_submit_slot(stream, route, record_size, timeout_ms, &raw);
+    if (acquire_ret != ESP_GMF_IO_OK) {
+        return acquire_ret;
     }
     player_frame_node_t *node = player_frame_node_from_raw(raw);
     memset(node, 0, sizeof(*node));
@@ -170,24 +206,20 @@ static esp_gmf_err_io_t player_frame_queue_push_copy(esp_gmf_data_queue_t *queue
         node->load.buf = NULL;
         node->load.buf_length = 0;
     }
-    if (esp_gmf_data_queue_release_write(queue, (int)record_size) != 0) {
-        ESP_LOGE(TAG, "Failed to release frame queue write block");
-        return ESP_GMF_IO_FAIL;
-    }
-    return ESP_GMF_IO_OK;
+    return player_commit_submit(stream, route, record_size, load->is_done);
 }
 
 static esp_gmf_err_io_t player_frame_queue_push_block(esp_player_stream_t *stream,
-                                                      esp_gmf_data_queue_t *queue,
+                                                      const player_submit_route_t *route,
                                                       uint32_t done_bit,
                                                       const esp_gmf_payload_t *load)
 {
     uint32_t record_size = player_frame_record_size(0, 0);
     uint8_t *raw = NULL;
-    int ret = esp_gmf_data_queue_acquire_write(queue, (void **)&raw, (int)record_size,
-                                               ESP_GMF_DATA_QUEUE_WAIT_FOREVER);
-    if (ret != 0 || raw == NULL) {
-        return map_queue_err_code(ret);
+    esp_gmf_err_io_t acquire_ret = player_acquire_submit_slot(stream, route, record_size,
+                                                              ESP_GMF_DATA_QUEUE_WAIT_FOREVER, &raw);
+    if (acquire_ret != ESP_GMF_IO_OK) {
+        return acquire_ret;
     }
     /* Clear done_bit while queue->user > 0: esp_gmf_data_queue_wakeup() waits for
      * queue->user == 0 before stop/finish/error sets done_bit, so done_bit cannot be lost. */
@@ -196,11 +228,7 @@ static esp_gmf_err_io_t player_frame_queue_push_block(esp_player_stream_t *strea
     memset(node, 0, sizeof(*node));
     node->load = *load;
     node->mode = ESP_PLAYER_DEC_FRAME_MODE_BLOCK;
-    if (esp_gmf_data_queue_release_write(queue, (int)record_size) != 0) {
-        ESP_LOGE(TAG, "Failed to release frame queue write block");
-        return ESP_GMF_IO_FAIL;
-    }
-    return ESP_GMF_IO_OK;
+    return player_commit_submit(stream, route, record_size, load->is_done);
 }
 
 esp_gmf_err_io_t player_frame_queue_push_ref(esp_gmf_data_queue_t *queue,
@@ -378,6 +406,22 @@ void player_frame_queue_reset(esp_player_stream_t *stream, esp_gmf_data_queue_t 
     }
 }
 
+void player_wait_submit_idle(esp_player_stream_t *stream)
+{
+    if (stream == NULL) {
+        return;
+    }
+    player_set_events(stream, _CTRL_DECODER_AUDIO_FRAME_DONE | _CTRL_DECODER_VIDEO_FRAME_DONE);
+    while (__atomic_load_n(&stream->submit_inflight, __ATOMIC_SEQ_CST) != 0) {
+        player_clear_events(stream, _CTRL_SUBMIT_IDLE);
+        if (__atomic_load_n(&stream->submit_inflight, __ATOMIC_SEQ_CST) == 0) {
+            break;
+        }
+        player_set_events(stream, _CTRL_DECODER_AUDIO_FRAME_DONE | _CTRL_DECODER_VIDEO_FRAME_DONE);
+        player_wait_events(stream, _CTRL_SUBMIT_IDLE, portMAX_DELAY);
+    }
+}
+
 void player_frame_queue_destroy(esp_player_stream_t *stream, esp_gmf_data_queue_t **queue,
                                 player_frame_node_t **read_node)
 {
@@ -387,17 +431,7 @@ void player_frame_queue_destroy(esp_player_stream_t *stream, esp_gmf_data_queue_
     esp_gmf_data_queue_t *q = *queue;
     player_frame_queue_drain(stream, q, read_node);
     player_frame_queue_abort(q);
-    if (stream != NULL) {
-        player_set_events(stream, _CTRL_DECODER_AUDIO_FRAME_DONE | _CTRL_DECODER_VIDEO_FRAME_DONE);
-        while (__atomic_load_n(&stream->submit_inflight, __ATOMIC_SEQ_CST) != 0) {
-            player_clear_events(stream, _CTRL_SUBMIT_IDLE);
-            if (__atomic_load_n(&stream->submit_inflight, __ATOMIC_SEQ_CST) == 0) {
-                break;
-            }
-            player_set_events(stream, _CTRL_DECODER_AUDIO_FRAME_DONE | _CTRL_DECODER_VIDEO_FRAME_DONE);
-            player_wait_events(stream, _CTRL_SUBMIT_IDLE, portMAX_DELAY);
-        }
-    }
+    player_wait_submit_idle(stream);
     *queue = NULL;
     esp_gmf_data_queue_destroy(q);
 }
@@ -425,13 +459,12 @@ esp_player_err_t player_submit_frame_fill(esp_player_stream_t *stream,
         .needs_free = false,
         .meta_flag = frame->is_bad ? ESP_GMF_META_FLAG_AUD_RECOVERY_PLC : 0,
     };
-    esp_gmf_data_queue_t *queue = NULL;
-    esp_player_err_t q_err = player_resolve_submit_queue(stream, frame->track_type, &queue);
+    player_submit_route_t route = {0};
+    esp_player_err_t q_err = player_resolve_submit_route(stream, frame->track_type, &route);
     if (q_err != ESP_PLAYER_ERR_OK) {
         return q_err;
     }
-    uint32_t align = player_fill_buf_align(frame->track_type, stream->av_mask);
-    esp_gmf_err_io_t ret = player_frame_queue_push_copy(queue, &load, align, timeout_ms);
+    esp_gmf_err_io_t ret = player_frame_queue_push_copy(stream, &route, &load, timeout_ms);
     if (ret != ESP_GMF_IO_OK) {
         if (ret == ESP_GMF_IO_TIMEOUT) {
             return ESP_PLAYER_ERR_TIMEOUT;
@@ -443,16 +476,12 @@ esp_player_err_t player_submit_frame_fill(esp_player_stream_t *stream,
 
 esp_player_err_t player_submit_frame_block(esp_player_stream_t *stream, esp_player_frame_t *frame)
 {
-    esp_gmf_data_queue_t *queue = NULL;
-    esp_player_err_t q_err = player_resolve_submit_queue(stream, frame->track_type, &queue);
+    player_submit_route_t route = {0};
+    esp_player_err_t q_err = player_resolve_submit_route(stream, frame->track_type, &route);
     if (q_err != ESP_PLAYER_ERR_OK) {
         return q_err;
     }
-    uint32_t done_bit = player_block_done_event(stream, queue);
-    if (done_bit == 0) {
-        ESP_LOGE(TAG, "No BLOCK done event for submit queue");
-        return ESP_PLAYER_ERR_FAIL;
-    }
+    uint32_t done_bit = player_block_done_from_mask(route.mask);
     esp_gmf_payload_t load = {
         .buf = frame->data,
         .valid_size = frame->data_len,
@@ -465,7 +494,7 @@ esp_player_err_t player_submit_frame_block(esp_player_stream_t *stream, esp_play
         (stream->main_state != ESP_PLAYER_STATE_PLAYING && stream->main_state != ESP_PLAYER_STATE_PREPARING)) {
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
-    esp_gmf_err_io_t push_ret = player_frame_queue_push_block(stream, queue, done_bit, &load);
+    esp_gmf_err_io_t push_ret = player_frame_queue_push_block(stream, &route, done_bit, &load);
     if (push_ret != ESP_GMF_IO_OK) {
         return (push_ret == ESP_GMF_IO_ABORT) ? ESP_PLAYER_ERR_INVALID_STATE : ESP_PLAYER_ERR_FAIL;
     }

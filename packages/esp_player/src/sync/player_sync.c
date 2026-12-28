@@ -440,9 +440,10 @@ bool player_sync_audio_render_frame(player_sync_handle_t handle, uint64_t pts_ms
             return true;
         }
         if (pts_ms < last_pts_ms) {
-            ESP_LOGD(TAG, "Drop audio behind render clock: pts_ms=%" PRIu64 " clock_ms=%" PRIu64,
+            /* AUDIO master still renders backward or unset PTS and leaves the render clock unchanged. */
+            ESP_LOGD(TAG, "Keep audio render clock on backward PTS: pts_ms=%" PRIu64 " clock_ms=%" PRIu64,
                      pts_ms, last_pts_ms);
-            return false;
+            return true;
         }
         if (!sync_check_delay(sync, pts_ms, last_pts_ms,
                               sync->speed, sync->config.audio_delay_threshold, "Audio")) {
@@ -804,4 +805,14 @@ bool player_sync_get_seek_in_progress(player_sync_handle_t handle)
         return false;
     }
     return sync->seek_in_progress;
+}
+
+bool player_sync_is_stopping_or_seeking(player_sync_handle_t handle)
+{
+    if (handle == NULL) {
+        return false;
+    }
+    player_sync_internal_t *sync = (player_sync_internal_t *)handle;
+    const esp_player_stream_t *stream = (const esp_player_stream_t *)sync->config.bit_ctx;
+    return sync->seek_in_progress || (stream && (stream->is_stop || player_seek_in_progress(stream)));
 }

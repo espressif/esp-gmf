@@ -15,7 +15,7 @@
 - **音频解码格式**：AAC、MP3、Vorbis、Opus、FLAC、AMR-NB/WB、G.711 A-law/μ-law、ALAC、ADPCM、SBC、LC3
 - **视频解码格式**：H.264、MJPEG
 - **音视频同步**：可配置系统时钟、以音频为主钟、以视频为主钟、无同步（freerun）四种模式
-- **播放控制**：播放、暂停、继续、停止、Seek（毫秒）、倍速
+- **播放控制**：播放、暂停、继续、停止、Seek（毫秒，默认 ACCURATE，可选 FAST，并可按实例设置解码等待预算）、倍速
 - **音视频轨选择**：可分别开关音频/视频，支持多轨容器的轨道枚举与选择
 - **网络缓冲**：基于队列水位的启动预缓冲与运行期重缓冲
 - **事件通知**：支持同步回调与异步事件队列两种模式，覆盖播放状态、缓冲、错误、轨道信息等事件
@@ -54,7 +54,7 @@ flowchart TB
 |--------|------|
 | `esp_player.h` | 模块 init/deinit + 核心播放控制 |
 | `esp_player_types.h` | 类型定义（事件、错误码、轨道信息、帧结构等） |
-| `esp_player_advance.h` | 高级能力：自定义解码器、解码器子配置（`esp_player_set_dec_cfg`）、FILL/BLOCK 轨配置（`esp_player_set_track_info`）、无容器喂帧、**按实例覆盖 GMF task / buffer**（`esp_player_set_task_config` / `esp_player_set_buffer_config`） |
+| `esp_player_advance.h` | 高级能力：自定义解码器、解码器子配置（`esp_player_set_dec_cfg`）、FILL/BLOCK 轨配置（`esp_player_set_track_info`）、无容器喂帧、**按实例覆盖 GMF task / buffer**（`esp_player_set_task_config` / `esp_player_set_buffer_config`）、Seek 等待预算（`esp_player_set_seek_timeout`）与 Seek 模式（`esp_player_set_seek_mode`） |
 
 ### 生命周期 API
 
@@ -77,6 +77,8 @@ flowchart TB
 | `esp_player_resume(handle)` | 从暂停恢复 |
 | `esp_player_stop(handle)` | 停止 |
 | `esp_player_seek(handle, time_ms)` | 跳转到指定时间（毫秒） |
+| `esp_player_set_seek_timeout(handle, timeout_ms)` | 设置解码器 Seek 完成等待预算；`0` 恢复 5000 ms；合法范围为 `[1000, 120000]` ms |
+| `esp_player_set_seek_mode(handle, mode)` | 设置 `ESP_PLAYER_SEEK_MODE_ACCURATE`（默认）或 `ESP_PLAYER_SEEK_MODE_FAST` |
 | `esp_player_set_speed(handle, speed)` | 设置倍速 |
 | `esp_player_set_loop(handle, loop_count)` | 设置重复播放次数（`0` = 不循环，`N > 0` = 额外重复 N 次，`ESP_PLAYER_LOOP_INFINITE` = 无限循环） |
 
@@ -100,11 +102,11 @@ flowchart TB
 | `ESP_PLAYER_EVENT_PLAYED` | 开始播放 |
 | `ESP_PLAYER_EVENT_PAUSED` | 已暂停 |
 | `ESP_PLAYER_EVENT_STOPPED` | 已停止 |
-| `ESP_PLAYER_EVENT_SEEK_DONE` | Seek 完成 |
+| `ESP_PLAYER_EVENT_SEEK_DONE` | Seek 完成；不保证首帧画面已经显示 |
 | `ESP_PLAYER_EVENT_FINISHED` | 播放结束 |
 | `ESP_PLAYER_EVENT_BUFFERING` | 正在缓冲 |
 | `ESP_PLAYER_EVENT_BUFFERED` | 缓冲完成，恢复播放 |
-| `ESP_PLAYER_EVENT_ERROR` | 播放出错，`data` 字段携带 `esp_player_error_source_t` |
+| `ESP_PLAYER_EVENT_ERROR` | 播放出错，`data` 字段携带 `esp_player_error_source_t`。`ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT` 为非终止事件，不必重建 player |
 | `ESP_PLAYER_EVENT_TRACK_INFO_PARSED` | 轨道信息解析完成 |
 | `ESP_PLAYER_EVENT_AUDIO_INFO_PARSED` | 音频信息解析完成 |
 | `ESP_PLAYER_EVENT_VIDEO_INFO_PARSED` | 视频信息解析完成 |
@@ -143,6 +145,8 @@ set_av_mask → set_url("fill:///" 或 "block:///") → set_track_info(AUDIO 和
 - `fill`：每次深拷贝一帧；`block`：零拷贝（buffer 须在解码完成前有效）。
 - `name` 无实际语义；由 `.codec` 扩展名或 `set_track_info` 选择解码器。
 - `esp_player_run()` 之后通过 `esp_player_submit_frame()` 喂帧（见 `esp_player_advance.h`）。
+- 非 EOS 帧的 `data_len` 须大于 0。某轨 EOS 被接受后，该轨保持关闭直至下一轮 run。
+- 同一实例上，每条轨道最多允许一个尚未返回的 `esp_player_submit_frame()` 调用（含 EOS）。同一轨道的连续调用不要求固定线程。音频与视频可以并发提交。
 - `ESP_PLAYER_MASK_AV` 时，每帧 `frame->track_type` 须为 AUDIO 或 VIDEO，且两路各自提交一次 eos。
 - 解码器私有选项（如 AAC `no_adts`）可用 `esp_player_set_dec_cfg()` 或 URL query 设置。
 
@@ -226,6 +230,23 @@ esp_player_set_event_cb(player, player_event_cb, NULL);
 esp_player_data_src_t src = ESP_PLAYER_DATA_SRC("file:///sdcard/test.mp3", ESP_PLAYER_MASK_AUDIO);
 esp_player_set_data_src(player, &src);
 esp_player_run(player);
+```
+
+### Seek 模式与等待预算
+
+- 在 IDLE、STOPPED、FINISHED 或 ERROR 下设置 `esp_player_set_seek_mode()` 与 `esp_player_set_seek_timeout()`。两项设置都保存在 handle 上，跨 run 与换源仍然有效。
+- 默认模式为 ACCURATE，等待每一条应有轨道在目标位置出现解码输入。
+- FAST 仅对真实 MP4 且已选中视频轨的源生效。AV Seek 此时等待音频到达目标输入；仅视频 Seek 仍等待视频输入。其他格式保持正常等待策略。
+- 对 H.264，画面可能要等到下一 I 帧才恢复。`ESP_PLAYER_EVENT_SEEK_DONE` 不表示该画面已经显示。
+- 同一次 Seek 的各轨共用一份解码器输入等待预算，不含暂停、定位和管线重启。默认 5000 ms；`0` 恢复 5000 ms；非 0 值须在 `[1000, 120000]` ms。
+- 纯等待超时上报 `ESP_PLAYER_EVENT_ERROR`，payload 为 `ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT`，不发 `SEEK_DONE`，不拆轨，保持 PLAYING 或 PAUSED，不必重建 player。`esp_player_stop()` 取消进行中的等待，且不上报 `SEEK_DONE` 或 `ERROR`。
+
+```c
+esp_player_set_seek_mode(player, ESP_PLAYER_SEEK_MODE_ACCURATE);
+esp_player_set_seek_timeout(player, 20000);  /* 0 restores 5000 ms */
+esp_player_set_url(player, "file:///sdcard/test.mp4");
+esp_player_run(player);
+/* Seek from the application task after ESP_PLAYER_EVENT_PLAYED. */
 ```
 
 ### 播放音视频文件

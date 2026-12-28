@@ -192,7 +192,11 @@ typedef enum {
  * @note  Identifies which pipeline component raised a runtime error. Distinct from
  *        esp_player_err_t (synchronous API return codes). Delivered as the payload of
  *        ESP_PLAYER_EVENT_ERROR so the application can differentiate extractor, decoder,
- *        and renderer failures.
+ *        and renderer failures. Not every ESP_PLAYER_EVENT_ERROR ends the session:
+ *        a single-track decoder or renderer fault may keep the surviving track
+ *        playing. ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT is a non-terminal seek wait
+ *        timeout: the player stays in the pre-seek PLAYING or PAUSED state and
+ *        continues from the currently available position.
  */
 typedef enum {
     ESP_PLAYER_ERROR_SOURCE_NONE          = 0,  /*!< No error */
@@ -201,6 +205,7 @@ typedef enum {
     ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER  = 3,  /*!< Audio renderer failed */
     ESP_PLAYER_ERROR_SOURCE_VIDEO_DECODER = 4,  /*!< Video decoder failed */
     ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER  = 5,  /*!< Video renderer failed */
+    ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT  = 6,  /*!< Seek decoder wait timed out; playback continues */
 } esp_player_error_source_t;
 
 /**

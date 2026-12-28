@@ -998,8 +998,8 @@ esp_player_err_t _player_update_url(esp_player_stream_t *stream, const char *new
         xSemaphoreGive(stream->lock_resource);
         return ESP_PLAYER_ERR_OK;
     }
-    stream->start_pos_ms = 0;
-    stream->seek_bookmark_gen++;
+    stream->seek.start_pos_ms = 0;
+    stream->seek.bookmark_gen++;
     if (stream->sync_handle) {
         player_sync_set_seek_target(stream->sync_handle, 0);
     }

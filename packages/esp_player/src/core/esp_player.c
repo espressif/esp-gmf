@@ -100,6 +100,8 @@ esp_player_err_t esp_player_init(esp_player_config_t *config, esp_player_handle_
         goto _exit;
     }
 
+    portMUX_INITIALIZE(&stream->seek.lock);
+
     player_state_init();
 
     if (esp_gmf_oal_thread_create((esp_gmf_oal_thread_t *)&stream->cmd_task, "player_cmd", player_cmd_task, stream, 4096, 5, true, tskNO_AFFINITY) != ESP_GMF_ERR_OK) {
@@ -109,6 +111,8 @@ esp_player_err_t esp_player_init(esp_player_config_t *config, esp_player_handle_
     }
 
     stream->dec_frame_mode = ESP_PLAYER_DEC_FRAME_MODE_UNKNOWN;
+    stream->seek.timeout_ms = PLAYER_DEFAULT_SEEK_TIMEOUT_MS;
+    stream->seek.mode = ESP_PLAYER_SEEK_MODE_ACCURATE;
     player_sync_config_t sync_cfg = PLAYER_SYNC_CONFIG_DEFAULT();
     sync_cfg.bit_ctx = stream;
     sync_cfg.audio_resume_bit = _CTRL_PLAYER_SYNC_AUDIO_RESUMED;
@@ -140,11 +144,15 @@ esp_player_err_t esp_player_deinit(esp_player_handle_t handle)
             .cmd_type = ESP_PLAYER_CMD_QUIT,
             .data = NULL,
             .data_len = 0};
+        PLAYER_STREAM_LOCK(stream);
         esp_player_err_t ret = player_send_cmd(stream, &cmd);
         if (ret != ESP_PLAYER_ERR_OK) {
             ESP_LOGE(ESP_PLAYER_TAG, "Failed to send QUIT command during deinit");
+            PLAYER_STREAM_UNLOCK(stream);
             return ret;
         }
+        player_set_events(stream, _CTRL_PLAYER_SEEK_CANCEL);
+        PLAYER_STREAM_UNLOCK(stream);
         player_wait_events(stream, _CTRL_PLAYER_QUIT, portMAX_DELAY);
     }
 
@@ -526,6 +534,7 @@ esp_player_err_t esp_player_stop(esp_player_handle_t handle)
         PLAYER_STREAM_UNLOCK(stream);
         return ret;
     }
+    player_set_events(stream, _CTRL_PLAYER_SEEK_CANCEL);
 
     PLAYER_STREAM_UNLOCK(stream);
     player_wait_events(stream, _CTRL_PLAYER_STOPPED, portMAX_DELAY);
@@ -552,8 +561,9 @@ esp_player_err_t esp_player_seek(esp_player_handle_t handle, uint64_t time_ms)
         PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
-    if (stream->is_seeking) {
-        ESP_LOGW(ESP_PLAYER_TAG, "Seek rejected: previous seek in flight (state=%s, is_seeking=1)", get_state_name(stream->main_state));
+    if (player_seek_in_progress(stream)) {
+        ESP_LOGW(ESP_PLAYER_TAG, "Seek rejected: previous seek in flight (state=%s)",
+                 get_state_name(stream->main_state));
         PLAYER_STREAM_UNLOCK(stream);
         return ESP_PLAYER_ERR_INVALID_STATE;
     }
@@ -561,8 +571,8 @@ esp_player_err_t esp_player_seek(esp_player_handle_t handle, uint64_t time_ms)
     if (stream->main_state != ESP_PLAYER_STATE_PREPARING
         && stream->main_state != ESP_PLAYER_STATE_PLAYING
         && stream->main_state != ESP_PLAYER_STATE_PAUSED) {
-        stream->start_pos_ms = time_ms;
-        stream->seek_bookmark_gen++;
+        stream->seek.start_pos_ms = time_ms;
+        stream->seek.bookmark_gen++;
         player_sync_reset(stream->sync_handle);
         player_sync_set_seek_target(stream->sync_handle, time_ms);
         PLAYER_STREAM_UNLOCK(stream);
@@ -586,13 +596,13 @@ esp_player_err_t esp_player_seek(esp_player_handle_t handle, uint64_t time_ms)
         .cmd_type = ESP_PLAYER_CMD_SEEK,
         .data = seek_time,
         .data_len = sizeof(time_ms),
-        .seek_gen = stream->seek_bookmark_gen + 1};
+        .seek_gen = stream->seek.bookmark_gen + 1};
     /* Every accepted seek owns the newest bookmark generation, queued or synchronous.
      * Publish it before the command becomes visible to the command task. */
-    stream->seek_bookmark_gen = cmd.seek_gen;
+    stream->seek.bookmark_gen = cmd.seek_gen;
     esp_player_err_t ret = player_send_cmd(stream, &cmd);
     if (ret != ESP_PLAYER_ERR_OK) {
-        stream->seek_bookmark_gen = cmd.seek_gen - 1;
+        stream->seek.bookmark_gen = cmd.seek_gen - 1;
         free(seek_time);
         PLAYER_STREAM_UNLOCK(stream);
         return ret;

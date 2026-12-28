@@ -15,11 +15,17 @@
 #include "player_url.h"
 #include "player_defaults_cfg.h"
 
+_Static_assert(PLAYER_PIPE_EXTRACTOR == 0
+                   && PLAYER_PIPE_AUDIO_DEC == (ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER - ESP_PLAYER_ERROR_SOURCE_EXTRACTOR)
+                   && PLAYER_PIPE_AUDIO_RENDER == (ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER - ESP_PLAYER_ERROR_SOURCE_EXTRACTOR)
+                   && PLAYER_PIPE_VIDEO_DEC == (ESP_PLAYER_ERROR_SOURCE_VIDEO_DECODER - ESP_PLAYER_ERROR_SOURCE_EXTRACTOR)
+                   && PLAYER_PIPE_VIDEO_RENDER == (ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER - ESP_PLAYER_ERROR_SOURCE_EXTRACTOR),
+               "error source to pipe id mapping must stay source - EXTRACTOR");
 #define SET_EVENTS_BY_STATE_IN_ERROR(stream, old_state)  do {                                    \
     uint32_t _events = _CTRL_RUN_TO_END | _CTRL_DECODER_AUDIO_FRAME_DONE                         \
                        | _CTRL_DECODER_VIDEO_FRAME_DONE;                                         \
     (stream)->run_failed = true;                                                                 \
-    if ((stream)->is_seeking) {                                                                  \
+    if (player_seek_in_progress(stream)) {                                                       \
         /* Unblock a pending esp_player_seek() caller if the seek was aborted by this error. */  \
         _events |= _CTRL_PLAYER_SEEKING;                                                         \
     }                                                                                            \
@@ -46,6 +52,13 @@ typedef struct {
 } state_edge_t;
 
 typedef void (*state_enter_fn_t)(esp_player_stream_t *stream, esp_player_state_t old_state);
+
+typedef enum {
+    PLAYER_SEEK_WAIT_OK      = 0,
+    PLAYER_SEEK_WAIT_TIMEOUT = 1,
+    PLAYER_SEEK_WAIT_CANCEL  = 2,
+    PLAYER_SEEK_WAIT_FAIL    = 3,
+} player_seek_wait_result_t;
 
 static const char *TAG = "ESP_PLAYER_STATE";
 
@@ -118,7 +131,7 @@ static void finished_playback(esp_player_stream_t *stream);
 static void pause_playback(esp_player_stream_t *stream);
 static void stop_playback(esp_player_stream_t *stream);
 static void prepare_pipelines_for_seek(esp_player_stream_t *stream);
-static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_state);
+static player_seek_wait_result_t seek_playback(esp_player_stream_t *stream, esp_player_state_t old_state);
 static void handle_playback_finished(esp_player_stream_t *stream);
 static void handle_error_state(esp_player_stream_t *stream, esp_player_state_t old_state);
 
@@ -176,6 +189,58 @@ static inline bool player_has_pending_decoder(const esp_player_stream_t *stream)
 const char *get_state_name(esp_player_state_t state);
 const char *get_cmd_name(esp_player_cmd_type_t cmd_type);
 
+static void player_send_error_event(esp_player_stream_t *stream, esp_player_error_source_t source)
+{
+    static const esp_player_error_source_t k_error_sources[] = {
+        ESP_PLAYER_ERROR_SOURCE_NONE,
+        ESP_PLAYER_ERROR_SOURCE_EXTRACTOR,
+        ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER,
+        ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER,
+        ESP_PLAYER_ERROR_SOURCE_VIDEO_DECODER,
+        ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER,
+        ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT,
+    };
+    size_t src_idx = (size_t)source;
+    if (src_idx >= sizeof(k_error_sources) / sizeof(k_error_sources[0])) {
+        src_idx = 0;
+    }
+    esp_player_event_msg_t event_msg = {
+        .event_type = ESP_PLAYER_EVENT_ERROR,
+        .data = (void *)&k_error_sources[src_idx],
+        .data_len = sizeof(k_error_sources[src_idx]),
+    };
+    player_send_event(stream, &event_msg);
+}
+
+static void player_seek_finish(esp_player_stream_t *stream, player_seek_wait_result_t result)
+{
+    bool real_error = false;
+    bool cancelled = false;
+
+    /* Outer API lock keeps stop enqueue-then-CANCEL ordered against this decision. */
+    xSemaphoreTake(stream->lock, portMAX_DELAY);
+    portENTER_CRITICAL(&stream->seek.lock);
+    player_seek_set_in_progress(stream, false);
+    real_error = stream->error_source != ESP_PLAYER_ERROR_SOURCE_NONE;
+    portEXIT_CRITICAL(&stream->seek.lock);
+    cancelled = (xEventGroupGetBits(stream->sync_evt) & _CTRL_PLAYER_SEEK_CANCEL) != 0;
+    xSemaphoreGive(stream->lock);
+
+    if (real_error || result == PLAYER_SEEK_WAIT_FAIL) {
+        player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
+        return;
+    }
+    if (cancelled || result == PLAYER_SEEK_WAIT_CANCEL) {
+        return;
+    }
+    if (result == PLAYER_SEEK_WAIT_TIMEOUT) {
+        player_send_error_event(stream, ESP_PLAYER_ERROR_SOURCE_SEEK_TIMEOUT);
+        return;
+    }
+    esp_player_event_msg_t event_msg = {.event_type = ESP_PLAYER_EVENT_SEEK_DONE, .data = NULL, .data_len = 0};
+    player_send_event(stream, &event_msg);
+}
+
 static bool handle_cmd_quit(esp_player_stream_t *stream)
 {
     ESP_LOGI(TAG, "Quitting player from %s state", get_state_name(stream->main_state));
@@ -189,6 +254,9 @@ static bool handle_cmd_quit(esp_player_stream_t *stream)
 
 static bool handle_cmd_stop(esp_player_stream_t *stream)
 {
+    xSemaphoreTake(stream->lock, portMAX_DELAY);
+    player_clear_events(stream, _CTRL_PLAYER_SEEK_CANCEL);
+    xSemaphoreGive(stream->lock);
     switch (stream->main_state) {
         case ESP_PLAYER_STATE_IDLE:
         case ESP_PLAYER_STATE_STOPPED:
@@ -240,13 +308,13 @@ static bool handle_cmd_seek(esp_player_stream_t *stream, const esp_player_cmd_ms
          * Either way the caller that queued this command is still waiting, so advertise
          * SEEKING and emit SEEK_DONE as promised by esp_player_seek(). */
         xSemaphoreTake(stream->lock, portMAX_DELAY);
-        if (cmd->seek_gen == stream->seek_bookmark_gen) {
-            stream->start_pos_ms = seek_target;
+        if (cmd->seek_gen == stream->seek.bookmark_gen) {
+            stream->seek.start_pos_ms = seek_target;
             player_sync_reset(stream->sync_handle);
             player_sync_set_seek_target(stream->sync_handle, seek_target);
         } else {
             ESP_LOGD(TAG, "Ignore superseded seek bookmark: gen=%" PRIu32 ", cur_gen=%" PRIu32,
-                     (uint32_t)cmd->seek_gen, (uint32_t)stream->seek_bookmark_gen);
+                     (uint32_t)cmd->seek_gen, (uint32_t)stream->seek.bookmark_gen);
         }
         xSemaphoreGive(stream->lock);
         player_set_events(stream, _CTRL_PLAYER_SEEKING);
@@ -256,7 +324,20 @@ static bool handle_cmd_seek(esp_player_stream_t *stream, const esp_player_cmd_ms
     }
 
     player_sync_set_seek_target(stream->sync_handle, seek_target);
-    stream->is_seeking = true;
+    xSemaphoreTake(stream->lock, portMAX_DELAY);
+    player_clear_events(stream, _CTRL_PLAYER_SEEK_ASYNC_ERROR);
+    portENTER_CRITICAL(&stream->seek.lock);
+    if (stream->error_source != ESP_PLAYER_ERROR_SOURCE_NONE) {
+        portEXIT_CRITICAL(&stream->seek.lock);
+        xSemaphoreGive(stream->lock);
+        player_set_events(stream, _CTRL_PLAYER_SEEKING);
+        /* Latched fault is consumed even if CMD_ERROR was lost; stop/reset pipe_gen drops late messages. */
+        player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
+        return true;
+    }
+    player_seek_set_in_progress(stream, true);
+    portEXIT_CRITICAL(&stream->seek.lock);
+    xSemaphoreGive(stream->lock);
     /* Unblock the esp_player_seek() caller (it is waiting on _CTRL_PLAYER_SEEKING). */
     player_set_events(stream, _CTRL_PLAYER_SEEKING);
 
@@ -289,14 +370,14 @@ static bool handle_cmd_seek(esp_player_stream_t *stream, const esp_player_cmd_ms
              * instance. Replay it from the seek target, the way seek_playback() does for a
              * finished extractor; the reopen re-probes and reports the tracks again. */
             player_close_input_io(stream);
-            stream->start_pos_ms = seek_target;
+            stream->seek.start_pos_ms = seek_target;
             player_pipe_bump_gen(stream, PLAYER_PIPE_EXTRACTOR);
             if (player_create_extractor_pipeline(stream) == ESP_PLAYER_ERR_OK) {
                 player_pipe_set_state(stream, PLAYER_PIPE_EXTRACTOR, PLAYER_PIPE_STATE_STARTING);
             } else {
                 player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_EXTRACTOR, "preparing seek restart failed");
             }
-            stream->start_pos_ms = 0;
+            stream->seek.start_pos_ms = 0;
         } else if (ext_el != NULL) {
             if (player_extractor_seek(ext_el, seek_target) != ESP_GMF_ERR_OK) {
                 player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_EXTRACTOR, "preparing seek failed");
@@ -309,13 +390,8 @@ static bool handle_cmd_seek(esp_player_stream_t *stream, const esp_player_cmd_ms
             esp_gmf_pipeline_resume(stream->extractor);
             player_pipe_set_state(stream, PLAYER_PIPE_EXTRACTOR, PLAYER_PIPE_STATE_RUNNING);
         }
-        stream->is_seeking = false;
-        if (stream->error_source == ESP_PLAYER_ERROR_SOURCE_NONE) {
-            esp_player_event_msg_t event_msg = {.event_type = ESP_PLAYER_EVENT_SEEK_DONE, .data = NULL, .data_len = 0};
-            player_send_event(stream, &event_msg);
-        } else {
-            player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
-        }
+        player_seek_finish(stream, (stream->error_source == ESP_PLAYER_ERROR_SOURCE_NONE)
+                                       ? PLAYER_SEEK_WAIT_OK : PLAYER_SEEK_WAIT_FAIL);
         return true;
     }
 
@@ -324,16 +400,10 @@ static bool handle_cmd_seek(esp_player_stream_t *stream, const esp_player_cmd_ms
         player_sync_resume(stream->sync_handle);
     }
     prepare_pipelines_for_seek(stream);
-    seek_playback(stream, current_state);
+    player_seek_wait_result_t seek_result = seek_playback(stream, current_state);
 
     player_sync_set_seek_in_progress(stream->sync_handle, false);
-    stream->is_seeking = false;
-    if (stream->error_source == ESP_PLAYER_ERROR_SOURCE_NONE) {
-        esp_player_event_msg_t event_msg = {.event_type = ESP_PLAYER_EVENT_SEEK_DONE, .data = NULL, .data_len = 0};
-        player_send_event(stream, &event_msg);
-    } else {
-        player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
-    }
+    player_seek_finish(stream, seek_result);
     return true;
 }
 
@@ -657,28 +727,10 @@ static void enter_finished(esp_player_stream_t *stream, esp_player_state_t old_s
 
 static void enter_error(esp_player_stream_t *stream, esp_player_state_t old_state)
 {
-    /* Immutable per-value storage: queued ERROR events keep the exact source reported now
-     * even after stream->error_source is cleared on partial survival or a later run. */
-    static const esp_player_error_source_t k_error_sources[] = {
-        ESP_PLAYER_ERROR_SOURCE_NONE,
-        ESP_PLAYER_ERROR_SOURCE_EXTRACTOR,
-        ESP_PLAYER_ERROR_SOURCE_AUDIO_DECODER,
-        ESP_PLAYER_ERROR_SOURCE_AUDIO_RENDER,
-        ESP_PLAYER_ERROR_SOURCE_VIDEO_DECODER,
-        ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER,
-    };
     ESP_LOGE(TAG, "Entering ERROR state");
-    size_t src_idx = (size_t)stream->error_source;
-    if (src_idx >= sizeof(k_error_sources) / sizeof(k_error_sources[0])) {
-        src_idx = 0;
-    }
+    esp_player_error_source_t reported = stream->error_source;
     handle_error_state(stream, old_state);
-    esp_player_event_msg_t event_msg = {
-        .event_type = ESP_PLAYER_EVENT_ERROR,
-        .data = (void *)&k_error_sources[src_idx],
-        .data_len = sizeof(k_error_sources[src_idx]),
-    };
-    player_send_event(stream, &event_msg);
+    player_send_error_event(stream, reported);
 }
 
 static void prepare_pipelines_for_seek(esp_player_stream_t *stream)
@@ -747,14 +799,14 @@ static void _player_init_params(esp_player_stream_t *stream)
 static void start_playback(esp_player_stream_t *stream)
 {
     if ((stream->av_mask & ESP_PLAYER_MASK_AV) == 0) {
-        stream->start_pos_ms = 0;
+        stream->seek.start_pos_ms = 0;
         ESP_LOGE(TAG, "Invalid av_mask: 0x%x", stream->av_mask);
         player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
         return;
     }
     _player_init_params(stream);
     if (stream->error_source != ESP_PLAYER_ERROR_SOURCE_NONE) {
-        stream->start_pos_ms = 0;
+        stream->seek.start_pos_ms = 0;
         ESP_LOGE(TAG, "Init params failed (error_source=%d), transitioning to ERROR",
                  stream->error_source);
         player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
@@ -792,22 +844,22 @@ static void start_playback(esp_player_stream_t *stream)
     }
     // Sync handle lives for the entire player lifetime; reset runtime pts/flags before each run.
     player_sync_reset(stream->sync_handle);
-    /* start_pos_ms is where playback will begin. The render clock stays 0 until a frame is accepted. */
-    uint64_t pending_seek = stream->start_pos_ms;
+    /* seek.start_pos_ms is where playback will begin. The render clock stays 0 until a frame is accepted. */
+    uint64_t pending_seek = stream->seek.start_pos_ms;
     player_sync_set_seek_target(stream->sync_handle, pending_seek);
     if (stream->dec_frame_mode == ESP_PLAYER_DEC_FRAME_MODE_EXTRACTOR) {
         player_clear_all_queues(stream);
         start_decoder_by_mode(stream, ESP_PLAYER_MASK_AV);
     } else {
         if (player_prepare_frame_queues(stream) != ESP_PLAYER_ERR_OK) {
-            stream->start_pos_ms = 0;
+            stream->seek.start_pos_ms = 0;
             ESP_LOGE(TAG, "Failed to prepare frame queues, transitioning to ERROR");
             player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
             return;
         }
         start_decoder_by_mode(stream, (uint8_t)stream->av_mask);
     }
-    stream->start_pos_ms = 0;
+    stream->seek.start_pos_ms = 0;
     if (stream->error_source != ESP_PLAYER_ERROR_SOURCE_NONE && !player_any_pipe_expected(stream)) {
         ESP_LOGE(TAG, "Pipeline bring-up failed (error_source=%d), transitioning to ERROR",
                  stream->error_source);
@@ -957,7 +1009,10 @@ static void handle_error_state(esp_player_stream_t *stream, esp_player_state_t o
         deinit_video_path(stream);
         deinit_extractor_path(stream);
         xSemaphoreGive(stream->lock_resource);
-        player_clear_events(stream, _CTRL_ALL_EVENTS);
+        /* API ACK bits are cleared by the matching API before send and auto-cleared after a successful wait. */
+        const uint32_t api_ack_bits = _CTRL_PLAYER_RUN | _CTRL_PLAYER_PAUSED | _CTRL_PLAYER_RESUMED
+                                      | _CTRL_PLAYER_STOPPED | _CTRL_PLAYER_SEEKING;
+        player_clear_events(stream, _CTRL_ALL_EVENTS & ~api_ack_bits);
         SET_EVENTS_BY_STATE_IN_ERROR(stream, old_state);
         return;
     }
@@ -982,9 +1037,7 @@ static void handle_error_state(esp_player_stream_t *stream, esp_player_state_t o
     }
     /* Clear only the error_source that was just handled; preserve any new error_source
      * raised concurrently by the surviving path during teardown. */
-    __atomic_compare_exchange_n(&stream->error_source, &handled_source,
-                                ESP_PLAYER_ERROR_SOURCE_NONE, false,
-                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    atomic_compare_exchange_strong(&stream->error_source, &handled_source, ESP_PLAYER_ERROR_SOURCE_NONE);
     bool survivor_render_ready =
         (player_pipe_get_state(stream, PLAYER_PIPE_AUDIO_RENDER) == PLAYER_PIPE_STATE_RUNNING)
         || (player_pipe_get_state(stream, PLAYER_PIPE_VIDEO_RENDER) == PLAYER_PIPE_STATE_RUNNING);
@@ -999,14 +1052,64 @@ static void handle_error_state(esp_player_stream_t *stream, esp_player_state_t o
     player_complete_if_all_finished(stream);
 }
 
-static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_state)
+static player_seek_wait_result_t wait_seek_done(esp_player_stream_t *stream, uint32_t seek_done_bits)
+{
+    if (stream == NULL || stream->sync_evt == NULL) {
+        ESP_LOGE(TAG, "Seek wait failed: stream or sync event is NULL");
+        return PLAYER_SEEK_WAIT_FAIL;
+    }
+
+    const uint32_t interrupt_bits = _CTRL_PLAYER_SEEK_CANCEL | _CTRL_PLAYER_SEEK_ASYNC_ERROR;
+    uint32_t pending = seek_done_bits;
+    const uint32_t timeout_ms = stream->seek.timeout_ms;
+    const TickType_t budget_ticks = pdMS_TO_TICKS(timeout_ms);
+    const TickType_t start_tick = xTaskGetTickCount();
+
+    for (;;) {
+        TickType_t elapsed = xTaskGetTickCount() - start_tick;
+        TickType_t remain = 0;
+        if (pending != 0 && elapsed < budget_ticks) {
+            remain = budget_ticks - elapsed;
+        }
+        EventBits_t bits = xEventGroupWaitBits(stream->sync_evt, pending | interrupt_bits,
+                                               pdFALSE, pdFALSE, remain);
+        if (bits & _CTRL_PLAYER_SEEK_CANCEL) {
+            return PLAYER_SEEK_WAIT_CANCEL;
+        }
+        if (bits & _CTRL_PLAYER_SEEK_ASYNC_ERROR) {
+            player_clear_events(stream, _CTRL_PLAYER_SEEK_ASYNC_ERROR);
+        }
+        if (stream->error_source != ESP_PLAYER_ERROR_SOURCE_NONE) {
+            return PLAYER_SEEK_WAIT_FAIL;
+        }
+        pending &= ~bits;
+        if (pending == 0
+            || (__atomic_load_n(&stream->seek.fast_effective, __ATOMIC_ACQUIRE)
+                && (seek_done_bits & _CTRL_PLAYER_DECODER_AUDIO_SEEK_DONE)
+                && (bits & _CTRL_PLAYER_DECODER_AUDIO_SEEK_DONE))) {
+            return PLAYER_SEEK_WAIT_OK;
+        }
+        elapsed = xTaskGetTickCount() - start_tick;
+        if (elapsed >= budget_ticks) {
+            ESP_LOGW(TAG, "Seek decoder wait timeout: missing=0x%" PRIx32 " budget=%" PRIu32 " ms",
+                     pending, timeout_ms);
+            return PLAYER_SEEK_WAIT_TIMEOUT;
+        }
+    }
+}
+
+static player_seek_wait_result_t seek_playback(esp_player_stream_t *stream, esp_player_state_t old_state)
 {
     ESP_LOGI(TAG, "Seeking playback");
+    bool pipe_failed = false;
     player_clear_events(stream, _CTRL_PLAYER_DECODER_AUDIO_SEEK_DONE | _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE);
 
     esp_gmf_element_handle_t ext_el_seek = player_extractor_el(stream);
     if (ext_el_seek && player_pipe_get_state(stream, PLAYER_PIPE_EXTRACTOR) == PLAYER_PIPE_STATE_PAUSED) {
-        player_extractor_seek(ext_el_seek, player_sync_get_seek_target(stream->sync_handle));
+        if (player_extractor_seek(ext_el_seek, player_sync_get_seek_target(stream->sync_handle)) != ESP_GMF_ERR_OK) {
+            player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_EXTRACTOR, "seek extractor locate failed");
+            return PLAYER_SEEK_WAIT_FAIL;
+        }
     }
     ESP_LOGD(TAG, "%s:%d old_state=%s", __func__, __LINE__, get_state_name(old_state));
     if (stream->sync_handle) {
@@ -1041,7 +1144,6 @@ static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_st
     s_aud_ops->seek_flush_render(stream, &audio_render_el);
     s_vid_ops->seek_flush_render(stream, &video_render_el);
 
-    bool pipe_failed = false;
     if (player_pipe_get_state(stream, PLAYER_PIPE_EXTRACTOR) == PLAYER_PIPE_STATE_PAUSED) {
         if (esp_gmf_pipeline_resume(stream->extractor) != ESP_GMF_ERR_OK) {
             player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_EXTRACTOR, "seek resume extractor failed");
@@ -1051,14 +1153,14 @@ static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_st
         }
     } else if (player_pipe_is_expected(stream, PLAYER_PIPE_EXTRACTOR)) {
         player_close_input_io(stream);
-        stream->start_pos_ms = player_sync_get_seek_target(stream->sync_handle);
+        stream->seek.start_pos_ms = player_sync_get_seek_target(stream->sync_handle);
         player_pipe_bump_gen(stream, PLAYER_PIPE_EXTRACTOR);
         if (player_create_extractor_pipeline(stream) == ESP_PLAYER_ERR_OK) {
             player_pipe_set_state(stream, PLAYER_PIPE_EXTRACTOR, PLAYER_PIPE_STATE_STARTING);
         } else {
             pipe_failed = true;
         }
-        stream->start_pos_ms = 0;
+        stream->seek.start_pos_ms = 0;
     }
     if (s_aud_ops->seek_resume_or_create_decoder(stream) != ESP_PLAYER_ERR_OK) {
         pipe_failed = true;
@@ -1078,79 +1180,42 @@ static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_st
         player_sync_resume(stream->sync_handle);
     }
     uint32_t seek_done_bits = s_aud_ops->seek_done_bit(stream) | s_vid_ops->seek_done_bit(stream);
-    bool seek_timed_out = pipe_failed;
-    if (!seek_timed_out) {
-        seek_timed_out = s_aud_ops->seek_wait_decoder_done(stream, seek_done_bits);
+    player_seek_wait_result_t wait_result = PLAYER_SEEK_WAIT_OK;
+    if (pipe_failed) {
+        if (stream->error_source == ESP_PLAYER_ERROR_SOURCE_NONE) {
+            player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_EXTRACTOR, "seek pipeline restart failed");
+        }
+        wait_result = PLAYER_SEEK_WAIT_FAIL;
+    } else if (stream->error_source != ESP_PLAYER_ERROR_SOURCE_NONE) {
+        wait_result = PLAYER_SEEK_WAIT_FAIL;
+    } else {
+        wait_result = wait_seek_done(stream, seek_done_bits);
     }
-    if (!seek_timed_out) {
-        seek_timed_out = s_vid_ops->seek_wait_decoder_done(stream, seek_done_bits);
-    }
-    if (seek_timed_out) {
-        /**
-         * Timeout or pipeline restart failure routes through handle_error_state(); clear render
-         * flush flags first (and re-pause sync if seeking from PAUSED) so a surviving AV track
-         * does not keep render->is_seeking=true and drop every frame forever.
-         */
+    if (seek_done_bits != 0 || wait_result == PLAYER_SEEK_WAIT_FAIL || wait_result == PLAYER_SEEK_WAIT_CANCEL) {
         if (old_state == ESP_PLAYER_STATE_PAUSED && stream->sync_handle) {
             player_sync_pause(stream->sync_handle);
         }
-        s_aud_ops->seek_playing_disable_flush(stream, audio_render_el);
-        s_vid_ops->seek_playing_disable_flush(stream, video_render_el);
-        return;
-    }
-    ESP_LOGD(TAG, "%s-%d-old_state: %s-stream->main_state: %s\n", __func__, __LINE__, get_state_name(old_state), get_state_name(stream->main_state));
-
-    esp_gmf_db_handle_t aud_db_seek = player_audio_db(stream);
-    esp_gmf_db_handle_t vid_db_seek = player_video_db(stream);
-    if (old_state == ESP_PLAYER_STATE_PAUSED) {
-        int seek_has_expected_decoder =
-            (s_aud_ops->decoder_expected_running(stream) ? 1 : 0) | (s_vid_ops->decoder_expected_running(stream) ? 1 : 0);
-        if (seek_has_expected_decoder) {
-            if (stream->sync_handle) {
-                player_sync_pause(stream->sync_handle);
-            }
-            s_aud_ops->seek_paused_disable_flush(stream, audio_render_el);
-            s_vid_ops->seek_paused_disable_flush(stream, video_render_el);
-        } else {
-            if (stream->audio_side && stream->audio_side->data_bus) {
-                player_data_bus_reset_meta(stream->audio_side->data_bus);
-            }
-            if (stream->video_side && stream->video_side->data_bus) {
-                player_data_bus_reset_meta(stream->video_side->data_bus);
-            }
-            if (aud_db_seek) {
-                esp_gmf_db_abort(aud_db_seek);
-                esp_gmf_db_done_write(aud_db_seek);
-            }
-            if (vid_db_seek) {
-                esp_gmf_db_abort(vid_db_seek);
-                esp_gmf_db_done_write(vid_db_seek);
-            }
+        s_aud_ops->seek_disable_flush(audio_render_el);
+        s_vid_ops->seek_disable_flush(video_render_el);
+    } else {
+        if (stream->audio_side && stream->audio_side->data_bus) {
+            player_data_bus_reset_meta(stream->audio_side->data_bus);
         }
-
-    } else if (old_state == ESP_PLAYER_STATE_PLAYING || old_state == ESP_PLAYER_STATE_PREPARING) {
-        int seek_has_expected_decoder_play =
-            (s_aud_ops->decoder_expected_running(stream) ? 1 : 0) | (s_vid_ops->decoder_expected_running(stream) ? 1 : 0);
-        if (seek_has_expected_decoder_play) {
-            s_aud_ops->seek_playing_disable_flush(stream, audio_render_el);
-            s_vid_ops->seek_playing_disable_flush(stream, video_render_el);
-        } else {
-            if (stream->audio_side && stream->audio_side->data_bus) {
-                player_data_bus_reset_meta(stream->audio_side->data_bus);
-            }
-            if (stream->video_side && stream->video_side->data_bus) {
-                player_data_bus_reset_meta(stream->video_side->data_bus);
-            }
-            if (aud_db_seek) {
-                esp_gmf_db_abort(aud_db_seek);
-                esp_gmf_db_done_write(aud_db_seek);
-            }
-            if (vid_db_seek) {
-                esp_gmf_db_abort(vid_db_seek);
-                esp_gmf_db_done_write(vid_db_seek);
-            }
+        if (stream->video_side && stream->video_side->data_bus) {
+            player_data_bus_reset_meta(stream->video_side->data_bus);
+        }
+        esp_gmf_db_handle_t aud_db_seek = player_audio_db(stream);
+        esp_gmf_db_handle_t vid_db_seek = player_video_db(stream);
+        if (aud_db_seek) {
+            esp_gmf_db_abort(aud_db_seek);
+            esp_gmf_db_done_write(aud_db_seek);
+        }
+        if (vid_db_seek) {
+            esp_gmf_db_abort(vid_db_seek);
+            esp_gmf_db_done_write(vid_db_seek);
         }
     }
+    return wait_result;
 }
 
 static void start_decoder_by_mode(esp_player_stream_t *stream, uint8_t av_mask)
@@ -1227,11 +1292,18 @@ esp_player_err_t handle_state_cmd(esp_player_stream_t *stream, esp_player_cmd_ms
     }
 
     /* 2. Fall through to the (from, cmd) -> to lookup table. */
-    if (cmd->cmd_type == ESP_PLAYER_CMD_ERROR && cmd->data != NULL) {
+    if (cmd->cmd_type == ESP_PLAYER_CMD_ERROR) {
         esp_player_error_source_t cmd_src = (esp_player_error_source_t)(uintptr_t)cmd->data;
-        if (stream->error_source == ESP_PLAYER_ERROR_SOURCE_NONE) {
-            stream->error_source = cmd_src;
+        uint8_t pipe_id = (uint8_t)(cmd_src - ESP_PLAYER_ERROR_SOURCE_EXTRACTOR);
+        if (cmd_src < ESP_PLAYER_ERROR_SOURCE_EXTRACTOR
+            || cmd_src > ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER
+            || cmd->pipe_id != pipe_id
+            || cmd->pipe_gen != stream->pipe_gen[pipe_id]) {
+            ESP_LOGW(TAG, "Drop CMD_ERROR: source %d pipe %u gen %u",
+                     (int)cmd_src, cmd->pipe_id, cmd->pipe_gen);
+            return ESP_PLAYER_ERR_OK;
         }
+        stream->error_source = cmd_src;
     }
     for (size_t i = 0; i < sizeof(k_edges) / sizeof(k_edges[0]); i++) {
         const state_edge_t *e = &k_edges[i];
@@ -1290,14 +1362,38 @@ esp_player_err_t player_send_cmd(esp_player_stream_t *stream, esp_player_cmd_msg
 void player_report_error(esp_player_stream_t *stream, esp_player_error_source_t error_source,
                          const char *reason)
 {
+    if (error_source < ESP_PLAYER_ERROR_SOURCE_EXTRACTOR
+        || error_source > ESP_PLAYER_ERROR_SOURCE_VIDEO_RENDER) {
+        ESP_LOGE(TAG, "Report error failed: invalid source %d", (int)error_source);
+        return;
+    }
+
+    /* Snapshot generation before log/wake so a later teardown cannot stamp a newer gen. */
+    uint8_t pipe_id = (uint8_t)(error_source - ESP_PLAYER_ERROR_SOURCE_EXTRACTOR);
+    uint16_t pipe_gen = stream->pipe_gen[pipe_id];
+    esp_player_error_source_t expected = ESP_PLAYER_ERROR_SOURCE_NONE;
+    bool claimed = false;
+
+    portENTER_CRITICAL(&stream->seek.lock);
+    bool first = atomic_compare_exchange_strong(&stream->error_source, &expected, error_source);
+    claimed = player_seek_in_progress(stream) && (first || expected == error_source);
+    portEXIT_CRITICAL(&stream->seek.lock);
+    if (first) {
+        ESP_LOGE(ESP_PLAYER_TAG, "Error source raised: %d (%s)", error_source, reason ? reason : "");
+    }
+    if (claimed) {
+        player_set_events(stream, _CTRL_PLAYER_SEEK_ASYNC_ERROR);
+        return;
+    }
+
     /* Raise before sending: port loops check `stream->error_source` immediately, and
      * `cmd.data` also carries the source value so a concurrent partial-error clear
      * cannot lose a queued error command's source. */
-    player_raise_error_source(stream, error_source, reason);
     esp_player_cmd_msg_t cmd = {
         .cmd_type = ESP_PLAYER_CMD_ERROR,
         .data = (void *)(uintptr_t)error_source,
-        .data_len = 0,
+        .pipe_id = pipe_id,
+        .pipe_gen = pipe_gen,
     };
     player_send_cmd(stream, &cmd);
 }

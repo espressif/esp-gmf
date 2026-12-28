@@ -67,6 +67,7 @@ esp_player_err_t player_sync_set_seek_target(player_sync_handle_t handle, uint64
 uint64_t player_sync_get_seek_target(player_sync_handle_t handle);
 esp_player_err_t player_sync_set_seek_in_progress(player_sync_handle_t handle, bool in_progress);
 bool player_sync_get_seek_in_progress(player_sync_handle_t handle);
+bool player_sync_is_stopping_or_seeking(player_sync_handle_t handle);
 
 #ifdef __cplusplus
 }

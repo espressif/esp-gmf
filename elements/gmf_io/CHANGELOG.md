@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.1
+
+### Bug Fixes
+
+- Fixed gzip failures from duplicate Content-Encoding by creating one gzip decoder per HTTP response
+- Resume HTTP at the prefetched offset and skip decoded bytes on gzip seeks and reconnects
+
 ## v1.2.0
 
 ### Changes

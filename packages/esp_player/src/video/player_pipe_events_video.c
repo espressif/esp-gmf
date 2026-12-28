@@ -39,7 +39,7 @@ esp_gmf_err_t _video_decoder_pipe_event_handler(esp_gmf_event_pkt_t *event, void
                 break;
             case ESP_GMF_EVENT_STATE_STOPPED:
                 ESP_LOGD(TAG, "Video decoder stopped");
-                if (stream->is_seeking) {
+                if (player_seek_in_progress(stream)) {
                     ESP_LOGD(TAG, "Video decoder stopped seeking");
                     player_set_events(stream, _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE);
                 }
@@ -51,7 +51,7 @@ esp_gmf_err_t _video_decoder_pipe_event_handler(esp_gmf_event_pkt_t *event, void
                 if (vid_db) {
                     esp_gmf_db_done_write(vid_db);
                 }
-                if (stream->is_seeking) {
+                if (player_seek_in_progress(stream)) {
                     ESP_LOGD(TAG, "Video decoder finished seeking");
                     player_set_events(stream, _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE);
                 }

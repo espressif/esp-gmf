@@ -72,7 +72,12 @@ static esp_player_err_t pt_event_cb(esp_player_event_msg_t *event, void *user_ct
             break;
         case ESP_PLAYER_EVENT_ERROR:
             c->error_count++;
-            ESP_LOGW(TAG, "[stream%u] ERROR", c->stream_idx);
+            if (event->data != NULL && event->data_len >= sizeof(esp_player_error_source_t)) {
+                c->last_error_source = *(esp_player_error_source_t *)event->data;
+            } else {
+                c->last_error_source = ESP_PLAYER_ERROR_SOURCE_NONE;
+            }
+            ESP_LOGW(TAG, "[stream%u] ERROR source=%d", c->stream_idx, (int)c->last_error_source);
             xEventGroupSetBits(c->event_group, PT_EVT_ERROR);
             break;
         case ESP_PLAYER_EVENT_BUFFERING:
@@ -137,7 +142,10 @@ void __wrap_tearDown(void)
 
 pt_ctx_t *pt_fixture_get_slot(uint8_t slot)
 {
-    TEST_ASSERT_LESS_THAN_UINT8_MESSAGE(PT_MAX_STREAMS, slot, "slot index out of range");
+    if (slot >= PT_MAX_STREAMS) {
+        TEST_FAIL_MESSAGE("slot index out of range");
+        return NULL;
+    }
     return &s_slots[slot];
 }
 

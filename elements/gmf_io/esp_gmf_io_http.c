@@ -21,6 +21,13 @@
 
 #define HTTP_MAX_CONNECT_TIMES   (5)
 #define HTTP_MAX_REDIRECT_TIMES  (10)  /*!< Same as the esp_http_client default max_redirection_count */
+#define HTTP_GZIP_CHUNK_SIZE     (1024)
+
+typedef enum {
+    HTTP_CONTENT_IDENTITY = 0,  /*!< No encoding or identity */
+    HTTP_CONTENT_GZIP,          /*!< gzip */
+    HTTP_CONTENT_UNSUPPORTED,   /*!< Other Content-Encoding */
+} http_content_encoding_t;
 
 /**
  * @brief  Http io context in GMF
@@ -31,17 +38,19 @@ typedef struct http_io {
     esp_http_client_handle_t  client;               /*!< The http client handle */
     int                       _errno;               /*!< Errno code for http */
     int                       connect_times;        /*!< Max reconnect times */
-    bool                      gzip_encoding;        /*!< Content is encoded */
+    http_content_encoding_t   content_encoding;     /*!< Content-Encoding of the current response */
     gzip_miniz_handle_t       gzip;                 /*!< GZIP instance */
-    bool                      range_not_supported;  /*!< Server ignored Range and returns 200 with the full body */
+    bool                      range_not_supported;  /*!< Do not send Range; skip body or decoded bytes instead */
+    bool                      encoding_locked;      /*!< Encoding frozen after reader headers are fetched */
     uint64_t                  skip_bytes;           /*!< Bytes still to drop before the body reaches the seek position */
+    uint64_t                  resume_pos;           /*!< Next logical byte after HTTP prefetch */
 } http_stream_t;
 
 static const char *TAG = "ESP_GMF_HTTP";
 
-#define HTTP_IO_IS_ABORTED(http)                                    \
-    ((http)->base.seek_pos != UINT64_MAX                            \
-     || __atomic_load_n(&(http)->base._is_abort, __ATOMIC_ACQUIRE)  \
+#define HTTP_IO_IS_ABORTED(http)                                                \
+    ((__atomic_load_n(&(http)->base.seek_pos, __ATOMIC_ACQUIRE) != UINT64_MAX)  \
+     || __atomic_load_n(&(http)->base._is_abort, __ATOMIC_ACQUIRE)              \
      || __atomic_load_n(&(http)->base._is_hold, __ATOMIC_ACQUIRE))
 
 static esp_gmf_err_t _http_close(esp_gmf_io_handle_t self);
@@ -53,29 +62,33 @@ static int _gzip_read_data(uint8_t *data, int size, void *ctx)
     return esp_http_client_read(http->client, (char *)data, size);
 }
 
+static void _http_reset_encoding(http_stream_t *http)
+{
+    if (http->gzip) {
+        gzip_miniz_deinit(http->gzip);
+        http->gzip = NULL;
+    }
+    http->content_encoding = HTTP_CONTENT_IDENTITY;
+    http->encoding_locked = false;
+}
+
 static esp_gmf_err_t _http_event_handle(esp_http_client_event_t *evt)
 {
     http_stream_t *http = (http_stream_t *)evt->user_data;
-    if (evt->event_id != HTTP_EVENT_ON_HEADER) {
+    if (!http->encoding_locked && (evt->event_id == HTTP_EVENT_ON_DATA)) {
+        http->encoding_locked = true;
         return ESP_GMF_ERR_OK;
     }
-    if (strcasecmp(evt->header_key, "Content-Encoding") == 0) {
-        if (strcasecmp(evt->header_value, "identity") == 0) {
+    if ((evt->event_id != HTTP_EVENT_ON_HEADER) || http->encoding_locked) {
+        return ESP_GMF_ERR_OK;
+    }
+    if (evt->header_key && evt->header_value && (strcasecmp(evt->header_key, "Content-Encoding") == 0)) {
+        if (http->content_encoding == HTTP_CONTENT_UNSUPPORTED || strcasecmp(evt->header_value, "identity") == 0) {
             return ESP_GMF_ERR_OK;
         }
-        http->gzip_encoding = true;
-        if (strcasecmp(evt->header_value, "gzip") == 0) {
-            gzip_miniz_cfg_t cfg = {
-                .chunk_size = 1024,
-                .ctx = http,
-                .read_cb = _gzip_read_data,
-            };
-            http->gzip = gzip_miniz_init(&cfg);
-        }
-        if (http->gzip == NULL) {
-            ESP_LOGE(TAG, "Content-Encoding %s not supported", evt->header_value);
-            return ESP_GMF_ERR_FAIL;
-        }
+        http->content_encoding = (strcasecmp(evt->header_value, "gzip") == 0)
+                                     ? HTTP_CONTENT_GZIP
+                                     : HTTP_CONTENT_UNSUPPORTED;
     }
     return ESP_GMF_ERR_OK;
 }
@@ -98,7 +111,7 @@ static int dispatch_hook(esp_gmf_io_handle_t self, http_stream_event_id_t type, 
 
 static int _http_read_data(http_stream_t *http, char *buffer, int len)
 {
-    if (http->gzip_encoding == false) {
+    if (http->gzip == NULL) {
         return esp_http_client_read(http->client, buffer, len);
     }
     // use gzip to uncompress data
@@ -139,7 +152,7 @@ static esp_gmf_err_t _http_get_score(esp_gmf_io_handle_t handle, const char *url
     return ESP_GMF_ERR_OK;
 }
 
-static esp_gmf_err_t _http_open(esp_gmf_io_handle_t self)
+static esp_gmf_err_t _http_open_internal(esp_gmf_io_handle_t self, bool resume)
 {
     http_stream_t *http = (http_stream_t *)self;
     esp_gmf_err_t err;
@@ -151,6 +164,11 @@ static esp_gmf_err_t _http_open(esp_gmf_io_handle_t self)
     http->skip_bytes = 0;
     esp_gmf_info_file_t info = {0};
     esp_gmf_io_get_info((esp_gmf_io_handle_t)http, &info);
+    if (resume) {
+        info.pos = http->resume_pos;
+    } else {
+        http->resume_pos = info.pos;
+    }
     char *uri = (char *)info.uri;
     if (uri == NULL) {
         ESP_LOGE(TAG, "Error open connection, uri = NULL");
@@ -188,7 +206,7 @@ static esp_gmf_err_t _http_open(esp_gmf_io_handle_t self)
     }
     if (info.pos && (http->range_not_supported == false)) {
         char rang_header[32];
-        snprintf(rang_header, 32, "bytes=%d-", (int)info.pos);
+        snprintf(rang_header, sizeof(rang_header), "bytes=%llu-", (unsigned long long)info.pos);
         esp_http_client_set_header(http->client, "Range", rang_header);
     } else {
         esp_http_client_delete_header(http->client, "Range");
@@ -217,11 +235,7 @@ _stream_redirect:
         err = ESP_GMF_ERR_ABORT;
         goto _open_fail;
     }
-    if (http->gzip_encoding) {
-        gzip_miniz_deinit(http->gzip);
-        http->gzip = NULL;
-        http->gzip_encoding = false;
-    }
+    _http_reset_encoding(http);
     if ((err = esp_http_client_open(http->client, post_len)) != ESP_GMF_ERR_OK) {
         ESP_LOGE(TAG, "Failed to open http stream");
         goto _open_fail;
@@ -254,12 +268,16 @@ _stream_redirect:
      * Due to the total byte of content has been changed after seek, set info.total_bytes at beginning only.
      */
     int64_t cur_pos = esp_http_client_fetch_headers(http->client);
-    esp_gmf_io_get_info((esp_gmf_io_handle_t)http, &info);
+    http->encoding_locked = true;
+    if (cur_pos < 0) {
+        ESP_LOGE(TAG, "Fetch HTTP headers failed, ret: %lld", (long long)cur_pos);
+        err = ESP_GMF_ERR_FAIL;
+        goto _open_fail;
+    }
     if (info.pos <= 0) {
         info.size = cur_pos;
     }
 
-    ESP_LOGI(TAG, "The total size is %d bytes", (int)info.size);
     int status_code = esp_http_client_get_status_code(http->client);
     if (status_code == 301 || status_code == 302) {
         if (++redirect_times > HTTP_MAX_REDIRECT_TIMES) {
@@ -279,16 +297,36 @@ _stream_redirect:
         err = ESP_GMF_ERR_FAIL;
         goto _open_fail;
     }
-    if (http->gzip_encoding && http->gzip == NULL) {
-        ESP_LOGE(TAG, "Unsupported Content-Encoding, no decoder available");
+    if (http->content_encoding == HTTP_CONTENT_UNSUPPORTED) {
+        ESP_LOGE(TAG, "Content-Encoding not supported");
         err = ESP_GMF_ERR_FAIL;
         goto _open_fail;
     }
+    if (http->content_encoding == HTTP_CONTENT_GZIP) {
+        if ((status_code == 206) && (info.pos > 0)) {
+            ESP_LOGE(TAG, "Partial gzip response cannot be decoded, status 206, pos %llu", (unsigned long long)info.pos);
+            err = ESP_GMF_ERR_FAIL;
+            goto _open_fail;
+        }
+        gzip_miniz_cfg_t cfg = {
+            .chunk_size = HTTP_GZIP_CHUNK_SIZE,
+            .ctx = http,
+            .read_cb = _gzip_read_data,
+        };
+        http->gzip = gzip_miniz_init(&cfg);
+        if (http->gzip == NULL) {
+            ESP_LOGE(TAG, "Failed to create gzip decoder");
+            err = ESP_GMF_ERR_FAIL;
+            goto _open_fail;
+        }
+        info.size = 0;
+        http->range_not_supported = true;
+    }
+    ESP_LOGI(TAG, "The total size is %d bytes", (int)info.size);
     if (info.pos > 0 && status_code == 200) {
         http->range_not_supported = true;
         http->skip_bytes = info.pos;
-        ESP_LOGW(TAG, "Server ignored HTTP Range (status 200), [%p-%s], skip %llu bytes on read",
-                 http, OBJ_GET_TAG(http), info.pos);
+        ESP_LOGW(TAG, "HTTP status 200 at offset %llu, skip body bytes on read", (unsigned long long)info.pos);
     }
     esp_gmf_io_set_size(self, info.size);
     http->is_open = true;
@@ -298,6 +336,11 @@ _stream_redirect:
 _open_fail:
     _http_close(self);
     return err;
+}
+
+static esp_gmf_err_t _http_open(esp_gmf_io_handle_t self)
+{
+    return _http_open_internal(self, false);
 }
 
 static esp_gmf_err_t _http_prev_close(esp_gmf_io_handle_t self)
@@ -332,11 +375,7 @@ static esp_gmf_err_t _http_close(esp_gmf_io_handle_t self)
     http_stream_t *http = (http_stream_t *)self;
     ESP_LOGD(TAG, "_http_close, %p", http);
     http->is_open = false;
-    if (http->gzip) {
-        gzip_miniz_deinit(http->gzip);
-        http->gzip = NULL;
-    }
-    http->gzip_encoding = false;
+    _http_reset_encoding(http);
     if (http->client) {
         esp_http_client_close(http->client);
         esp_http_client_cleanup(http->client);
@@ -350,7 +389,7 @@ static esp_gmf_err_t _http_reconnect(esp_gmf_io_handle_t self)
     esp_gmf_err_t err = ESP_GMF_ERR_OK;
     ESP_GMF_NULL_CHECK(TAG, self, return ESP_GMF_ERR_FAIL);
     err |= _http_close(self);
-    err |= _http_open(self);
+    err |= _http_open_internal(self, true);
     return err;
 }
 
@@ -428,6 +467,7 @@ static esp_gmf_err_io_t _http_acquire_read(esp_gmf_io_handle_t handle, void *pay
     ESP_LOGD(TAG, "Read len: %d-%ld", rlen, wanted_size);
     if (rlen > 0) {
         pload->valid_size = rlen;
+        http->resume_pos += (uint64_t)rlen;
         http->connect_times = 0;
     } else if (rlen == 0) {
         pload->valid_size = 0;

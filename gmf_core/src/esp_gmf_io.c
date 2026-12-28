@@ -7,27 +7,43 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include "esp_gmf_io.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "esp_log.h"
+#include "esp_gmf_io.h"
 #include "esp_gmf_info_file.h"
 #include "esp_gmf_oal_mem.h"
 #include "esp_gmf_oal_sys.h"
 #include "esp_gmf_job.h"
 #include "esp_gmf_new_databus.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 
-static const char *TAG = "ESP_GMF_IO";
-
-#define IO_EVT_TASK_BLOCK_RUN_BIT  BIT(0)
-#define IO_EVT_TASK_HOLD_DONE_BIT  BIT(1)
-#define IO_EVT_TASK_SEEK_DONE_BIT  BIT(2)
-#define IO_EVT_TASK_SEEK_FAIL_BIT  BIT(3)
+/* Async reader seek: the caller handles cache hits without a driver seek.
+ *
+ * Caller (cache miss)                         IO task
+ * Publish seek_pos, abort data bus ---------> Wait for SEEK_READY
+ * Finish prev_close (if provided)                 |
+ * Set SEEK_READY ---------------------------> Reset data bus, call driver seek
+ * Wait for SEEK_DONE or BLOCK_RUN <---------- SEEK_DONE (+ SEEK_FAIL on error)
+ *
+ * SEEK_DONE takes precedence. BLOCK_RUN alone means the job exited before
+ * handling the request: restart once and signal SEEK_READY again, or cancel on failure.
+ */
+#define IO_EVT_TASK_BLOCK_RUN_BIT     BIT(0)
+#define IO_EVT_TASK_HOLD_DONE_BIT     BIT(1)
+#define IO_EVT_TASK_SEEK_DONE_BIT     BIT(2)
+#define IO_EVT_TASK_SEEK_FAIL_BIT     BIT(3)
+#define IO_EVT_TASK_SEEK_READY_BIT    BIT(4)
+#define IO_EVT_TASK_RESTART_FAIL_BIT  BIT(5)
 
 #define ESP_GMF_IO_SEEK_POS_INVALID  UINT64_MAX
 
 #define IO_FLAG_LOAD(flag)        __atomic_load_n(&(flag), __ATOMIC_ACQUIRE)
 #define IO_FLAG_STORE(flag, val)  __atomic_store_n(&(flag), (val), __ATOMIC_RELEASE)
+
+static const char *TAG = "ESP_GMF_IO";
+static const EventBits_t IO_EVT_TASK_ALL_BITS = IO_EVT_TASK_BLOCK_RUN_BIT | IO_EVT_TASK_HOLD_DONE_BIT
+                                                | IO_EVT_TASK_SEEK_DONE_BIT | IO_EVT_TASK_SEEK_FAIL_BIT
+                                                | IO_EVT_TASK_SEEK_READY_BIT | IO_EVT_TASK_RESTART_FAIL_BIT;
 
 static esp_gmf_err_t esp_gmf_io_update_speed_stats(esp_gmf_io_handle_t handle, uint32_t bytes, uint64_t time_ms)
 {
@@ -96,7 +112,7 @@ static esp_gmf_job_err_t io_process_read(esp_gmf_io_handle_t handle)
             esp_gmf_db_abort(io->data_bus);
             /* A pending seek shuts down a blocking driver read (e.g. HTTP recv). Treat that
              * as abort so the IO task can run the seek instead of stopping on FAIL. */
-            if (io->seek_pos != ESP_GMF_IO_SEEK_POS_INVALID) {
+            if (IO_FLAG_LOAD(io->seek_pos) != ESP_GMF_IO_SEEK_POS_INVALID) {
                 job_err = ESP_GMF_JOB_ERR_ABORT;
             } else {
                 job_err = ESP_GMF_JOB_ERR_FAIL;
@@ -196,13 +212,26 @@ static esp_gmf_job_err_t esp_gmf_io_process(esp_gmf_io_handle_t handle, void *pa
 {
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_JOB_ERR_FAIL);
     esp_gmf_io_t *io = (esp_gmf_io_t *)handle;
-    if (io->seek_pos != ESP_GMF_IO_SEEK_POS_INVALID) {
+    uint64_t seek_pos = IO_FLAG_LOAD(io->seek_pos);
+    if (seek_pos != ESP_GMF_IO_SEEK_POS_INVALID) {
+        /* Worker may be unblocked by db_abort and must wait until prev_close
+         * returns before replacing the connection. */
+        EventBits_t bits = xEventGroupWaitBits((EventGroupHandle_t)io->evt_group, IO_EVT_TASK_SEEK_READY_BIT,
+                                               pdTRUE, pdFALSE, portMAX_DELAY);
+        if (bits & IO_EVT_TASK_RESTART_FAIL_BIT) {
+            IO_FLAG_STORE(io->seek_pos, ESP_GMF_IO_SEEK_POS_INVALID);
+            ESP_LOGE(TAG, "IO seek canceled: task restart failed");
+            return ESP_GMF_JOB_ERR_FAIL;
+        }
         esp_gmf_db_reset(io->data_bus);
-        esp_gmf_err_t ret = io->seek(handle, io->seek_pos);
-        io->seek_pos = ESP_GMF_IO_SEEK_POS_INVALID;
+        esp_gmf_err_t ret = io->seek(handle, seek_pos);
+        IO_FLAG_STORE(io->seek_pos, ESP_GMF_IO_SEEK_POS_INVALID);
         /* Report the seek result to the waiting caller together with the completion */
-        xEventGroupSetBits((EventGroupHandle_t)io->evt_group,
-                           (ret == ESP_GMF_ERR_OK) ? IO_EVT_TASK_SEEK_DONE_BIT : (IO_EVT_TASK_SEEK_DONE_BIT | IO_EVT_TASK_SEEK_FAIL_BIT));
+        EventBits_t done_bits = IO_EVT_TASK_SEEK_DONE_BIT;
+        if (ret != ESP_GMF_ERR_OK) {
+            done_bits |= IO_EVT_TASK_SEEK_FAIL_BIT;
+        }
+        xEventGroupSetBits((EventGroupHandle_t)io->evt_group, done_bits);
         if (ret != ESP_GMF_ERR_OK) {
             ESP_LOGE(TAG, "IO seek failed, [%p-%s]", io, OBJ_GET_TAG(io));
             return ESP_GMF_JOB_ERR_FAIL;
@@ -220,7 +249,8 @@ static esp_gmf_job_err_t esp_gmf_io_process(esp_gmf_io_handle_t handle, void *pa
     } else if (io->dir == ESP_GMF_IO_DIR_WRITER) {
         ret = io_process_write(handle);
     }
-    if (ret == ESP_GMF_JOB_ERR_ABORT && (IO_FLAG_LOAD(io->_is_hold) || io->seek_pos != ESP_GMF_IO_SEEK_POS_INVALID)) {
+    if (ret == ESP_GMF_JOB_ERR_ABORT
+        && (IO_FLAG_LOAD(io->_is_hold) || (IO_FLAG_LOAD(io->seek_pos) != ESP_GMF_IO_SEEK_POS_INVALID))) {
         return ESP_GMF_JOB_ERR_OK;
     }
     return ret;
@@ -231,8 +261,8 @@ static esp_gmf_err_t io_register_task(esp_gmf_io_handle_t handle)
     esp_gmf_io_t *io = (esp_gmf_io_t *)handle;
     char name[ESP_GMF_JOB_LABLE_MAX_LEN] = "";
     esp_gmf_job_str_cat(name, ESP_GMF_JOB_LABLE_MAX_LEN, OBJ_GET_TAG(io), ESP_GMF_JOB_STR_PROCESS, strlen(ESP_GMF_JOB_STR_PROCESS));
-    esp_gmf_task_register_ready_job(io->task_hd, name, esp_gmf_io_process, ESP_GMF_JOB_TIMES_INFINITE, handle, true);
-    return ESP_GMF_ERR_OK;
+    return esp_gmf_task_register_ready_job(io->task_hd, name, esp_gmf_io_process,
+                                           ESP_GMF_JOB_TIMES_INFINITE, handle, true);
 }
 
 static esp_gmf_err_t esp_gmf_io_task_evt(esp_gmf_event_pkt_t *pkt, void *ctx)
@@ -246,6 +276,58 @@ static esp_gmf_err_t esp_gmf_io_task_evt(esp_gmf_event_pkt_t *pkt, void *ctx)
         }
     }
     return ESP_GMF_ERR_OK;
+}
+
+static bool io_restart_failed(const esp_gmf_io_t *io)
+{
+    EventGroupHandle_t evt = (EventGroupHandle_t)io->evt_group;
+    return (evt != NULL) && ((xEventGroupGetBits(evt) & IO_EVT_TASK_RESTART_FAIL_BIT) != 0);
+}
+
+static void io_seek_abort_pending(esp_gmf_io_t *io)
+{
+    EventGroupHandle_t evt = (EventGroupHandle_t)io->evt_group;
+    IO_FLAG_STORE(io->seek_pos, ESP_GMF_IO_SEEK_POS_INVALID);
+    xEventGroupClearBits(evt, IO_EVT_TASK_SEEK_READY_BIT);
+    xEventGroupSetBits(evt, IO_EVT_TASK_SEEK_FAIL_BIT);
+}
+
+static esp_gmf_err_t io_wait_seek_result(esp_gmf_io_t *io)
+{
+    EventGroupHandle_t evt = (EventGroupHandle_t)io->evt_group;
+    bool restarted = false;
+
+    for (;;) {
+        xEventGroupSetBits(evt, IO_EVT_TASK_SEEK_READY_BIT);
+        EventBits_t bits = xEventGroupWaitBits(evt, IO_EVT_TASK_SEEK_DONE_BIT | IO_EVT_TASK_BLOCK_RUN_BIT,
+                                               pdFALSE, pdFALSE, portMAX_DELAY);
+        if (bits & IO_EVT_TASK_SEEK_DONE_BIT) {
+            return (bits & IO_EVT_TASK_SEEK_FAIL_BIT) ? ESP_GMF_ERR_FAIL : ESP_GMF_ERR_OK;
+        }
+        if (!restarted && (bits & IO_EVT_TASK_BLOCK_RUN_BIT)) {
+            xEventGroupClearBits(evt, IO_EVT_TASK_SEEK_READY_BIT);
+            restarted = true;
+            esp_gmf_err_t ret = esp_gmf_task_reset(io->task_hd);
+            if (ret == ESP_GMF_ERR_OK) {
+                ret = io_register_task(io);
+            }
+            if (ret != ESP_GMF_ERR_OK) {
+                ESP_LOGE(TAG, "Async seek restart failed: register ret=%d", ret);
+                io_seek_abort_pending(io);
+                return ret;
+            }
+            xEventGroupClearBits(evt, IO_EVT_TASK_BLOCK_RUN_BIT);
+            ret = esp_gmf_task_run(io->task_hd);
+            if (ret != ESP_GMF_ERR_OK) {
+                xEventGroupSetBits(evt, IO_EVT_TASK_RESTART_FAIL_BIT | IO_EVT_TASK_SEEK_READY_BIT);
+                return ret;
+            }
+            continue;
+        }
+        ESP_LOGE(TAG, "Async seek failed: task stopped before seek completed");
+        io_seek_abort_pending(io);
+        return ESP_GMF_ERR_FAIL;
+    }
 }
 
 esp_gmf_err_t esp_gmf_io_init(esp_gmf_io_handle_t handle, esp_gmf_io_cfg_t *io_cfg)
@@ -335,7 +417,7 @@ esp_gmf_err_t esp_gmf_io_open(esp_gmf_io_handle_t handle)
     IO_FLAG_STORE(io->_is_done, 0);
     IO_FLAG_STORE(io->_is_abort, 0);
     IO_FLAG_STORE(io->_is_hold, 0);
-    io->seek_pos = ESP_GMF_IO_SEEK_POS_INVALID;
+    IO_FLAG_STORE(io->seek_pos, ESP_GMF_IO_SEEK_POS_INVALID);
     io->task_timeout_ms = 1000;
     io->evt_group = NULL;
     if (io->open == NULL) {
@@ -428,10 +510,25 @@ esp_gmf_err_t esp_gmf_io_seek(esp_gmf_io_handle_t handle, uint64_t seek_byte_pos
     }
     int ret = ESP_GMF_ERR_OK;
     if (io->data_bus && io->task_hd) {
-        if (seek_in_cache(io, seek_byte_pos) == ESP_GMF_ERR_OK) {
+        EventGroupHandle_t evt = (EventGroupHandle_t)io->evt_group;
+        if (seek_byte_pos == ESP_GMF_IO_SEEK_POS_INVALID) {
+            ESP_LOGE(TAG, "Async seek rejected: position UINT64_MAX is reserved");
+            return ESP_GMF_ERR_OUT_OF_RANGE;
+        }
+        if (evt == NULL) {
+            ESP_LOGE(TAG, "Async seek failed: event group is NULL");
+            return ESP_GMF_ERR_INVALID_STATE;
+        }
+        EventBits_t bits = xEventGroupGetBits(evt);
+        if (bits & IO_EVT_TASK_RESTART_FAIL_BIT) {
+            ESP_LOGE(TAG, "Async seek rejected: previous restart failed");
+            return ESP_GMF_ERR_INVALID_STATE;
+        }
+        if (!(bits & IO_EVT_TASK_SEEK_FAIL_BIT) && (seek_in_cache(io, seek_byte_pos) == ESP_GMF_ERR_OK)) {
             return ESP_GMF_ERR_OK;
         }
-        io->seek_pos = seek_byte_pos;
+        xEventGroupClearBits(evt, IO_EVT_TASK_SEEK_FAIL_BIT | IO_EVT_TASK_SEEK_DONE_BIT);
+        IO_FLAG_STORE(io->seek_pos, seek_byte_pos);
         /* Set position as subclasses might rely on the updated position to perform the seek (e.g., HTTP range header) */
         esp_gmf_io_set_pos(io, seek_byte_pos);
         esp_gmf_db_abort(io->data_bus);
@@ -439,22 +536,12 @@ esp_gmf_err_t esp_gmf_io_seek(esp_gmf_io_handle_t handle, uint64_t seek_byte_pos
         if (io->dir == ESP_GMF_IO_DIR_READER && io->prev_close) {
             io->prev_close(io);
         }
-        esp_gmf_event_state_t st;
-        esp_gmf_task_get_state(io->task_hd, &st);
-        if (st == ESP_GMF_EVENT_STATE_FINISHED || st == ESP_GMF_EVENT_STATE_STOPPED || st == ESP_GMF_EVENT_STATE_ERROR) {
-            ESP_LOGI(TAG, "Task is %s, restarting for seek...", esp_gmf_event_get_state_str(st));
-            esp_gmf_task_reset(io->task_hd);
-            io_register_task(handle);
-            esp_gmf_task_run(io->task_hd);
+        /* BLOCK_RUN may arrive after DONE; leave it for the next seek or writer close. */
+        ret = io_wait_seek_result(io);
+        if (ret != ESP_GMF_ERR_OK) {
+            esp_gmf_io_set_pos(io, info.pos);
+            return ret;
         }
-        ESP_LOGD(TAG, "Async seek requested, [%p-%s], to %llu", io, OBJ_GET_TAG(io), seek_byte_pos);
-        EventBits_t bits = xEventGroupWaitBits((EventGroupHandle_t)io->evt_group, IO_EVT_TASK_SEEK_DONE_BIT | IO_EVT_TASK_SEEK_FAIL_BIT,
-                                               pdTRUE, pdFALSE, portMAX_DELAY);
-        if (bits & IO_EVT_TASK_SEEK_FAIL_BIT) {
-            ESP_LOGE(TAG, "Async seek failed, [%p-%s], to %llu", io, OBJ_GET_TAG(io), seek_byte_pos);
-            return ESP_GMF_ERR_FAIL;
-        }
-        ESP_LOGD(TAG, "Async seek done, [%p-%s], to %llu", io, OBJ_GET_TAG(io), seek_byte_pos);
     } else {
         /* Set position as subclasses might rely on the updated position to perform the seek (e.g., HTTP range header) */
         esp_gmf_io_set_pos(io, seek_byte_pos);
@@ -762,9 +849,13 @@ esp_gmf_err_t esp_gmf_io_reset(esp_gmf_io_handle_t handle)
     esp_gmf_io_t *io = (esp_gmf_io_t *)handle;
     int ret = ESP_GMF_ERR_OK;
 
+    if (io_restart_failed(io)) {
+        ESP_LOGE(TAG, "Reset failed: previous seek restart failed");
+        return ESP_GMF_ERR_INVALID_STATE;
+    }
     IO_FLAG_STORE(io->_is_done, 0);
     IO_FLAG_STORE(io->_is_abort, 0);
-    io->seek_pos = ESP_GMF_IO_SEEK_POS_INVALID;
+    IO_FLAG_STORE(io->seek_pos, ESP_GMF_IO_SEEK_POS_INVALID);
     esp_gmf_io_set_pos(handle, 0);
     esp_gmf_io_set_size(handle, 0);
 
@@ -776,8 +867,7 @@ esp_gmf_err_t esp_gmf_io_reset(esp_gmf_io_handle_t handle)
     }
     if (io->task_hd) {
         IO_FLAG_STORE(io->_is_hold, 0);
-        xEventGroupClearBits((EventGroupHandle_t)io->evt_group,
-                             IO_EVT_TASK_BLOCK_RUN_BIT | IO_EVT_TASK_HOLD_DONE_BIT | IO_EVT_TASK_SEEK_DONE_BIT | IO_EVT_TASK_SEEK_FAIL_BIT);
+        xEventGroupClearBits((EventGroupHandle_t)io->evt_group, IO_EVT_TASK_ALL_BITS);
         esp_gmf_task_reset(io->task_hd);
         io_register_task(handle);
     }
@@ -790,12 +880,16 @@ esp_gmf_err_t esp_gmf_io_reload(esp_gmf_io_handle_t handle, const char *uri)
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, uri, return ESP_GMF_ERR_INVALID_ARG);
     esp_gmf_io_t *io = (esp_gmf_io_t *)handle;
+    if (io_restart_failed(io)) {
+        ESP_LOGE(TAG, "Reload failed: previous seek restart failed");
+        return ESP_GMF_ERR_INVALID_STATE;
+    }
     if (io->reload == NULL) {
         return ESP_GMF_ERR_NOT_SUPPORT;
     }
     IO_FLAG_STORE(io->_is_done, 0);
     IO_FLAG_STORE(io->_is_abort, 0);
-    io->seek_pos = ESP_GMF_IO_SEEK_POS_INVALID;
+    IO_FLAG_STORE(io->seek_pos, ESP_GMF_IO_SEEK_POS_INVALID);
     esp_gmf_io_set_pos(handle, 0);
     esp_gmf_io_set_size(handle, 0);
 
@@ -809,8 +903,7 @@ esp_gmf_err_t esp_gmf_io_reload(esp_gmf_io_handle_t handle, const char *uri)
 
     if (io->task_hd) {
         IO_FLAG_STORE(io->_is_hold, 0);
-        xEventGroupClearBits((EventGroupHandle_t)io->evt_group,
-                             IO_EVT_TASK_BLOCK_RUN_BIT | IO_EVT_TASK_HOLD_DONE_BIT | IO_EVT_TASK_SEEK_DONE_BIT | IO_EVT_TASK_SEEK_FAIL_BIT);
+        xEventGroupClearBits((EventGroupHandle_t)io->evt_group, IO_EVT_TASK_ALL_BITS);
         esp_gmf_task_reset(io->task_hd);
         io_register_task(handle);
         ret = esp_gmf_task_run(io->task_hd);

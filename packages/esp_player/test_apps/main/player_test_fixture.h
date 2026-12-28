@@ -16,6 +16,7 @@
 #include "freertos/semphr.h"
 
 #include "esp_audio_render.h"
+#include "esp_gmf_job.h"
 #include "esp_player.h"
 #include "esp_player_advance.h"
 #include "render_common.h"
@@ -58,19 +59,22 @@ extern "C" {
  * @brief  Managed player test slot context (auto-cleaned on Unity tearDown)
  */
 typedef struct {
-    bool                 active;
-    uint8_t              stream_idx;
-    uint8_t              av_mask;
-    esp_player_handle_t  player;
-    EventGroupHandle_t   event_group;
-    void                *audio_stream_handle;
-    void                *video_stream_handle;
-    const char          *current_url;
-    volatile int64_t     run_time_us;
-    volatile int64_t     played_time_us;
-    volatile int64_t     seek_time_us;
-    volatile int64_t     seek_done_time_us;
-    volatile uint32_t    error_count;
+    bool                                active;
+    uint8_t                             stream_idx;
+    uint8_t                             av_mask;
+    esp_player_handle_t                 player;
+    EventGroupHandle_t                  event_group;
+    void                               *audio_stream_handle;
+    void                               *video_stream_handle;
+    const char                         *current_url;
+    volatile int64_t                    run_time_us;
+    volatile int64_t                    played_time_us;
+    volatile int64_t                    seek_time_us;
+    volatile int64_t                    seek_done_time_us;
+    volatile uint32_t                   error_count;
+    volatile esp_player_error_source_t  last_error_source;
+    esp_gmf_job_func                    decoder_reset;
+    esp_gmf_job_func                    decoder_process;
 } pt_ctx_t;
 
 /**
