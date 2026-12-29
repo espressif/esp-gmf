@@ -29,6 +29,7 @@
 #include "esp_video_codec_utils.h"
 #endif  /* defined(TEST_WITH_VIDEO) */
 #include "capture_builder.h"
+#include "capture_fake_aud_src.h"
 #include "capture_fake_vid_src.h"
 #include "esp_capture_text_overlay.h"
 #include "esp_capture_overlay_if.h"
@@ -1511,6 +1512,660 @@ int auto_av_path_dynamic_enable_test(int timeout, bool dual)
             BREAK_ON_FALSE(ret, verify_test_result_for_path(&capture_sys, 0, TEST_RESULT_VERIFY_VIDEO | TEST_RESULT_VERIFY_AUDIO, false));
         }
         esp_capture_stop(capture_sys.capture);
+    } while (0);
+    destroy_capture_sys(&capture_sys);
+    return ret;
+}
+
+typedef struct {
+    int   audio_count;
+    int   video_count;
+    int   first_audio_pts;
+    int   last_audio_pts;
+    int   first_video_pts;
+    int   last_video_pts;
+    bool  audio_pts_backward;
+    bool  video_pts_backward;
+} sync_phase_result_t;
+
+static void read_av_sync_phase(capture_sys_t *capture_sys, int timeout,
+                               int prev_aud_pts, int prev_vid_pts,
+                               sync_phase_result_t *res)
+{
+    memset(res, 0, sizeof(*res));
+    res->first_audio_pts = -1;
+    res->last_audio_pts = prev_aud_pts;
+    res->first_video_pts = -1;
+    res->last_video_pts = prev_vid_pts;
+
+    uint32_t start_time = esp_timer_get_time() / 1000;
+    uint32_t cur_time = start_time;
+    while (cur_time < start_time + timeout) {
+        esp_capture_stream_frame_t frame = {
+            .stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO,
+        };
+        while (esp_capture_sink_acquire_frame(capture_sys->capture_sink[0], &frame, true) == ESP_CAPTURE_ERR_OK) {
+            res->audio_count++;
+            if (res->first_audio_pts < 0) {
+                res->first_audio_pts = (int)frame.pts;
+                ESP_LOGI(TAG, "[sync] First audio frame pts:%d (prev:%d)", (int)frame.pts, prev_aud_pts);
+            }
+            if (res->last_audio_pts >= 0 && (int)frame.pts < res->last_audio_pts) {
+                ESP_LOGE(TAG, "[sync] Audio PTS went backward: %d < %d", (int)frame.pts, res->last_audio_pts);
+                res->audio_pts_backward = true;
+            }
+            res->last_audio_pts = (int)frame.pts;
+            esp_capture_sink_release_frame(capture_sys->capture_sink[0], &frame);
+        }
+        frame.stream_type = ESP_CAPTURE_STREAM_TYPE_VIDEO;
+        while (esp_capture_sink_acquire_frame(capture_sys->capture_sink[1], &frame, true) == ESP_CAPTURE_ERR_OK) {
+            res->video_count++;
+            if (res->first_video_pts < 0) {
+                res->first_video_pts = (int)frame.pts;
+                ESP_LOGI(TAG, "[sync] First video frame pts:%d (prev:%d)", (int)frame.pts, prev_vid_pts);
+            }
+            if (res->last_video_pts >= 0 && (int)frame.pts < res->last_video_pts) {
+                ESP_LOGE(TAG, "[sync] Video PTS went backward: %d < %d", (int)frame.pts, res->last_video_pts);
+                res->video_pts_backward = true;
+            }
+            res->last_video_pts = (int)frame.pts;
+            esp_capture_sink_release_frame(capture_sys->capture_sink[1], &frame);
+        }
+        vTaskDelay(10 / portTICK_PERIOD_MS);
+        cur_time = esp_timer_get_time() / 1000;
+    }
+    ESP_LOGW(TAG, "[sync] Audio count:%d pts:[%d..%d] Video count:%d pts:[%d..%d]",
+             res->audio_count, res->first_audio_pts, res->last_audio_pts,
+             res->video_count, res->first_video_pts, res->last_video_pts);
+}
+
+int auto_av_sync_dynamic_enable_test(int timeout, bool dual)
+{
+    capture_sys_t capture_sys = {0};
+    sync_phase_result_t p1, p2, p3, p4, p5;
+    int ret = 0;
+    (void)dual;
+    do {
+        // build_av_capture_sys uses ESP_CAPTURE_SYNC_MODE_AUDIO
+        ret = build_av_capture_sys(&capture_sys);
+        BREAK_ON_FAIL(ret);
+#ifndef CONFIG_IDF_TARGET_ESP32P4
+        if (capture_sys.vid_src) {
+            esp_capture_video_info_t fixed_caps = {
+                .format_id = ESP_CAPTURE_FMT_ID_RGB565,
+                .width = VIDEO_WIDTH,
+                .height = VIDEO_HEIGHT,
+                .fps = VIDEO_FPS,
+            };
+            capture_sys.vid_src->set_fixed_caps(capture_sys.vid_src, &fixed_caps);
+        }
+#endif  /* CONFIG_IDF_TARGET_ESP32P4 */
+
+        // Sink 0: audio only
+        esp_capture_sink_cfg_t aud_sink_cfg = {
+            .audio_info = {
+                .format_id = ESP_CAPTURE_FMT_ID_AAC,
+                .sample_rate = 48000,
+                .channel = 2,
+                .bits_per_sample = 16,
+            },
+        };
+        ret = esp_capture_sink_setup(capture_sys.capture, 0, &aud_sink_cfg, &capture_sys.capture_sink[0]);
+        BREAK_ON_FAIL(ret);
+
+        // Sink 1: video only (use droppable format so video_frames rebasing is exercised)
+        esp_capture_sink_cfg_t vid_sink_cfg = {
+            .video_info = {
+                .format_id = VIDEO_SINK_FMT_1,
+                .width = VIDEO_WIDTH,
+                .height = VIDEO_HEIGHT,
+                .fps = VIDEO_FPS,
+            },
+        };
+        ret = esp_capture_sink_setup(capture_sys.capture, 1, &vid_sink_cfg, &capture_sys.capture_sink[1]);
+        BREAK_ON_FAIL(ret);
+
+        // Start with both sinks enabled
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_ALWAYS);
+        BREAK_ON_FAIL(ret);
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[1], ESP_CAPTURE_RUN_MODE_ALWAYS);
+        BREAK_ON_FAIL(ret);
+        ret = esp_capture_start(capture_sys.capture);
+        BREAK_ON_FAIL(ret);
+
+        // Phase 1: both audio and video running
+        ESP_LOGI(TAG, "Phase 1: both audio and video enabled");
+        read_av_sync_phase(&capture_sys, timeout, -1, -1, &p1);
+        BREAK_ON_FALSE(ret, p1.audio_count > 0 && p1.video_count > 0);
+        BREAK_ON_FALSE(ret, !p1.audio_pts_backward && !p1.video_pts_backward);
+        BREAK_ON_FALSE(ret, abs(p1.last_audio_pts - p1.last_video_pts) <= PTS_TOLERANCE);
+
+        // Phase 2: disable audio sink; sync must keep advancing for video
+        ESP_LOGI(TAG, "Phase 2: disable audio sink, keep video running");
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_DISABLE);
+        BREAK_ON_FAIL(ret);
+        read_av_sync_phase(&capture_sys, timeout, -1, p1.last_video_pts, &p2);
+        BREAK_ON_FALSE(ret, p2.audio_count == 0 && p2.video_count > 0);
+        BREAK_ON_FALSE(ret, !p2.video_pts_backward);
+        BREAK_ON_FALSE(ret, p2.last_video_pts > p1.last_video_pts + timeout / 2);
+
+        // Phase 3: re-enable audio sink; audio must follow video without pulling sync back
+        ESP_LOGI(TAG, "Phase 3: re-enable audio sink while video keeps running");
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_ALWAYS);
+        BREAK_ON_FAIL(ret);
+        read_av_sync_phase(&capture_sys, timeout, p1.last_audio_pts, p2.last_video_pts, &p3);
+        BREAK_ON_FALSE(ret, p3.audio_count > 0 && p3.video_count > 0);
+        BREAK_ON_FALSE(ret, !p3.audio_pts_backward && !p3.video_pts_backward);
+        BREAK_ON_FALSE(ret, p3.first_audio_pts + PTS_TOLERANCE >= p2.last_video_pts);
+        BREAK_ON_FALSE(ret, abs(p3.last_audio_pts - p3.last_video_pts) <= PTS_TOLERANCE);
+
+        // Phase 4: disable video sink; audio keeps running and advancing PTS
+        ESP_LOGI(TAG, "Phase 4: disable video sink, keep audio running");
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[1], ESP_CAPTURE_RUN_MODE_DISABLE);
+        BREAK_ON_FAIL(ret);
+        read_av_sync_phase(&capture_sys, timeout, p3.last_audio_pts, -1, &p4);
+        BREAK_ON_FALSE(ret, p4.video_count == 0 && p4.audio_count > 0);
+        BREAK_ON_FALSE(ret, !p4.audio_pts_backward);
+        BREAK_ON_FALSE(ret, p4.last_audio_pts > p3.last_audio_pts + timeout / 2);
+
+        // Phase 5: re-enable video sink; video must follow audio smoothly
+        ESP_LOGI(TAG, "Phase 5: re-enable video sink while audio keeps running");
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[1], ESP_CAPTURE_RUN_MODE_ALWAYS);
+        BREAK_ON_FAIL(ret);
+        read_av_sync_phase(&capture_sys, timeout, p4.last_audio_pts, p3.last_video_pts, &p5);
+        BREAK_ON_FALSE(ret, p5.audio_count > 0 && p5.video_count > 0);
+        BREAK_ON_FALSE(ret, !p5.audio_pts_backward && !p5.video_pts_backward);
+        BREAK_ON_FALSE(ret, p5.first_video_pts + PTS_TOLERANCE >= p4.last_audio_pts);
+        BREAK_ON_FALSE(ret, abs(p5.last_audio_pts - p5.last_video_pts) <= PTS_TOLERANCE);
+
+        esp_capture_stop(capture_sys.capture);
+    } while (0);
+    destroy_capture_sys(&capture_sys);
+    return ret;
+}
+
+int rapid_start_stop_race_test(int iterations)
+{
+    capture_sys_t capture_sys = {0};
+    int ret = 0;
+    const int delays_ms[] = {0, 1, 2, 5, 10, 20, 40, 60, 80, 100, 120};
+    do {
+        ret = build_av_capture_sys(&capture_sys);
+        BREAK_ON_FAIL(ret);
+
+        esp_capture_sink_cfg_t sink_cfg = {
+            .audio_info = {
+                .format_id = ESP_CAPTURE_FMT_ID_G711U,
+                .sample_rate = 16000,
+                .channel = 1,
+                .bits_per_sample = 16,
+            },
+            .video_info = {
+                .format_id = VIDEO_SINK_FMT_0,
+                .width = VIDEO_WIDTH,
+                .height = VIDEO_HEIGHT,
+                .fps = VIDEO_FPS,
+            },
+        };
+        ret = esp_capture_sink_setup(capture_sys.capture, 0, &sink_cfg, &capture_sys.capture_sink[0]);
+        BREAK_ON_FAIL(ret);
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_ALWAYS);
+        BREAK_ON_FAIL(ret);
+
+        for (int i = 0; i < iterations; i++) {
+            int delay_ms = delays_ms[i % (ELEMS(delays_ms))];
+            ESP_LOGI(TAG, "rapid_start_stop iter %d/%d delay %d ms", i + 1, iterations, delay_ms);
+            ret = esp_capture_start(capture_sys.capture);
+            BREAK_ON_FAIL(ret);
+            if (delay_ms > 0) {
+                vTaskDelay(pdMS_TO_TICKS(delay_ms));
+            }
+            ret = esp_capture_stop(capture_sys.capture);
+            BREAK_ON_FAIL(ret);
+        }
+    } while (0);
+    destroy_capture_sys(&capture_sys);
+    return ret;
+}
+
+typedef struct {
+    esp_capture_sink_handle_t sink;
+    volatile bool             stop;
+    volatile int              rx_frames;
+    volatile int              canary_ticks;
+    SemaphoreHandle_t         done_sem;
+} multi_consumer_ctx_t;
+
+static void cpu0_canary_task(void *arg)
+{
+    multi_consumer_ctx_t *ctx = (multi_consumer_ctx_t *)arg;
+    while (!ctx->stop) {
+        ctx->canary_ticks++;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    xSemaphoreGive(ctx->done_sem);
+    vTaskDelete(NULL);
+}
+
+static void msg_q_consumer_task(void *arg)
+{
+    multi_consumer_ctx_t *ctx = (multi_consumer_ctx_t *)arg;
+    while (!ctx->stop) {
+        esp_capture_stream_frame_t frame = {
+            .stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO,
+        };
+        esp_capture_err_t ret = esp_capture_sink_acquire_frame(ctx->sink, &frame, false);
+        if (ret == ESP_CAPTURE_ERR_OK) {
+            ctx->rx_frames++;
+            esp_capture_sink_release_frame(ctx->sink, &frame);
+        } else if (ctx->stop) {
+            break;
+        }
+    }
+    xSemaphoreGive(ctx->done_sem);
+    vTaskDelete(NULL);
+}
+
+int msg_q_multi_consumer_test(int timeout_ms)
+{
+    capture_sys_t capture_sys = {0};
+    multi_consumer_ctx_t ctx = {0};
+    int ret = 0;
+    do {
+        capture_sys.aud_src = create_audio_source(false);
+        BREAK_ON_FALSE(ret, capture_sys.aud_src != NULL);
+        esp_capture_cfg_t capture_cfg = {
+            .audio_src = capture_sys.aud_src,
+        };
+        esp_capture_open(&capture_cfg, &capture_sys.capture);
+        BREAK_ON_FALSE(ret, capture_sys.capture != NULL);
+        esp_capture_sink_cfg_t sink_cfg = {
+            .audio_info = {
+                .format_id = ESP_CAPTURE_FMT_ID_G711U,
+                .sample_rate = 16000,
+                .channel = 1,
+                .bits_per_sample = 16,
+            },
+        };
+        ret = esp_capture_sink_setup(capture_sys.capture, 0, &sink_cfg, &capture_sys.capture_sink[0]);
+        BREAK_ON_FAIL(ret);
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_ALWAYS);
+        BREAK_ON_FAIL(ret);
+
+        ctx.sink = capture_sys.capture_sink[0];
+        ctx.done_sem = xSemaphoreCreateCounting(3, 0);
+        BREAK_ON_FALSE(ret, ctx.done_sem != NULL);
+
+        ret = esp_capture_start(capture_sys.capture);
+        BREAK_ON_FAIL(ret);
+
+        ESP_LOGI(TAG, "Spawning canary (prio 1) and 2 blocking consumers (prio 20) on core 0");
+        BaseType_t ok0 = xTaskCreatePinnedToCore(cpu0_canary_task, "mc_canary", 2048, &ctx, 1, NULL, 0);
+        BaseType_t ok1 = xTaskCreatePinnedToCore(msg_q_consumer_task, "mc_aud_0", 4096, &ctx, 20, NULL, 0);
+        BaseType_t ok2 = xTaskCreatePinnedToCore(msg_q_consumer_task, "mc_aud_1", 4096, &ctx, 20, NULL, 0);
+        BREAK_ON_FALSE(ret, ok0 == pdPASS && ok1 == pdPASS && ok2 == pdPASS);
+
+        vTaskDelay(pdMS_TO_TICKS(timeout_ms));
+        ctx.stop = true;
+        esp_capture_stop(capture_sys.capture);
+        for (int i = 0; i < 3; i++) {
+            xSemaphoreTake(ctx.done_sem, pdMS_TO_TICKS(2000));
+        }
+        ESP_LOGI(TAG, "msg_q_multi_consumer_test rx_frames:%d canary_ticks:%d", (int)ctx.rx_frames, (int)ctx.canary_ticks);
+        BREAK_ON_FALSE(ret, ctx.rx_frames > 0);
+        BREAK_ON_FALSE(ret, ctx.canary_ticks > timeout_ms / 25);
+    } while (0);
+    if (ctx.done_sem) {
+        vSemaphoreDelete(ctx.done_sem);
+    }
+    destroy_capture_sys(&capture_sys);
+    return ret;
+}
+
+int non_pcm_fake_aud_pts_test(int timeout_ms)
+{
+    capture_sys_t capture_sys = {0};
+    int ret = 0;
+    const uint32_t start_pts = 500;
+    const uint32_t step_ms = 40;
+    do {
+        // Non-PCM fake source starts at 500ms and advances by 40ms/frame (distinct from calc_audio_pts 10ms)
+        capture_sys.aud_src = esp_capture_new_audio_fake_src_non_pcm(ESP_CAPTURE_FMT_ID_G711A, start_pts, step_ms);
+        BREAK_ON_FALSE(ret, capture_sys.aud_src != NULL);
+        esp_capture_cfg_t capture_cfg = {
+            .sync_mode = ESP_CAPTURE_SYNC_MODE_AUDIO,
+            .audio_src = capture_sys.aud_src,
+        };
+        esp_capture_open(&capture_cfg, &capture_sys.capture);
+        BREAK_ON_FALSE(ret, capture_sys.capture != NULL);
+
+        esp_capture_sink_cfg_t sink_cfg = {
+            .audio_info = {
+                .format_id = ESP_CAPTURE_FMT_ID_G711A,
+                .sample_rate = 8000,
+                .channel = 1,
+                .bits_per_sample = 8,
+            },
+        };
+        ret = esp_capture_sink_setup(capture_sys.capture, 0, &sink_cfg, &capture_sys.capture_sink[0]);
+        BREAK_ON_FAIL(ret);
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_ALWAYS);
+        BREAK_ON_FAIL(ret);
+        ret = esp_capture_start(capture_sys.capture);
+        BREAK_ON_FAIL(ret);
+
+        int count = 0;
+        uint32_t prev_pts = 0;
+        uint32_t first_pts = 0;
+        uint32_t t0 = esp_timer_get_time() / 1000;
+        while ((uint32_t)(esp_timer_get_time() / 1000) < t0 + (uint32_t)timeout_ms) {
+            esp_capture_stream_frame_t frame = {
+                .stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO,
+            };
+            while (esp_capture_sink_acquire_frame(capture_sys.capture_sink[0], &frame, true) == ESP_CAPTURE_ERR_OK) {
+                uint32_t expected = start_pts + (uint32_t)count * step_ms;
+                if (count == 0) {
+                    first_pts = frame.pts;
+                    ESP_LOGI(TAG, "[non-pcm] first pts:%u (expected:%u)", (unsigned)frame.pts, (unsigned)expected);
+                }
+                if (frame.pts != expected) {
+                    ESP_LOGE(TAG, "[non-pcm] frame %d pts:%u != expected:%u", count, (unsigned)frame.pts, (unsigned)expected);
+                    ret = -1;
+                }
+                if (count > 0 && (frame.pts - prev_pts) != step_ms) {
+                    ESP_LOGE(TAG, "[non-pcm] delta %u != %u", (unsigned)(frame.pts - prev_pts), (unsigned)step_ms);
+                    ret = -1;
+                }
+                prev_pts = frame.pts;
+                count++;
+                esp_capture_sink_release_frame(capture_sys.capture_sink[0], &frame);
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        esp_capture_stop(capture_sys.capture);
+        ESP_LOGW(TAG, "[non-pcm] count:%d first:%u last:%u", count, (unsigned)first_pts, (unsigned)prev_pts);
+        BREAK_ON_FALSE(ret, count >= 5);
+        BREAK_ON_FALSE(ret, ret == 0);
+    } while (0);
+    destroy_capture_sys(&capture_sys);
+    if (ret != 0) {
+        return ret;
+    }
+
+    // Rebase check: non-PCM source with non-zero start_pts (200ms) whose first frame arrives late (320ms).
+    // Fixed: base_pts = cur_pts - 200 so first frame aligns to ~cur_pts (~320ms), not cur_pts + 200 (~520ms).
+    const uint32_t lag_start_pts = 200;
+    const uint32_t lag_step_ms = 320;
+    do {
+        capture_sys.aud_src = esp_capture_new_audio_fake_src_non_pcm(ESP_CAPTURE_FMT_ID_G711A, lag_start_pts, lag_step_ms);
+        BREAK_ON_FALSE(ret, capture_sys.aud_src != NULL);
+        esp_capture_cfg_t capture_cfg = {
+            .sync_mode = ESP_CAPTURE_SYNC_MODE_AUDIO,
+            .audio_src = capture_sys.aud_src,
+        };
+        esp_capture_open(&capture_cfg, &capture_sys.capture);
+        BREAK_ON_FALSE(ret, capture_sys.capture != NULL);
+        esp_capture_sink_cfg_t sink_cfg = {
+            .audio_info = {
+                .format_id = ESP_CAPTURE_FMT_ID_G711A,
+                .sample_rate = 8000,
+                .channel = 1,
+                .bits_per_sample = 8,
+            },
+        };
+        ret = esp_capture_sink_setup(capture_sys.capture, 0, &sink_cfg, &capture_sys.capture_sink[0]);
+        BREAK_ON_FAIL(ret);
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_ALWAYS);
+        BREAK_ON_FAIL(ret);
+        uint32_t t0 = esp_timer_get_time() / 1000;
+        ret = esp_capture_start(capture_sys.capture);
+        BREAK_ON_FAIL(ret);
+        int count = 0;
+        uint32_t first_pts = 0, prev_pts = 0;
+        while (count < 2 && (uint32_t)(esp_timer_get_time() / 1000) < t0 + 1000) {
+            esp_capture_stream_frame_t frame = {
+                .stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO,
+            };
+            while (esp_capture_sink_acquire_frame(capture_sys.capture_sink[0], &frame, true) == ESP_CAPTURE_ERR_OK) {
+                uint32_t elapsed = (uint32_t)(esp_timer_get_time() / 1000) - t0;
+                if (count == 0) {
+                    first_pts = frame.pts;
+                    ESP_LOGI(TAG, "[non-pcm lag] first pts:%u elapsed:%u", (unsigned)frame.pts, (unsigned)elapsed);
+                    if (frame.pts > elapsed + 80) {
+                        ESP_LOGE(TAG, "[non-pcm lag] first pts %u overshot elapsed %u", (unsigned)frame.pts, (unsigned)elapsed);
+                        ret = -1;
+                    }
+                } else if ((frame.pts - prev_pts) != lag_step_ms) {
+                    ESP_LOGE(TAG, "[non-pcm lag] delta %u != %u", (unsigned)(frame.pts - prev_pts), (unsigned)lag_step_ms);
+                    ret = -1;
+                }
+                prev_pts = frame.pts;
+                count++;
+                esp_capture_sink_release_frame(capture_sys.capture_sink[0], &frame);
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        esp_capture_stop(capture_sys.capture);
+        ESP_LOGW(TAG, "[non-pcm lag] count:%d first:%u last:%u", count, (unsigned)first_pts, (unsigned)prev_pts);
+        BREAK_ON_FALSE(ret, count >= 2);
+        BREAK_ON_FALSE(ret, ret == 0);
+    } while (0);
+    destroy_capture_sys(&capture_sys);
+    return ret;
+}
+
+static void drain_sink_cache_streams(capture_sys_t *capture_sys,
+                                     int *aud_cnt, int *vid_cnt, int *mux_cnt, uint32_t *mux_bytes,
+                                     int *last_aud_pts, int *last_vid_pts, int *last_mux_pts,
+                                     int *max_aud_gap, int *max_vid_gap, bool *pts_err)
+{
+    esp_capture_stream_frame_t frame = {
+        .stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO,
+    };
+    while (esp_capture_sink_acquire_frame(capture_sys->capture_sink[0], &frame, true) == ESP_CAPTURE_ERR_OK) {
+        if (*last_aud_pts >= 0) {
+            int gap = (int)frame.pts - *last_aud_pts;
+            if (gap < 0) {
+                ESP_LOGE(TAG, "[cache] Audio PTS went backward: %d < %d", (int)frame.pts, *last_aud_pts);
+                *pts_err = true;
+            } else if (gap > *max_aud_gap) {
+                *max_aud_gap = gap;
+            }
+        }
+        *last_aud_pts = (int)frame.pts;
+        (*aud_cnt)++;
+        esp_capture_sink_release_frame(capture_sys->capture_sink[0], &frame);
+    }
+    frame.stream_type = ESP_CAPTURE_STREAM_TYPE_VIDEO;
+    while (esp_capture_sink_acquire_frame(capture_sys->capture_sink[0], &frame, true) == ESP_CAPTURE_ERR_OK) {
+        if (*last_vid_pts >= 0) {
+            int gap = (int)frame.pts - *last_vid_pts;
+            if (gap < 0) {
+                ESP_LOGE(TAG, "[cache] Video PTS went backward: %d < %d", (int)frame.pts, *last_vid_pts);
+                *pts_err = true;
+            } else if (gap > *max_vid_gap) {
+                *max_vid_gap = gap;
+            }
+        }
+        *last_vid_pts = (int)frame.pts;
+        (*vid_cnt)++;
+        esp_capture_sink_release_frame(capture_sys->capture_sink[0], &frame);
+    }
+    frame.stream_type = ESP_CAPTURE_STREAM_TYPE_MUXER;
+    while (esp_capture_sink_acquire_frame(capture_sys->capture_sink[0], &frame, true) == ESP_CAPTURE_ERR_OK) {
+        if (*last_mux_pts >= 0 && (int)frame.pts + PTS_TOLERANCE < *last_mux_pts) {
+            ESP_LOGE(TAG, "[cache] Muxer PTS went backward: %d < %d", (int)frame.pts, *last_mux_pts);
+            *pts_err = true;
+        }
+        if ((int)frame.pts > *last_mux_pts) {
+            *last_mux_pts = (int)frame.pts;
+        }
+        (*mux_cnt)++;
+        *mux_bytes += frame.size;
+        esp_capture_sink_release_frame(capture_sys->capture_sink[0], &frame);
+    }
+}
+
+int sink_cache_pending_test(int pending_ms, bool dual)
+{
+    capture_sys_t capture_sys = {0};
+    int ret = 0;
+    (void)dual;
+    do {
+        ret = build_av_capture_sys(&capture_sys);
+        BREAK_ON_FAIL(ret);
+
+        esp_capture_sink_cfg_t sink_cfg = {
+            .audio_info = {
+                .format_id = ESP_CAPTURE_FMT_ID_AAC,
+                .sample_rate = 48000,
+                .channel = 2,
+                .bits_per_sample = 16,
+            },
+            .video_info = {
+                .format_id = VIDEO_SINK_FMT_0,
+                .width = VIDEO_WIDTH,
+                .height = VIDEO_HEIGHT,
+                .fps = VIDEO_FPS,
+            },
+        };
+        ret = esp_capture_sink_setup(capture_sys.capture, 0, &sink_cfg, &capture_sys.capture_sink[0]);
+        BREAK_ON_FAIL(ret);
+
+        ts_muxer_config_t ts_cfg = {
+            .base_config = {
+                .muxer_type = ESP_MUXER_TYPE_TS,
+            },
+        };
+        esp_capture_muxer_cfg_t muxer_cfg = {
+            .base_config = &ts_cfg.base_config,
+            .cfg_size = sizeof(ts_cfg),
+        };
+        ret = esp_capture_sink_add_muxer(capture_sys.capture_sink[0], &muxer_cfg);
+        BREAK_ON_FAIL(ret);
+
+        esp_capture_sink_cache_cfg_t bad_cache_cfg = {
+            .audio_q_num = 1,
+        };
+        BREAK_ON_FALSE(ret, esp_capture_sink_set_cache(capture_sys.capture_sink[0], &bad_cache_cfg) == ESP_CAPTURE_ERR_INVALID_ARG);
+        bad_cache_cfg.audio_q_num = 256;
+        BREAK_ON_FALSE(ret, esp_capture_sink_set_cache(capture_sys.capture_sink[0], &bad_cache_cfg) == ESP_CAPTURE_ERR_INVALID_ARG);
+        bad_cache_cfg.audio_q_num = 0;
+        bad_cache_cfg.video_q_num = 1;
+        BREAK_ON_FALSE(ret, esp_capture_sink_set_cache(capture_sys.capture_sink[0], &bad_cache_cfg) == ESP_CAPTURE_ERR_INVALID_ARG);
+        bad_cache_cfg.video_q_num = 256;
+        BREAK_ON_FALSE(ret, esp_capture_sink_set_cache(capture_sys.capture_sink[0], &bad_cache_cfg) == ESP_CAPTURE_ERR_INVALID_ARG);
+
+        esp_capture_sink_cache_cfg_t cache_cfg = {
+            .audio_q_num = 60,
+            .audio_cache_size = 64 * 1024,
+            .video_q_num = 30,
+            .video_cache_size = 1024 * 1024,
+            .muxer_cache_size = 1024 * 1024,
+        };
+        ret = esp_capture_sink_set_cache(capture_sys.capture_sink[0], &cache_cfg);
+        BREAK_ON_FAIL(ret);
+
+        esp_capture_sink_enable_muxer(capture_sys.capture_sink[0], true);
+        ret = esp_capture_sink_enable(capture_sys.capture_sink[0], ESP_CAPTURE_RUN_MODE_ALWAYS);
+        BREAK_ON_FAIL(ret);
+        ret = esp_capture_start(capture_sys.capture);
+        BREAK_ON_FAIL(ret);
+
+        // Must reject cache reconfiguration after capture start
+        esp_capture_err_t late_ret = esp_capture_sink_set_cache(capture_sys.capture_sink[0], &cache_cfg);
+        BREAK_ON_FALSE(ret, late_ret == ESP_CAPTURE_ERR_INVALID_STATE);
+
+        int aud_cnt = 0, vid_cnt = 0, mux_cnt = 0;
+        uint32_t mux_bytes = 0;
+        int last_aud_pts = -1, last_vid_pts = -1, last_mux_pts = -1;
+        int max_aud_gap = 0, max_vid_gap = 0;
+        bool pts_err = false;
+
+        // Phase 1: warmup for 250ms while draining all three streams
+        uint32_t t0 = esp_timer_get_time() / 1000;
+        while ((uint32_t)(esp_timer_get_time() / 1000) < t0 + 250) {
+            drain_sink_cache_streams(&capture_sys, &aud_cnt, &vid_cnt, &mux_cnt, &mux_bytes,
+                                     &last_aud_pts, &last_vid_pts, &last_mux_pts,
+                                     &max_aud_gap, &max_vid_gap, &pts_err);
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        int aud_before = aud_cnt, vid_before = vid_cnt, mux_before = mux_cnt;
+        uint32_t mux_bytes_before = mux_bytes;
+        ESP_LOGI(TAG, "[cache] warmup done: aud=%d (pts=%d) vid=%d (pts=%d) mux=%d (%u B)",
+                 aud_before, last_aud_pts, vid_before, last_vid_pts, mux_before, (unsigned)mux_bytes_before);
+
+        // Phase 2: stop consuming audio, video, and muxer for pending_ms (500ms)
+        vTaskDelay(pdMS_TO_TICKS(pending_ms));
+
+        // Phase 3: immediate single burst drain right after stall
+        drain_sink_cache_streams(&capture_sys, &aud_cnt, &vid_cnt, &mux_cnt, &mux_bytes,
+                                 &last_aud_pts, &last_vid_pts, &last_mux_pts,
+                                 &max_aud_gap, &max_vid_gap, &pts_err);
+        int aud_burst = aud_cnt - aud_before;
+        int vid_burst = vid_cnt - vid_before;
+        int mux_burst = mux_cnt - mux_before;
+        uint32_t mux_burst_bytes = mux_bytes - mux_bytes_before;
+        ESP_LOGW(TAG, "[cache] burst after %dms pause: aud=%d vid=%d mux=%d (%u B) max_gap(A=%d,V=%d)",
+                 pending_ms, aud_burst, vid_burst, mux_burst, (unsigned)mux_burst_bytes, max_aud_gap, max_vid_gap);
+
+        // Finish draining for 250ms more to catch any delayed discontinuity
+        t0 = esp_timer_get_time() / 1000;
+        while ((uint32_t)(esp_timer_get_time() / 1000) < t0 + 250) {
+            drain_sink_cache_streams(&capture_sys, &aud_cnt, &vid_cnt, &mux_cnt, &mux_bytes,
+                                     &last_aud_pts, &last_vid_pts, &last_mux_pts,
+                                     &max_aud_gap, &max_vid_gap, &pts_err);
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        esp_capture_stop(capture_sys.capture);
+
+        ESP_LOGW(TAG, "[cache] total: aud=%d (pts=%d, max_gap=%d) vid=%d (pts=%d, max_gap=%d) mux=%d (%u B, pts=%d)",
+                 aud_cnt, last_aud_pts, max_aud_gap, vid_cnt, last_vid_pts, max_vid_gap,
+                 mux_cnt, (unsigned)mux_bytes, last_mux_pts);
+        BREAK_ON_FALSE(ret, !pts_err);
+        BREAK_ON_FALSE(ret, aud_burst >= 10);
+        BREAK_ON_FALSE(ret, vid_burst >= 5);
+        BREAK_ON_FALSE(ret, mux_burst_bytes > 0);
+        BREAK_ON_FALSE(ret, max_aud_gap <= 80);
+        BREAK_ON_FALSE(ret, max_vid_gap <= 150);
+
+        // Phase 4: reconfigure cache + switch to video-only muxer mask after stop
+        // Covers shared muxer_q not being aborted/drained when audio muxer port is disabled
+        muxer_cfg.muxer_mask = ESP_CAPTURE_MUXER_MASK_VIDEO;
+        ret = esp_capture_sink_add_muxer(capture_sys.capture_sink[0], &muxer_cfg);
+        BREAK_ON_FAIL(ret);
+        cache_cfg.audio_q_num = 40;
+        cache_cfg.video_q_num = 25;
+        ret = esp_capture_sink_set_cache(capture_sys.capture_sink[0], &cache_cfg);
+        BREAK_ON_FAIL(ret);
+        esp_capture_sink_enable_muxer(capture_sys.capture_sink[0], true);
+        ret = esp_capture_start(capture_sys.capture);
+        BREAK_ON_FAIL(ret);
+        aud_cnt = 0;
+        vid_cnt = 0;
+        mux_cnt = 0;
+        mux_bytes = 0;
+        last_aud_pts = -1;
+        last_vid_pts = -1;
+        last_mux_pts = -1;
+        max_aud_gap = 0;
+        max_vid_gap = 0;
+        pts_err = false;
+        t0 = esp_timer_get_time() / 1000;
+        while ((uint32_t)(esp_timer_get_time() / 1000) < t0 + 1500) {
+            drain_sink_cache_streams(&capture_sys, &aud_cnt, &vid_cnt, &mux_cnt, &mux_bytes,
+                                     &last_aud_pts, &last_vid_pts, &last_mux_pts,
+                                     &max_aud_gap, &max_vid_gap, &pts_err);
+            if (aud_cnt > 0 && vid_cnt > 0 && mux_cnt > 0 && mux_bytes > 0) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        esp_capture_stop(capture_sys.capture);
+        ESP_LOGW(TAG, "[cache] video-only muxer mask: aud=%d vid=%d mux=%d (%u B)",
+                 aud_cnt, vid_cnt, mux_cnt, (unsigned)mux_bytes);
+        BREAK_ON_FALSE(ret, !pts_err);
+        BREAK_ON_FALSE(ret, aud_cnt > 0 && vid_cnt > 0 && mux_cnt > 0 && mux_bytes > 0);
     } while (0);
     destroy_capture_sys(&capture_sys);
     return ret;

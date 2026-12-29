@@ -101,7 +101,7 @@ int share_q_set_user_release(share_q_t *q, uint8_t index, q_release_frame_cb rel
     return 0;
 }
 
-int share_q_enable(share_q_t *q, uint8_t index, bool enable)
+int share_q_enable(share_q_t *q, uint8_t index, bool enable, bool allow_abort)
 {
     if (q == NULL || index >= q->cfg.user_count) {
         return -1;
@@ -115,24 +115,30 @@ int share_q_enable(share_q_t *q, uint8_t index, bool enable)
         }
     }
     q->valid_count = valid_count;
-    // When disable, receive all from queues
-    if (enable == false) {
-        pthread_cond_broadcast(&q->cond);
-        pthread_mutex_unlock(&q->lock);
-        void *frame = capture_calloc(1, q->cfg.item_size);
-        if (frame) {
-            while (msg_q_recv(q->user_q[index].q, frame, q->cfg.item_size, true) == 0) {
-                // Call user release if set
-                if (q->user_q[index].release_frame) {
-                    q->user_q[index].release_frame(frame, q->user_q[index].ctx);
-                } else {
-                    share_q_release(q, frame);
-                }
-            }
-            capture_free(frame);
+    if (enable) {
+        if (allow_abort && q->user_q[index].q) {
+            msg_q_set_abort(q->user_q[index].q, false);
         }
-        msg_q_wakeup(q->user_q[index].q);
-        pthread_mutex_lock(&q->lock);
+    } else {
+        pthread_cond_broadcast(&q->cond);
+        if (q->user_q[index].q) {
+            pthread_mutex_unlock(&q->lock);
+            void *frame = capture_calloc(1, q->cfg.item_size);
+            if (frame) {
+                while (msg_q_recv(q->user_q[index].q, frame, q->cfg.item_size, true) == 0) {
+                    if (q->user_q[index].release_frame) {
+                        q->user_q[index].release_frame(frame, q->user_q[index].ctx);
+                    } else {
+                        share_q_release(q, frame);
+                    }
+                }
+                capture_free(frame);
+            }
+            if (allow_abort) {
+                msg_q_set_abort(q->user_q[index].q, true);
+            }
+            pthread_mutex_lock(&q->lock);
+        }
     }
     pthread_mutex_unlock(&q->lock);
     return 0;
@@ -240,23 +246,34 @@ int share_q_add(share_q_t *q, void *item)
         pthread_mutex_unlock(&q->lock);
         return 0;
     }
-    // Add into items first
-    share_item_t *q_item = q->items + q->wp;
+    // Add into items first so readers can safely release once queued
+    uint8_t old_wp = q->wp;
+    share_item_t *q_item = q->items + old_wp;
     q_item->frame_data = q->cfg.get_frame_data(item);
     q_item->ref_count = valid_count;
     q->wp = next_wp;
-    // Add items into user queues
+    // Add items into user queues; keep sending even if one aborts
+    int sent = 0;
     for (int i = 0; i < q->cfg.user_count; i++) {
         if (q->user_q[i].enable == false || q->user_q[i].once_finished || q->user_q[i].q == NULL) {
             continue;
         }
         if (msg_q_send(q->user_q[i].q, item, q->cfg.item_size) != 0) {
-            pthread_mutex_unlock(&q->lock);
-            return -1;
+            q_item->ref_count--;
+            continue;
         }
+        sent++;
         if (q->user_q[i].enable_once) {
             q->user_q[i].once_finished = true;
         }
+    }
+    if (sent == 0) {
+        // Restore wp without calling release_frame so caller owns cleanup on error
+        q_item->frame_data = NULL;
+        q_item->ref_count = 0;
+        q->wp = old_wp;
+        pthread_mutex_unlock(&q->lock);
+        return -1;
     }
     pthread_mutex_unlock(&q->lock);
     return 0;

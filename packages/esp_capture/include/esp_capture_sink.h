@@ -36,6 +36,21 @@ typedef struct {
 } esp_capture_sink_cfg_t;
 
 /**
+ * @brief  Capture sink cache configuration
+ *
+ * @note  Zero values keep the default queue depth or cache size.
+ *        When a muxer is attached, its input message queue depth is
+ *        `audio_q_num + video_q_num` (using the default for any zero field).
+ */
+typedef struct {
+    uint32_t  audio_q_num;       /*!< Audio message/share queue depth (0 for default) */
+    uint32_t  audio_cache_size;  /*!< Audio output byte cache size in bytes (0 for default) */
+    uint32_t  video_q_num;       /*!< Video message/share queue depth (0 for default) */
+    uint32_t  video_cache_size;  /*!< Video output byte cache size in bytes (0 for default) */
+    uint32_t  muxer_cache_size;  /*!< Muxer streaming output byte cache size in bytes (0 for default) */
+} esp_capture_sink_cache_cfg_t;
+
+/**
  * @brief  Capture run mode
  *
  * @note  Capture run mode is used to control capture sink run behavior
@@ -90,6 +105,21 @@ typedef struct {
  */
 esp_capture_err_t esp_capture_sink_setup(esp_capture_handle_t capture, uint8_t sink_idx,
                                          esp_capture_sink_cfg_t *sink_info, esp_capture_sink_handle_t *sink_handle);
+
+/**
+ * @brief  Configure cache sizes and queue depths for a capture sink
+ *
+ * @note  Only allowed after `esp_capture_sink_setup` and before `esp_capture_start`
+ *
+ * @param[in]  sink       Capture sink handle
+ * @param[in]  cache_cfg  Cache configuration
+ *
+ * @return
+ *       - ESP_CAPTURE_ERR_OK             On success
+ *       - ESP_CAPTURE_ERR_INVALID_ARG    Invalid input argument
+ *       - ESP_CAPTURE_ERR_INVALID_STATE  Capture already started
+ */
+esp_capture_err_t esp_capture_sink_set_cache(esp_capture_sink_handle_t sink, esp_capture_sink_cache_cfg_t *cache_cfg);
 
 /**
  * @brief  Add a muxer to the capture sink

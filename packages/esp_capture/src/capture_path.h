@@ -31,6 +31,16 @@ typedef struct capture_path_t *capture_path_handle_t;
 const esp_capture_sink_cfg_t *capture_path_get_sink_cfg(capture_path_handle_t path);
 
 /**
+ * @brief  Get capture sink cache configuration use path handle
+ *
+ * @param[in]  path  Capture path
+ *
+ * @return
+ *       - Capture sink cache configuration
+ */
+const esp_capture_sink_cache_cfg_t *capture_path_get_cache_cfg(capture_path_handle_t path);
+
+/**
  * @brief  Get path type use path handle
  *
  * @param[in]  path  Capture path

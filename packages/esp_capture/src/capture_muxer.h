@@ -139,6 +139,15 @@ esp_capture_err_t capture_muxer_release_frame(capture_muxer_path_handle_t muxer,
 esp_capture_err_t capture_muxer_stop(capture_muxer_path_handle_t muxer);
 
 /**
+ * @brief  Release muxer queues so the next prepare rebuilds them with updated cache sizes
+ *
+ * @note  Caller must ensure capture is stopped (no active reader/writer on muxer queues)
+ *
+ * @param[in]  muxer  Muxer path handle
+ */
+void capture_muxer_reset_cache(capture_muxer_path_handle_t muxer);
+
+/**
  * @brief  Close muxer path
  *
  * @param[in]  muxer  Muxer path handle

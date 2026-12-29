@@ -32,6 +32,7 @@ typedef struct {
     // TODO data queue create in video encoder elements?
     esp_gmf_data_queue_t      *video_q;
     esp_capture_sync_handle_t  sync_handle;
+    uint32_t                   cache_size;
     esp_gmf_element_handle_t   venc_el;
     esp_gmf_port_handle_t      sink_port;
     capture_sema_handle_t      raw_consume_sema;
@@ -304,7 +305,8 @@ static esp_capture_err_t video_path_prepare(gmf_capture_path_res_t *mngr_res)
         // Bypass mode
         res->video_share_raw = true;
     } else {
-        res->video_q = esp_gmf_data_queue_create(out_frame_size * 3);
+        uint32_t queue_size = res->cache_size ? res->cache_size : (out_frame_size * 3);
+        res->video_q = esp_gmf_data_queue_create(queue_size);
         if (res->video_q == NULL) {
             return ESP_CAPTURE_ERR_NO_MEM;
         }
@@ -486,6 +488,12 @@ esp_capture_err_t gmf_video_path_set(esp_capture_path_mngr_if_t *p, uint8_t path
         if (res->venc_el && res->bitrate) {
             ret = esp_gmf_video_enc_set_bitrate(res->venc_el, res->bitrate);
         }
+    } else if (type == ESP_CAPTURE_PATH_SET_TYPE_CACHE_SIZE) {
+        if (cfg == NULL || cfg_size != sizeof(uint32_t)) {
+            return ESP_CAPTURE_ERR_INVALID_ARG;
+        }
+        res->cache_size = *(uint32_t *)cfg;
+        ret = ESP_CAPTURE_ERR_OK;
     } else if (type == ESP_CAPTURE_PATH_SET_TYPE_REGISTER_ELEMENT) {
         esp_gmf_element_handle_t *el = (esp_gmf_element_handle_t *)cfg;
         if (builder->reg_element) {

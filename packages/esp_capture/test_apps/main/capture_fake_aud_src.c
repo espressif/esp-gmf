@@ -13,9 +13,13 @@
 typedef struct {
     esp_capture_audio_src_if_t  base;
     esp_capture_audio_info_t    info;
+    esp_capture_format_id_t     codec_id;
+    uint32_t                    start_pts;
+    uint32_t                    step_ms;
     int                         frame_num;
     uint64_t                    frames;
     bool                        use_fixed_caps;
+    bool                        is_non_pcm;
     uint8_t                     start : 1;
     uint8_t                     open  : 1;
     volatile int                abort;
@@ -29,10 +33,16 @@ static esp_capture_err_t fake_aud_src_open(esp_capture_audio_src_if_t *h)
     return ESP_CAPTURE_ERR_OK;
 }
 
-static esp_capture_err_t fake_aud_src_get_support_codecs(esp_capture_audio_src_if_t *src, const esp_capture_format_id_t **codecs, uint8_t *num)
+static esp_capture_err_t fake_aud_src_get_support_codecs(esp_capture_audio_src_if_t *h, const esp_capture_format_id_t **codecs, uint8_t *num)
 {
-    static esp_capture_format_id_t support_codecs[] = {ESP_CAPTURE_FMT_ID_PCM};
-    *codecs = support_codecs;
+    fake_aud_src_t *src = (fake_aud_src_t *)h;
+    static esp_capture_format_id_t pcm_codecs[] = {ESP_CAPTURE_FMT_ID_PCM};
+    if (src && src->is_non_pcm) {
+        *codecs = &src->codec_id;
+        *num = 1;
+        return ESP_CAPTURE_ERR_OK;
+    }
+    *codecs = pcm_codecs;
     *num = 1;
     return ESP_CAPTURE_ERR_OK;
 }
@@ -47,7 +57,7 @@ static esp_capture_err_t fake_aud_src_set_fixed_caps(esp_capture_audio_src_if_t 
         return ESP_CAPTURE_ERR_INVALID_STATE;
     }
     src->info = *fixed_caps;
-    src->use_fixed_caps = (fixed_caps->format_id == ESP_CAPTURE_FMT_ID_PCM);
+    src->use_fixed_caps = (fixed_caps->format_id == src->codec_id);
     return ESP_CAPTURE_ERR_OK;
 }
 
@@ -92,6 +102,21 @@ static esp_capture_err_t fake_aud_src_read_frame(esp_capture_audio_src_if_t *h, 
     fake_aud_src_t *src = (fake_aud_src_t *)h;
     if (src->start == false) {
         return ESP_CAPTURE_ERR_NOT_SUPPORTED;
+    }
+    if (src->is_non_pcm) {
+        memset(frame->data, (uint8_t)(src->frame_num & 0xFF), frame->size);
+        uint32_t delay_ms = src->step_ms;
+        while (delay_ms > 0 && src->abort == 0) {
+            uint32_t min_delay = delay_ms < 5 ? delay_ms : 5;
+            vTaskDelay(min_delay / portTICK_PERIOD_MS);
+            delay_ms -= min_delay;
+        }
+        if (src->abort) {
+            return ESP_CAPTURE_ERR_NOT_SUPPORTED;
+        }
+        frame->pts = src->start_pts + src->frame_num * src->step_ms;
+        src->frame_num++;
+        return ESP_CAPTURE_ERR_OK;
     }
     int samples = frame->size / (src->info.bits_per_sample / 8 * src->info.channel);
     if (src->info.bits_per_sample == 16) {
@@ -155,6 +180,7 @@ esp_capture_audio_src_if_t *esp_capture_new_audio_fake_src(void)
     if (src == NULL) {
         return NULL;
     }
+    src->codec_id = ESP_CAPTURE_FMT_ID_PCM;
     src->base.open = fake_aud_src_open;
     src->base.get_support_codecs = fake_aud_src_get_support_codecs;
     src->base.set_fixed_caps = fake_aud_src_set_fixed_caps;
@@ -164,5 +190,19 @@ esp_capture_audio_src_if_t *esp_capture_new_audio_fake_src(void)
     src->base.abort = fake_aud_src_abort;
     src->base.stop = fake_aud_src_stop;
     src->base.close = fake_aud_src_close;
+    return &src->base;
+}
+
+esp_capture_audio_src_if_t *esp_capture_new_audio_fake_src_non_pcm(esp_capture_format_id_t codec_id,
+                                                                   uint32_t start_pts, uint32_t step_ms)
+{
+    fake_aud_src_t *src = (fake_aud_src_t *)esp_capture_new_audio_fake_src();
+    if (src == NULL) {
+        return NULL;
+    }
+    src->codec_id = codec_id;
+    src->start_pts = start_pts;
+    src->step_ms = step_ms ? step_ms : 20;
+    src->is_non_pcm = true;
     return &src->base;
 }

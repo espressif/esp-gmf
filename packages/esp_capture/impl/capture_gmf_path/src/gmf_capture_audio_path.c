@@ -27,6 +27,7 @@ typedef struct {
     esp_gmf_port_handle_t      sink_port;
     esp_capture_sync_handle_t  sync_handle;
     uint32_t                   bitrate;
+    uint32_t                   cache_size;
 } audio_path_res_t;
 
 struct gmf_audio_path_t {
@@ -202,10 +203,7 @@ static esp_gmf_err_io_t audio_sink_release(void *handle, esp_gmf_payload_t *load
 static esp_capture_err_t audio_path_prepare(gmf_capture_path_res_t *mngr_res)
 {
     audio_path_res_t *res = (audio_path_res_t *)mngr_res;
-    int queue_size = 0;  // capture_aenc_el_get_out_queue_size(res->aenc_el);
-    if (queue_size == 0) {
-        queue_size = 10 * 1024;
-    }
+    uint32_t queue_size = res->cache_size ? res->cache_size : (10 * 1024);
     res->audio_q = esp_gmf_data_queue_create(queue_size);
     if (res->audio_q == NULL) {
         return ESP_CAPTURE_ERR_NO_MEM;
@@ -313,6 +311,12 @@ esp_capture_err_t gmf_audio_path_set(esp_capture_path_mngr_if_t *p, uint8_t path
         if (res->aenc_el && cfg_size == sizeof(uint32_t)) {
             ret = esp_gmf_audio_enc_set_bitrate(res->aenc_el, res->bitrate);
         }
+    } else if (type == ESP_CAPTURE_PATH_SET_TYPE_CACHE_SIZE) {
+        if (cfg == NULL || cfg_size != sizeof(uint32_t)) {
+            return ESP_CAPTURE_ERR_INVALID_ARG;
+        }
+        res->cache_size = *(uint32_t *)cfg;
+        ret = ESP_CAPTURE_ERR_OK;
     } else if (type == ESP_CAPTURE_PATH_SET_TYPE_REGISTER_ELEMENT) {
         esp_gmf_element_handle_t *el = (esp_gmf_element_handle_t *)cfg;
         if (builder->reg_element) {

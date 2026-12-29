@@ -95,15 +95,19 @@ static esp_capture_err_t audio_dev_src_start(esp_capture_audio_src_if_t *h)
         .bits_per_sample = src->info.bits_per_sample,
         .channel = src->info.channel,
     };
+    atomic_store(&src->abort, false);
     int ret = esp_codec_dev_open(src->handle, &fs);
     if (ret != 0) {
         ESP_LOGE(TAG, "Failed to open codec device, ret=%d", ret);
         return ESP_CAPTURE_ERR_NOT_SUPPORTED;
     }
+    if (atomic_load(&src->abort)) {
+        esp_codec_dev_close(src->handle);
+        return ESP_CAPTURE_ERR_INVALID_STATE;
+    }
     int block_sample = fs.sample_rate * MIN_READ_BLOCK_DURATION / 1000;
     src->read_block_size = block_sample * fs.bits_per_sample / 8 * fs.channel;
     atomic_store(&src->start, true);
-    atomic_store(&src->abort, false);
     src->frame_num = 0;
     src->frames = 0;
     return ESP_CAPTURE_ERR_OK;
