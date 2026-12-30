@@ -460,7 +460,7 @@ static esp_gmf_err_t _load_eq_methods_func(esp_gmf_element_handle_t handle)
 
 esp_gmf_err_t esp_gmf_eq_set_para(esp_gmf_element_handle_t handle, uint8_t idx, esp_ae_eq_filter_para_t *para)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_eq_set_para: idx=%u, type=%u, fc=%u, q=%f, gain=%f",
+    ESP_LOGD(TAG, "handle:%p esp_gmf_eq_set_para: idx=%u, type=%u, fc=%u, q=%f, gain=%f",
              handle, idx,
              para ? (unsigned)para->filter_type : 0,
              para ? (unsigned)para->fc : 0,
@@ -501,7 +501,7 @@ __eq_set_para_exit:
 
 esp_gmf_err_t esp_gmf_eq_get_para(esp_gmf_element_handle_t handle, uint8_t idx, esp_ae_eq_filter_para_t *para)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_eq_get_para: idx=%u", handle, idx);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_eq_get_para: idx=%u", handle, idx);
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_eq_t *eq = (esp_gmf_eq_t *)handle;
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
@@ -533,8 +533,8 @@ __eq_get_para_exit:
 
 esp_gmf_err_t esp_gmf_eq_enable_filter(esp_gmf_element_handle_t handle, uint8_t idx, bool is_enable)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_eq_enable_filter: idx=%u, enable=%d", handle, idx, is_enable);
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_LOGD(TAG, "handle:%p esp_gmf_eq_enable_filter: idx=%u, enable=%d", handle, idx, is_enable);
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_eq_t *eq = (esp_gmf_eq_t *)handle;
     esp_ae_eq_cfg_t *cfg = (esp_ae_eq_cfg_t *)OBJ_GET_CFG(handle);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_FAIL);
@@ -582,7 +582,7 @@ esp_gmf_err_t esp_gmf_eq_get_filter_enabled(esp_gmf_element_handle_t handle, uin
 
 esp_gmf_err_t esp_gmf_eq_set_filter_num(esp_gmf_element_handle_t handle, uint8_t filter_num)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_eq_set_filter_num: filter_num=%u", handle, filter_num);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_eq_set_filter_num: filter_num=%u", handle, filter_num);
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     if (filter_num == 0 || filter_num > 16) {
         return ESP_GMF_ERR_INVALID_ARG;
@@ -656,7 +656,7 @@ esp_gmf_err_t esp_gmf_eq_get_filter_num(esp_gmf_element_handle_t handle, uint8_t
         ret = ESP_GMF_ERR_FAIL;
     } else {
         *filter_num = cfg->filter_num;
-        ESP_LOGI(TAG, "handle:%p esp_gmf_eq_get_filter_num: filter_num=%u", handle, *filter_num);
+        ESP_LOGD(TAG, "handle:%p esp_gmf_eq_get_filter_num: filter_num=%u", handle, *filter_num);
     }
     esp_gmf_oal_mutex_unlock(ESP_GMF_ELEMENT_GET(handle)->lock);
     return ret;

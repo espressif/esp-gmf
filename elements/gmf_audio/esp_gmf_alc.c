@@ -364,7 +364,7 @@ static uint8_t alc_gain_index_limit(esp_gmf_alc_t *alc)
 
 esp_gmf_err_t esp_gmf_alc_set_gain(esp_gmf_element_handle_t handle, uint8_t idx, int8_t gain)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_alc_set_gain: idx=%u, gain=%d", handle, idx, gain);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_alc_set_gain: idx=%u, gain=%d", handle, idx, gain);
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_alc_t *alc = (esp_gmf_alc_t *)handle;
     esp_gmf_err_t ret = ESP_GMF_JOB_ERR_OK;
@@ -391,7 +391,7 @@ __alc_set_gain_exit:
 
 esp_gmf_err_t esp_gmf_alc_get_gain(esp_gmf_element_handle_t handle, uint8_t idx, int8_t *gain)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_alc_get_gain: idx=%u", handle, idx);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_alc_get_gain: idx=%u", handle, idx);
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     ESP_GMF_NULL_CHECK(TAG, gain, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_alc_t *alc = (esp_gmf_alc_t *)handle;

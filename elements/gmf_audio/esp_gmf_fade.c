@@ -336,8 +336,8 @@ static esp_gmf_err_t _load_fade_methods_func(esp_gmf_element_handle_t handle)
 
 esp_gmf_err_t esp_gmf_fade_set_mode(esp_gmf_element_handle_t handle, esp_ae_fade_mode_t mode)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_fade_set_mode: mode=%u", handle, (unsigned)mode);
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_LOGD(TAG, "handle:%p esp_gmf_fade_set_mode: mode=%u", handle, (unsigned)mode);
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_fade_t *fade = (esp_gmf_fade_t *)handle;
     esp_ae_fade_cfg_t *cfg = (esp_ae_fade_cfg_t *)OBJ_GET_CFG(handle);
     ESP_GMF_NULL_CHECK(TAG, cfg, return ESP_GMF_ERR_FAIL);
@@ -358,7 +358,7 @@ __fade_set_mode_exit:
 
 esp_gmf_err_t esp_gmf_fade_get_mode(esp_gmf_element_handle_t handle, esp_ae_fade_mode_t *mode)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_fade_get_mode", handle);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_fade_get_mode", handle);
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     ESP_GMF_NULL_CHECK(TAG, mode, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_ae_fade_cfg_t *cfg = (esp_ae_fade_cfg_t *)OBJ_GET_CFG(handle);
@@ -382,8 +382,8 @@ __fade_get_mode_exit:
 
 esp_gmf_err_t esp_gmf_fade_set_curve(esp_gmf_element_handle_t handle, esp_ae_fade_curve_t curve)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_fade_set_curve: curve=%u", handle, (unsigned)curve);
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_LOGD(TAG, "handle:%p esp_gmf_fade_set_curve: curve=%u", handle, (unsigned)curve);
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);
     esp_gmf_fade_t *fade = (esp_gmf_fade_t *)handle;
@@ -408,7 +408,7 @@ __fade_set_curve_exit:
 
 esp_gmf_err_t esp_gmf_fade_get_curve(esp_gmf_element_handle_t handle, esp_ae_fade_curve_t *curve)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_fade_get_curve", handle);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_fade_get_curve", handle);
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     ESP_GMF_NULL_CHECK(TAG, curve, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
@@ -425,8 +425,8 @@ esp_gmf_err_t esp_gmf_fade_get_curve(esp_gmf_element_handle_t handle, esp_ae_fad
 
 esp_gmf_err_t esp_gmf_fade_set_transit_time(esp_gmf_element_handle_t handle, uint32_t transit_time)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_fade_set_transit_time: transit_time=%u", handle, (unsigned)transit_time);
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_LOGD(TAG, "handle:%p esp_gmf_fade_set_transit_time: transit_time=%u", handle, (unsigned)transit_time);
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);
     esp_gmf_fade_t *fade = (esp_gmf_fade_t *)handle;
@@ -451,7 +451,7 @@ __fade_set_transit_time_exit:
 
 esp_gmf_err_t esp_gmf_fade_get_transit_time(esp_gmf_element_handle_t handle, uint32_t *transit_time)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_fade_get_transit_time", handle);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_fade_get_transit_time", handle);
     ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     ESP_GMF_NULL_CHECK(TAG, transit_time, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;

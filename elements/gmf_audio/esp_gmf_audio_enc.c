@@ -629,7 +629,7 @@ static esp_gmf_job_err_t esp_gmf_audio_enc_process(esp_gmf_element_handle_t self
     audio_enc->cur_pts += GMF_AUDIO_CALC_PTS(enc_in_frame.len, audio_enc->parent.snd_info.sample_rates, audio_enc->parent.snd_info.channels, audio_enc->parent.snd_info.bits);
     // Handle end of stream
     if (in_load->is_done) {
-        ESP_LOGW(TAG, "Got done, out size: %d", out_load->valid_size);
+        ESP_LOGD(TAG, "Got done, out size: %d", out_load->valid_size);
         out_len = ESP_GMF_JOB_ERR_DONE;
     }
     // Check if need to truncate

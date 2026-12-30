@@ -189,7 +189,7 @@ static esp_gmf_job_err_t esp_gmf_howl_open(esp_gmf_element_handle_t self, void *
     ESP_GMF_CHECK(TAG, howl->cached_payload, return ESP_GMF_JOB_ERR_FAIL, "Failed to new a cached payload on open");
     howl->need_reopen = false;
     GMF_AUDIO_UPDATE_SND_INFO(self, config->sample_rate, config->bits_per_sample, config->channel);
-    ESP_LOGI(TAG, "Howl opened, %p, frame_bytes %u", self, (unsigned)howl->frame_bytes);
+    ESP_LOGD(TAG, "Howl opened, %p, frame_bytes %u", self, (unsigned)howl->frame_bytes);
     return ESP_GMF_JOB_ERR_OK;
 }
 
