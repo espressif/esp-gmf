@@ -313,6 +313,7 @@ static void prepare_sonic(esp_gmf_element_handle_t handle, uint8_t channels)
 {
     (void)channels;
     TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_sonic_set_speed(handle, 1.5f));
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_sonic_set_pitch(handle, 1.5f));
 }
 
 TEST_CASE("Audio element module bypass process", "[ESP_GMF_AUDIO][ESP_GMF_IF_CHECK][leaks=1400]")

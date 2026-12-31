@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.1
+
+### Bug Fixes
+
+- Skip calling the sink writer in `audio_render_proc` when `load->valid_size` is 0
+
 ## v1.2.0~1
 
 ### Changes

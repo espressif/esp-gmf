@@ -179,7 +179,7 @@ static esp_gmf_job_err_t esp_gmf_sonic_process(esp_gmf_element_handle_t self, vo
     sonic->out_data_hd.needed_num = sonic->out_size / sonic->bytes_per_sample;
     /* Bypass always passthroughs. Identity speed/pitch still flushes leftover AE output first. */
     if (((esp_gmf_element_is_bypass(sonic)) || (sonic->speed == 1.0f && sonic->pitch == 1.0f)) &&
-         (sonic->out_data_hd.out_num < sonic->out_data_hd.needed_num)) {
+        (sonic->out_data_hd.out_num < sonic->out_data_hd.needed_num)) {
         if (esp_gmf_element_is_bypass(sonic)) {
             sonic->in_data_hd.num = 0;
             sonic->in_data_hd.consume_num = 0;
@@ -238,10 +238,14 @@ static esp_gmf_job_err_t esp_gmf_sonic_process(esp_gmf_element_handle_t self, vo
             out_load->pts = sonic->cur_pts;
             sonic->cur_pts += (uint64_t)((float)(GMF_AUDIO_CALC_PTS(out_load->valid_size, sonic->sample_rate, sonic->channel, sonic->bits_per_sample)) * sonic->speed);
             ESP_LOGV(TAG, "%s, I: %p-buf: %p-sz: %d, O: %p-buf: %p-sz: %d, ret: %d", __func__, in_port,
-                    in_load->buf, in_load->valid_size, out_port,
-                    out_load->buf, out_load->buf_length, ret);
+                     in_load->buf, in_load->valid_size, out_port,
+                     out_load->buf, out_load->buf_length, ret);
             if (sonic->out_data_hd.out_num == sonic->out_data_hd.needed_num) {
                 out_len = ESP_GMF_JOB_ERR_TRUNCATE;
+                goto __sonic_release;
+            }
+            if (out_load->valid_size == 0 && sonic->is_done == false) {
+                out_len = ESP_GMF_JOB_ERR_CONTINUE;
                 goto __sonic_release;
             }
         }
@@ -385,8 +389,8 @@ __fail:
 
 esp_gmf_err_t esp_gmf_sonic_set_speed(esp_gmf_element_handle_t handle, float speed)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_sonic_set_speed: speed=%f", handle, speed);
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_LOGD(TAG, "handle:%p esp_gmf_sonic_set_speed: speed=%f", handle, speed);
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_sonic_t *sonic = (esp_gmf_sonic_t *)handle;
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);
@@ -402,9 +406,9 @@ __sonic_set_speed_exit:
 
 esp_gmf_err_t esp_gmf_sonic_get_speed(esp_gmf_element_handle_t handle, float *speed)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_sonic_get_speed", handle);
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
-    ESP_GMF_NULL_CHECK(TAG, speed, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_LOGD(TAG, "handle:%p esp_gmf_sonic_get_speed", handle);
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_GMF_NULL_CHECK(TAG, speed, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_sonic_t *sonic = (esp_gmf_sonic_t *)handle;
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);
@@ -421,8 +425,8 @@ __sonic_get_speed_exit:
 
 esp_gmf_err_t esp_gmf_sonic_set_pitch(esp_gmf_element_handle_t handle, float pitch)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_sonic_set_pitch: pitch=%f", handle, pitch);
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_LOGD(TAG, "handle:%p esp_gmf_sonic_set_pitch: pitch=%f", handle, pitch);
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_sonic_t *sonic = (esp_gmf_sonic_t *)handle;
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);
@@ -438,9 +442,9 @@ __sonic_set_pitch_exit:
 
 esp_gmf_err_t esp_gmf_sonic_get_pitch(esp_gmf_element_handle_t handle, float *pitch)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_sonic_get_pitch", handle);
-    ESP_GMF_NULL_CHECK(TAG, handle, { return ESP_GMF_ERR_INVALID_ARG;});
-    ESP_GMF_NULL_CHECK(TAG, pitch, { return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_LOGD(TAG, "handle:%p esp_gmf_sonic_get_pitch", handle);
+    ESP_GMF_NULL_CHECK(TAG, handle, {return ESP_GMF_ERR_INVALID_ARG;});
+    ESP_GMF_NULL_CHECK(TAG, pitch, {return ESP_GMF_ERR_INVALID_ARG;});
     esp_gmf_sonic_t *sonic = (esp_gmf_sonic_t *)handle;
     esp_gmf_err_t ret = ESP_GMF_ERR_OK;
     esp_gmf_oal_mutex_lock(ESP_GMF_ELEMENT_GET(handle)->lock);

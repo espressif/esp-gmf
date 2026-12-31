@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.1
+
+### Bug Fixes
+
+- Return `ESP_GMF_JOB_ERR_CONTINUE` in `aud_sonic` when no output samples are produced before EOS
+
+### Changes
+
+- Lowered verbose parameter setter/getter, `aud_howl` open, and encoder EOS logs to `ESP_LOGD`
+
 ## v1.2.0
 
 ### Features

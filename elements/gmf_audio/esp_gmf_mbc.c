@@ -480,8 +480,8 @@ esp_gmf_err_t esp_gmf_mbc_set_para(esp_gmf_element_handle_t handle, uint8_t idx,
 {
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, para, return ESP_GMF_ERR_INVALID_ARG);
-    ESP_LOGI(TAG, "handle:%p esp_gmf_mbc_set_para: idx=%u, threshold=%f, ratio=%f, "
-             "makeup_gain=%f, attack=%u, release=%u, hold=%u, knee=%f",
+    ESP_LOGD(TAG, "handle:%p esp_gmf_mbc_set_para: idx=%u, threshold=%f, ratio=%f, "
+                  "makeup_gain=%f, attack=%u, release=%u, hold=%u, knee=%f",
              handle, idx, para->threshold, para->ratio, para->makeup_gain,
              para->attack_time, para->release_time, para->hold_time, para->knee_width);
     esp_gmf_mbc_t *mbc = (esp_gmf_mbc_t *)handle;
@@ -502,7 +502,7 @@ __mbc_set_para_exit:
 
 esp_gmf_err_t esp_gmf_mbc_get_para(esp_gmf_element_handle_t handle, uint8_t idx, esp_ae_mbc_para_t *para)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_mbc_get_para: idx=%u", handle, idx);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_mbc_get_para: idx=%u", handle, idx);
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, para, return ESP_GMF_ERR_INVALID_ARG);
     esp_gmf_mbc_t *mbc = (esp_gmf_mbc_t *)handle;
@@ -525,7 +525,7 @@ __mbc_get_para_exit:
 
 esp_gmf_err_t esp_gmf_mbc_set_fc(esp_gmf_element_handle_t handle, uint8_t fc_idx, uint32_t fc)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_mbc_set_fc: fc_idx=%u, fc=%" PRIu32,
+    ESP_LOGD(TAG, "handle:%p esp_gmf_mbc_set_fc: fc_idx=%u, fc=%" PRIu32,
              handle, fc_idx, fc);
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     esp_gmf_mbc_t *mbc = (esp_gmf_mbc_t *)handle;
@@ -546,7 +546,7 @@ __mbc_set_fc_exit:
 
 esp_gmf_err_t esp_gmf_mbc_get_fc(esp_gmf_element_handle_t handle, uint8_t fc_idx, uint32_t *fc)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_mbc_get_fc: fc_idx=%u", handle, fc_idx);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_mbc_get_fc: fc_idx=%u", handle, fc_idx);
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, fc, return ESP_GMF_ERR_INVALID_ARG);
     esp_gmf_mbc_t *mbc = (esp_gmf_mbc_t *)handle;
@@ -569,7 +569,7 @@ __mbc_get_fc_exit:
 
 esp_gmf_err_t esp_gmf_mbc_set_solo(esp_gmf_element_handle_t handle, uint8_t idx, bool enable_solo)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_mbc_set_solo: idx=%u, enable=%d",
+    ESP_LOGD(TAG, "handle:%p esp_gmf_mbc_set_solo: idx=%u, enable=%d",
              handle, idx, enable_solo);
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     esp_gmf_mbc_t *mbc = (esp_gmf_mbc_t *)handle;
@@ -588,7 +588,7 @@ __mbc_set_solo_exit:
 
 esp_gmf_err_t esp_gmf_mbc_get_solo(esp_gmf_element_handle_t handle, uint8_t idx, bool *enable_solo)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_mbc_get_solo: idx=%u", handle, idx);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_mbc_get_solo: idx=%u", handle, idx);
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, enable_solo, return ESP_GMF_ERR_INVALID_ARG);
     esp_gmf_mbc_t *mbc = (esp_gmf_mbc_t *)handle;
@@ -609,7 +609,7 @@ __mbc_get_solo_exit:
 
 esp_gmf_err_t esp_gmf_mbc_set_bypass(esp_gmf_element_handle_t handle, uint8_t idx, bool enable_bypass)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_mbc_set_bypass: idx=%u, enable=%d",
+    ESP_LOGD(TAG, "handle:%p esp_gmf_mbc_set_bypass: idx=%u, enable=%d",
              handle, idx, enable_bypass);
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     esp_gmf_mbc_t *mbc = (esp_gmf_mbc_t *)handle;
@@ -628,7 +628,7 @@ __mbc_set_bypass_exit:
 
 esp_gmf_err_t esp_gmf_mbc_get_bypass(esp_gmf_element_handle_t handle, uint8_t idx, bool *enable_bypass)
 {
-    ESP_LOGI(TAG, "handle:%p esp_gmf_mbc_get_bypass: idx=%u", handle, idx);
+    ESP_LOGD(TAG, "handle:%p esp_gmf_mbc_get_bypass: idx=%u", handle, idx);
     ESP_GMF_NULL_CHECK(TAG, handle, return ESP_GMF_ERR_INVALID_ARG);
     ESP_GMF_NULL_CHECK(TAG, enable_bypass, return ESP_GMF_ERR_INVALID_ARG);
     esp_gmf_mbc_t *mbc = (esp_gmf_mbc_t *)handle;
